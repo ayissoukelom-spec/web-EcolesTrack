@@ -1,12 +1,32 @@
 import { act, renderHook } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
-import { downloadBulletinPdf, downloadBulletinsPdfBatch } from '../lib/api.ts';
+import { PDFDocument } from 'pdf-lib';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  downloadBulletinPdf,
+  downloadBulletinsPdfBatch,
+  downloadOfficialBulletinPdf,
+  downloadOfficialBulletinsPdfBatch,
+  type OfficialBulletinIssuanceDownloadReference,
+} from '../lib/api.ts';
+import * as downloadBlobModule from '../lib/downloadBlob.ts';
 import { useDownloadBulletinPDF } from './useDownloadBulletinPDF';
 
 vi.mock('../lib/api.ts', () => ({
   downloadBulletinPdf: vi.fn(),
   downloadBulletinsPdfBatch: vi.fn(),
+  downloadOfficialBulletinPdf: vi.fn(),
+  downloadOfficialBulletinsPdfBatch: vi.fn(),
 }));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
 
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
@@ -19,6 +39,60 @@ const deferred = <T,>() => {
 };
 
 describe('useDownloadBulletinPDF', () => {
+  it('sends every distinct class issuance to the server and downloads its single merged PDF', async () => {
+    const downloadBlobSpy = vi.spyOn(downloadBlobModule, 'downloadBlob').mockImplementation(() => {});
+    const references = Array.from({ length: 13 }, (_, index): OfficialBulletinIssuanceDownloadReference => ({
+      schoolId: 2,
+      officialBulletinId: 100 + index,
+      versionId: 200 + index,
+      issuanceId: 300 + index,
+      idempotencyKey: `class-issuance-${index}`,
+      copyKind: 'duplicate',
+      copyNumber: 2,
+    }));
+    const merged = await PDFDocument.create();
+    references.forEach((_, index) => merged.addPage([300 + index, 500 + index]));
+    const serverPdfBlob = new Blob([await merged.save()], { type: 'application/pdf' });
+    vi.mocked(downloadOfficialBulletinsPdfBatch).mockResolvedValue(serverPdfBlob);
+    const { result } = renderHook(() => useDownloadBulletinPDF());
+
+    await act(async () => {
+      await result.current.runOfficialMany(references);
+    });
+
+    expect(downloadOfficialBulletinsPdfBatch).toHaveBeenCalledTimes(1);
+    expect(downloadOfficialBulletinsPdfBatch).toHaveBeenCalledWith(references);
+    expect(downloadBlobSpy).toHaveBeenCalledTimes(1);
+    const downloadedBlob = downloadBlobSpy.mock.calls[0][0];
+    const downloaded = await PDFDocument.load(await downloadedBlob.arrayBuffer());
+    expect(downloaded.getPageCount()).toBe(13);
+    expect(downloaded.getPages().map((page) => page.getWidth()))
+      .toEqual(references.map((_, index) => 300 + index));
+  });
+
+  it('does not download when the server cannot assemble the complete official batch', async () => {
+    const downloadBlobSpy = vi.spyOn(downloadBlobModule, 'downloadBlob').mockImplementation(() => {});
+    const references = [1, 2, 3].map((id): OfficialBulletinIssuanceDownloadReference => ({
+      schoolId: 2,
+      officialBulletinId: 100 + id,
+      versionId: 200 + id,
+      issuanceId: 300 + id,
+      idempotencyKey: `class-issuance-${id}`,
+      copyKind: 'duplicate',
+      copyNumber: 2,
+    }));
+    vi.mocked(downloadOfficialBulletinsPdfBatch)
+      .mockRejectedValueOnce(new Error('Official PDF batch incomplete'));
+    const { result } = renderHook(() => useDownloadBulletinPDF());
+
+    await act(async () => {
+      await result.current.runOfficialMany(references);
+    });
+
+    expect(downloadBlobSpy).not.toHaveBeenCalled();
+    expect(result.current.error).toBe('Official PDF batch incomplete');
+  });
+
   it('tracks individual downloads independently and ignores a duplicate click', async () => {
     const first = deferred<Blob>();
     const second = deferred<Blob>();
@@ -73,5 +147,89 @@ describe('useDownloadBulletinPDF', () => {
     });
     expect(downloadBulletinsPdfBatch).toHaveBeenCalledWith([10, 11]);
     expect(result.current.batchLoading).toBe(false);
+  });
+
+  it('keeps individual and collective PDF links available until delayed cleanup', async () => {
+    vi.useFakeTimers();
+    const createObjectURL = vi.fn()
+      .mockReturnValueOnce('blob:official-individual')
+      .mockReturnValueOnce('blob:official-batch')
+      .mockReturnValueOnce('blob:legacy-batch');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+    const clicks: Array<{ download: string; href: string; connected: boolean }> = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      clicks.push({
+        download: this.download,
+        href: this.href,
+        connected: this.isConnected,
+      });
+    });
+
+    const pdf = await PDFDocument.create();
+    pdf.addPage();
+    const officialPdf = new Blob([await pdf.save()], { type: 'application/pdf' });
+    vi.mocked(downloadOfficialBulletinPdf).mockResolvedValue(officialPdf);
+    vi.mocked(downloadOfficialBulletinsPdfBatch).mockResolvedValue(officialPdf);
+    vi.mocked(downloadBulletinsPdfBatch).mockResolvedValue(new Blob(
+      ['%PDF-1.7'],
+      { type: 'application/pdf' },
+    ));
+
+    const reference: OfficialBulletinIssuanceDownloadReference = {
+      schoolId: 2,
+      officialBulletinId: 17,
+      versionId: 17,
+      issuanceId: 1,
+      idempotencyKey: 'test-idempotency-key',
+      copyKind: 'first',
+      copyNumber: 1,
+    };
+    const { result } = renderHook(() => useDownloadBulletinPDF());
+
+    await act(async () => {
+      await result.current.runOfficial(reference);
+    });
+    expect(clicks[0]).toMatchObject({
+      download: 'bulletin-official-17-1.pdf',
+      href: 'blob:official-individual',
+      connected: true,
+    });
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:official-individual');
+    expect(document.querySelector('a[download="bulletin-official-17-1.pdf"]')).toBeNull();
+
+    await act(async () => {
+      await result.current.runOfficialMany([reference]);
+    });
+    expect(clicks[1]).toMatchObject({
+      href: 'blob:official-batch',
+      connected: true,
+    });
+    expect(clicks[1].download).toMatch(/^bulletins-officiels-\d+\.pdf$/);
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+      await result.current.runMany([10, 11]);
+    });
+    expect(downloadBulletinsPdfBatch).toHaveBeenCalledWith([10, 11]);
+    expect(clicks[2]).toMatchObject({
+      href: 'blob:legacy-batch',
+      connected: true,
+    });
+    expect(clicks[2].download).toMatch(/^bulletins-batch-\d+\.pdf$/);
+    expect(revokeObjectURL).not.toHaveBeenCalledWith('blob:legacy-batch');
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:official-batch');
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:legacy-batch');
   });
 });

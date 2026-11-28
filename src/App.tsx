@@ -2246,7 +2246,7 @@ export default function App() {
     && activeTab === 'bulletins'
     && !isTeacherControlDestination
     && bulletinDataLoadState.scope === dataScopeRef.current
-    && bulletinDataLoadState.students !== 'loading';
+    && (bulletinDataLoadState.students !== 'loading' || bulletinDataLoadState.classes !== 'loading');
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-800" id="main-application">
@@ -2738,7 +2738,7 @@ export default function App() {
               )}
               {isShowingBulletinsDuringSync && (
                 <p className="mb-4 text-xs text-slate-500" role="status">
-                  Les élèves sont disponibles. Chargement des évaluations et des notes…
+                  Chargement des données des bulletins; les sélecteurs deviennent disponibles dès que leurs données sont prêtes.
                 </p>
               )}
               <div className={isSuperAdminSchoolScopeTransition && activeTab !== 'audit' ? 'hidden' : 'contents'}>

@@ -1,28 +1,107 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { generateBulletin, generateBulletinClass } from '../lib/api.ts';
+
+function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (character) => {
+    const random = Math.floor(Math.random() * 16);
+    return (character === 'x' ? random : (random & 0x3) | 0x8).toString(16);
+  });
+}
+
+function getGenerationErrorMessage(error: unknown, fallback: string): string {
+  const record = error && typeof error === 'object' ? error as Record<string, unknown> : null;
+  const code = typeof record?.code === 'string' ? record.code : '';
+  if (code === 'OFFICIAL_BULLETIN_GENERATION_DATABASE_ERROR') {
+    return typeof record?.message === 'string'
+      && record.message.startsWith('La génération du bulletin officiel')
+      ? record.message
+      : 'La génération du bulletin a rencontré une erreur technique. Réessayez.';
+  }
+  if (/^[0-9A-Z]{5}$/.test(code)) {
+    return `La génération du bulletin a rencontré une erreur technique (code PostgreSQL ${code}).`;
+  }
+  const message = record?.message;
+  if (typeof message !== 'string' || !message.trim()) return fallback;
+  if (/failed to generate|generation impossible|automatic official bulletin issuance failed/i.test(message)) {
+    return fallback;
+  }
+  return message;
+}
+
+function getPendingKey(keys: Map<string, string>, scope: string): string {
+  const inMemory = keys.get(scope);
+  if (inMemory) return inMemory;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const persisted = localStorage.getItem(`ecoletrack_bulletin_generation_key:${scope}`);
+      if (persisted) {
+        keys.set(scope, persisted);
+        return persisted;
+      }
+    } catch {
+      // PostgreSQL remains authoritative; this storage only preserves request idempotency.
+    }
+  }
+  const created = createIdempotencyKey();
+  keys.set(scope, created);
+  try {
+    localStorage.setItem(`ecoletrack_bulletin_generation_key:${scope}`, created);
+  } catch {
+    // Keep the key in memory when browser storage is unavailable.
+  }
+  return created;
+}
+
+function clearPendingKey(keys: Map<string, string>, scope: string): void {
+  keys.delete(scope);
+  try {
+    localStorage.removeItem(`ecoletrack_bulletin_generation_key:${scope}`);
+  } catch {
+    // The in-memory key is still cleared; the server remains the source of truth.
+  }
+}
 
 export function useGenerateBulletin() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const pendingKeys = useRef(new Map<string, string>());
 
-  const run = async (studentId: number, termId: number): Promise<{ id?: number } | null> => {
+  const run = async (
+    studentId: number,
+    termId: number,
+  ) => {
     setLoading(true);
     setError(null);
     setSuccess(null);
+    const scope = `individual:${studentId}:${termId}`;
+    const idempotencyKey = getPendingKey(pendingKeys.current, scope);
     try {
-      const created = await generateBulletin(studentId, termId);
-      setSuccess('Bulletin genere avec succes.');
+      const created = await generateBulletin(studentId, termId, idempotencyKey);
+      clearPendingKey(pendingKeys.current, scope);
+      setSuccess(created.officialIssuance
+        ? created.officialIssuance.resumed
+          ? 'Opération officielle reprise et terminée.'
+          : created.officialIssuance.copyKind === 'duplicate'
+            ? `DUPLICATA n°${created.officialIssuance.copyNumber} émis officiellement.`
+            : 'Première émission officielle terminée.'
+        : 'Bulletin généré avec succès.');
       return created;
     } catch (err: any) {
-      setError(err?.message || 'Generation impossible.');
+      setError(getGenerationErrorMessage(err, 'La génération du bulletin a échoué.'));
       return null;
     } finally {
       setLoading(false);
     }
   };
 
-  const runMany = async (studentIds: number[], termId: number): Promise<Array<{ id?: number; studentId: number }>> => {
+  const runMany = async (
+    studentIds: number[],
+    termId: number,
+  ): Promise<Array<{ id?: number; studentId: number }>> => {
     const uniqueStudentIds = Array.from(new Set(studentIds.filter((id) => Number.isInteger(id) && id > 0)));
     if (uniqueStudentIds.length === 0) return [];
 
@@ -31,48 +110,67 @@ export function useGenerateBulletin() {
     setSuccess(null);
     const created: Array<{ id?: number; studentId: number }> = [];
     const failedStudentIds: number[] = [];
-
     try {
       for (const studentId of uniqueStudentIds) {
+        const itemScope = `individual:${studentId}:${termId}`;
+        const idempotencyKey = getPendingKey(pendingKeys.current, itemScope);
         try {
-        const generated = await generateBulletin(studentId, termId);
-        created.push({ id: generated?.id, studentId });
+          const generated = await generateBulletin(studentId, termId, idempotencyKey);
+          created.push({ id: generated?.id, studentId });
+          clearPendingKey(pendingKeys.current, itemScope);
         } catch {
           failedStudentIds.push(studentId);
         }
       }
 
       if (created.length > 0) {
-        setSuccess(`${created.length} bulletin(s) generes avec succes.`);
+        setSuccess(`${created.length} bulletin(s) généré(s) avec succès.`);
       }
       if (failedStudentIds.length > 0) {
-        setError(`${failedStudentIds.length} eleve(s) n'ont pas pu etre generes.`);
+        setError(`${failedStudentIds.length} élève(s) n’ont pas pu être généré(s).`);
       }
       return created;
     } catch (err: any) {
-      setError(err?.message || 'Generation en lot impossible.');
+      setError(getGenerationErrorMessage(err, 'La génération en lot a échoué.'));
       return created;
     } finally {
       setLoading(false);
     }
   };
 
-  const runClass = async (classId: number, termId: number) => {
+  const runClass = async (
+    classId: number,
+    termId: number,
+  ) => {
     setLoading(true);
     setError(null);
     setSuccess(null);
+    const scope = `class:${classId}:${termId}`;
+    const idempotencyKey = getPendingKey(pendingKeys.current, scope);
     try {
-      const result = await generateBulletinClass(classId, termId);
+      const result = await generateBulletinClass(classId, termId, idempotencyKey);
       if (result.status === 'completed') {
-        setSuccess(`${result.completedCount} bulletin(s) generes avec succes.`);
+        clearPendingKey(pendingKeys.current, scope);
+        setSuccess(result.bulletins.some((bulletin) => bulletin.officialIssuance)
+          ? `${result.completedCount} émission(s) officielle(s) terminée(s).`
+          : `${result.completedCount} bulletin(s) généré(s) avec succès.`);
       } else if (result.status === 'incomplete') {
-        setError(`Generation incomplete : ${result.completedCount}/${result.expectedCount} bulletin(s) genere(s).`);
+        const failureCount = result.failedBulletins?.length ?? result.expectedCount - result.completedCount;
+        const failures = result.failedBulletins?.slice(0, 3)
+          .map((failure) => `Élève ${failure.studentId} : ${failure.message}`)
+          .join('; ');
+        setError(`Génération incomplète : ${result.completedCount}/${result.expectedCount} bulletin(s) généré(s).${failures ? ` ${failureCount} échec(s) : ${failures}` : ''}`);
       } else {
-        setError('Generation de classe impossible.');
+        const failures = result.failedBulletins?.slice(0, 3)
+          .map((failure) => `Élève ${failure.studentId} : ${failure.message}`)
+          .join('; ');
+        setError(failures
+          ? `Génération officielle impossible (${result.failedBulletins?.length ?? 0} échec(s)) : ${failures}`
+          : 'La génération de classe a échoué.');
       }
       return result;
     } catch (err: any) {
-      setError(err?.message || 'Generation de classe impossible.');
+      setError(getGenerationErrorMessage(err, 'La génération de classe a échoué.'));
       return null;
     } finally {
       setLoading(false);

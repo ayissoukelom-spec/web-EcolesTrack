@@ -205,17 +205,23 @@ vi.mock('./components/AuditView.tsx', () => ({ default: () => <div>AuditView</di
 vi.mock('./components/MobileParentView.tsx', () => ({ default: () => <div>MobileParentView</div> }));
 vi.mock('./components/ArchiveView.tsx', () => ({ default: () => <div>ArchiveView</div> }));
 vi.mock('./components/BulletinsView.tsx', () => ({
-  default: ({ studentsList = [], studentsLoadState, evaluationsLoadState, gradesLoadState }: {
+  default: ({ classesList = [], studentsList = [], classesLoadState, studentsLoadState, evaluationsLoadState, gradesLoadState }: {
+    classesList?: Array<{ id: number; name: string }>;
     studentsList?: Array<{ id: number; firstName: string; lastName: string }>;
+    classesLoadState?: string;
     studentsLoadState?: string;
     evaluationsLoadState?: string;
     gradesLoadState?: string;
   }) => (
     <div>
       <div>BulletinsView</div>
+      <div data-testid="bulletin-classes-load-state">{classesLoadState}</div>
       <div data-testid="bulletin-student-load-state">{studentsLoadState}</div>
       <div data-testid="bulletin-evaluations-load-state">{evaluationsLoadState}</div>
       <div data-testid="bulletin-grades-load-state">{gradesLoadState}</div>
+      {classesList.map((klass) => (
+        <div key={klass.id}>Classe: {klass.name}</div>
+      ))}
       {studentsList.map((student) => (
         <div key={student.id}>{student.lastName} {student.firstName}</div>
       ))}
@@ -268,11 +274,15 @@ describe('App navigation', () => {
   });
 
   it('shows bulletin target students before evaluations and grades finish loading', async () => {
+    let resolveClasses: ((value: unknown) => void) | undefined;
     let resolveStudents: ((value: unknown) => void) | undefined;
     let resolveEvaluations: ((value: unknown) => void) | undefined;
     let resolveGrades: ((value: unknown) => void) | undefined;
     mockApiFetch.mockImplementation((url: string) => {
       if (url === '/api/auth/register-or-login') return Promise.resolve({});
+      if (url === '/api/classes?schoolId=1') {
+        return new Promise((resolve) => { resolveClasses = resolve; });
+      }
       if (url === '/api/students?includeFormer=true') {
         return new Promise((resolve) => { resolveStudents = resolve; });
       }
@@ -290,10 +300,24 @@ describe('App navigation', () => {
     fireEvent.click(document.getElementById('sidebar-nav-bulletins') as HTMLButtonElement);
 
     await waitFor(() => {
+      expect(resolveClasses).toBeTypeOf('function');
       expect(resolveStudents).toBeTypeOf('function');
       expect(resolveEvaluations).toBeTypeOf('function');
       expect(resolveGrades).toBeTypeOf('function');
     });
+    await act(async () => {
+      resolveClasses?.([{
+        id: 10,
+        schoolId: 1,
+        academicYearId: 1,
+        name: '6ème A',
+      }]);
+    });
+
+    expect(await screen.findByText('Classe: 6ème A')).toBeTruthy();
+    expect(screen.getByTestId('bulletin-classes-load-state')).toHaveTextContent('ready');
+    expect(screen.getByTestId('bulletin-student-load-state')).toHaveTextContent('loading');
+
     await act(async () => {
       resolveStudents?.([{
         id: 101,
@@ -306,11 +330,13 @@ describe('App navigation', () => {
     });
 
     expect(await screen.findByText('Akakpo Alice')).toBeTruthy();
+    expect(screen.getByTestId('bulletin-classes-load-state')).toHaveTextContent('ready');
     expect(screen.getByTestId('bulletin-student-load-state')).toHaveTextContent('ready');
     expect(screen.getByTestId('bulletin-evaluations-load-state')).toHaveTextContent('loading');
     expect(screen.getByTestId('bulletin-grades-load-state')).toHaveTextContent('loading');
 
     await act(async () => {
+      resolveClasses?.([]);
       resolveEvaluations?.([]);
       resolveGrades?.([]);
     });

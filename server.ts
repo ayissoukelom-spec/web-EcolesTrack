@@ -63,7 +63,36 @@ import { updateLocalAuthCredentials, LocalAuthCredentialUpdateError } from './sr
 import { DrizzleGenerationAwareAccessSessionStore } from './src/server/drizzleGenerationAwareAccessSessionStore.ts';
 import { registerBulletinGenerateRoute } from './src/lib/bulletinSnapshotService.ts';
 import { registerBulletinReadRoutes } from './src/lib/bulletinReadApi.ts';
-import { registerBulletinPdfRoute } from './src/lib/bulletinPdfApi.ts';
+import {
+  createDbBulletinPdfDataProvider,
+  registerBulletinPdfRoute,
+} from './src/lib/bulletinPdfApi.ts';
+import {
+  createConfiguredOfficialBulletinEncryptedArchiveStorage,
+  loadOfficialBulletinArchiveEncryptionService,
+} from './src/lib/officialBulletinArchiveService.ts';
+import { loadOfficialBulletinAssertionKeyring } from './src/lib/officialBulletinAssertion.ts';
+import {
+  createOfficialBulletinKeyring,
+  loadOfficialBulletinQrTokenCipher,
+} from './src/lib/officialBulletinKeyring.ts';
+import {
+  createOfficialBulletinVerificationAbuseGuard,
+  createOfficialBulletinVerificationService,
+  registerOfficialBulletinVerificationRoute,
+} from './src/lib/officialBulletinVerificationService.ts';
+import {
+  createOfficialBulletinRectificationService,
+  createOfficialBulletinRevocationService,
+  createPostgresOfficialBulletinIssuanceRegistry,
+  createPostgresOfficialBulletinPublicationRegistry,
+  createOfficialBulletinRecoveryReader,
+  createOfficialBulletinSecureIssuanceOrchestrator,
+  OfficialBulletinIssuanceServiceError,
+  registerOfficialBulletinRectificationRoute,
+  registerOfficialBulletinRevocationRoute,
+  registerOfficialBulletinSecureIssuanceRoutes,
+} from './src/lib/officialBulletinIssuanceService.ts';
 import { registerClassRankingRoute } from './src/lib/classRankingApi.ts';
 import { registerClassSubjectPivotRoute } from './src/lib/classSubjectPivotApi.ts';
 import { registerParentSchoolAdminWhatsAppRoute } from './src/lib/parentSchoolAdminWhatsAppApi.ts';
@@ -2774,6 +2803,10 @@ export async function createApp() {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    if (req.method === 'GET' && req.path === '/verify-official-bulletin') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    }
     res.setHeader(
       'Permissions-Policy',
       req.method === 'GET' && (req.path === '/' || req.path === '/login')
@@ -2796,6 +2829,7 @@ export async function createApp() {
       req.path.startsWith('/api') ||
       req.path === '/login' ||
       req.path === '/politique-confidentialite' ||
+      (req.method === 'GET' && req.path === '/verify-official-bulletin') ||
       req.path.startsWith('/assets') ||
       req.path.startsWith('/@') ||
       req.path.startsWith('/node_modules') ||
@@ -2891,7 +2925,17 @@ export async function createApp() {
 
   app.use(async (req: AuthRequest, res, next) => {
     if (!req.path.startsWith('/api/') || req.path.startsWith('/api/internal/')) return next();
-    if (req.path === '/api/health' || suspensionExemptPaths.has(req.path)) return next();
+    const isPublicOfficialBulletinVerificationRequest =
+      process.env.OFFICIAL_BULLETIN_PUBLIC_VERIFICATION_ENABLED === 'true'
+      && (req.method === 'GET' || req.method === 'POST')
+      && req.path === '/api/official-bulletins/verify';
+    if (
+      req.path === '/api/health'
+      || suspensionExemptPaths.has(req.path)
+      || isPublicOfficialBulletinVerificationRequest
+    ) {
+      return next();
+    }
 
     requireAuth(req, res, async (authError?: unknown) => {
       if (res.headersSent) return;
@@ -2925,9 +2969,157 @@ export async function createApp() {
     });
   });
 
-  registerBulletinGenerateRoute(app, { resolveActor });
+  const officialBulletinIssuanceRegistry = createPostgresOfficialBulletinIssuanceRegistry();
+  const officialBulletinPublicationRegistry = createPostgresOfficialBulletinPublicationRegistry();
+  const officialBulletinConfigurationIssues: string[] = [];
+  let officialBulletinEncryptedArchive: ReturnType<typeof loadOfficialBulletinArchiveEncryptionService> | null = null;
+  const officialBulletinArchiveStorageMode =
+    process.env.OFFICIAL_BULLETIN_ARCHIVE_STORAGE?.trim().toLowerCase() ?? 's3';
+  try {
+    officialBulletinEncryptedArchive = loadOfficialBulletinArchiveEncryptionService(
+      createConfiguredOfficialBulletinEncryptedArchiveStorage(),
+    );
+  } catch {
+    if (officialBulletinArchiveStorageMode === 'local') {
+      officialBulletinConfigurationIssues.push(
+        'Local official archive storage requires a development server, loopback PostgreSQL, a non-staging/non-production database, and valid archive encryption keys.',
+      );
+    } else if (officialBulletinArchiveStorageMode === 's3') {
+      officialBulletinConfigurationIssues.push(
+        'Configure FILE_STORAGE_PROVIDER=s3, S3_BUCKET, S3-compatible credentials, OFFICIAL_BULLETIN_ARCHIVE_ENCRYPTION_ACTIVE_KEY_ID and OFFICIAL_BULLETIN_ARCHIVE_ENCRYPTION_KEYS_JSON.',
+      );
+    } else {
+      officialBulletinConfigurationIssues.push(
+        'OFFICIAL_BULLETIN_ARCHIVE_STORAGE must be either "local" or "s3".',
+      );
+    }
+  }
+
+  let officialBulletinAssertionKeyring: ReturnType<typeof loadOfficialBulletinAssertionKeyring> | null = null;
+  try {
+    officialBulletinAssertionKeyring = loadOfficialBulletinAssertionKeyring();
+  } catch {
+    officialBulletinConfigurationIssues.push(
+      'The OFFICIAL_BULLETIN_ASSERTION_ACTIVE_KEY_ID and OFFICIAL_BULLETIN_ASSERTION_KEYS_JSON keyring must be configured.',
+    );
+  }
+  const officialBulletinRecoveryReader = officialBulletinAssertionKeyring
+    ? createOfficialBulletinRecoveryReader({
+      registry: officialBulletinPublicationRegistry,
+      assertionKeyring: officialBulletinAssertionKeyring,
+    })
+    : null;
+
+  registerBulletinPdfRoute(app, {
+    resolveActor,
+    automaticIssuanceEnabled: () => (
+      process.env.OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED === 'true'
+    ),
+    readOfficialPdfPolicy: async (input) => {
+      if (!officialBulletinRecoveryReader) {
+        throw new OfficialBulletinIssuanceServiceError(
+          'OFFICIAL_BULLETIN_RECOVERY_UNAVAILABLE',
+          'The official bulletin PDF policy reader is not configured.',
+        );
+      }
+      const history = await officialBulletinRecoveryReader.readHistory({
+        request: input.request as AuthRequest,
+        targetSchoolId: input.schoolId,
+        studentId: input.studentId,
+        academicYearId: input.academicYearId,
+        termId: input.termId,
+      });
+      if (!history || typeof history !== 'object' || Array.isArray(history)) {
+        throw new OfficialBulletinIssuanceServiceError(
+          'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+          'PostgreSQL did not confirm the official bulletin history.',
+        );
+      }
+      const record = history as Record<string, unknown>;
+      const hasOfficialState = ['preparations', 'issuances', 'versions'].some((field) => (
+        Array.isArray(record[field]) && (record[field] as unknown[]).length > 0
+      ));
+      return hasOfficialState ? 'block_historical' : 'allow_historical_when_feature_off';
+    },
+  });
+
+  let officialBulletinOrchestrator: ReturnType<typeof createOfficialBulletinSecureIssuanceOrchestrator> | null = null;
+  if (officialBulletinEncryptedArchive && officialBulletinAssertionKeyring) {
+    try {
+      const officialBulletinSigningKeyring = createOfficialBulletinKeyring();
+      const officialBulletinQrTokenCipher = loadOfficialBulletinQrTokenCipher();
+      officialBulletinOrchestrator = createOfficialBulletinSecureIssuanceOrchestrator({
+        issuanceRegistry: officialBulletinIssuanceRegistry,
+        publicationRegistry: officialBulletinPublicationRegistry,
+        encryptedArchive: officialBulletinEncryptedArchive,
+        dataProvider: createDbBulletinPdfDataProvider(),
+        keyring: officialBulletinSigningKeyring,
+        assertionKeyring: officialBulletinAssertionKeyring,
+        qrTokenCipher: officialBulletinQrTokenCipher,
+      });
+    } catch {
+      officialBulletinConfigurationIssues.push(
+        'Configure BULLETIN_TRUSTED_PUBLIC_KEYS_JSON, BULLETIN_SIGNING_KEY_ID, BULLETIN_SIGNING_PRIVATE_KEY_PEM, BULLETIN_QR_ENCRYPTION_ACTIVE_KEY_ID and BULLETIN_QR_ENCRYPTION_KEYS_JSON.',
+      );
+    }
+  }
+
+  registerOfficialBulletinSecureIssuanceRoutes(
+    app,
+    {
+      orchestrator: officialBulletinOrchestrator,
+      recoveryReader: officialBulletinRecoveryReader,
+      encryptedArchive: officialBulletinEncryptedArchive,
+      configurationIssues: [...new Set(officialBulletinConfigurationIssues)],
+    },
+    { verifyMiddleware: requireAuth },
+  );
+  registerBulletinGenerateRoute(app, {
+    resolveActor,
+    readOfficialHistory: (input) => {
+      if (!officialBulletinRecoveryReader) {
+        throw new OfficialBulletinIssuanceServiceError(
+          'OFFICIAL_BULLETIN_RECOVERY_UNAVAILABLE',
+          'The official bulletin history reader is not configured.',
+        );
+      }
+      return officialBulletinRecoveryReader.readHistory({
+        ...input,
+        request: input.request as AuthRequest,
+      });
+    },
+    issueOfficialAutomatically: (input) => {
+      if (!officialBulletinOrchestrator) {
+        throw new OfficialBulletinIssuanceServiceError(
+          'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
+          'Secure official bulletin issuance is not configured.',
+        );
+      }
+      return officialBulletinOrchestrator.issueAutomatically({
+        ...input,
+        request: input.request as AuthRequest,
+      });
+    },
+  });
   registerBulletinReadRoutes(app, { resolveActor });
-  registerBulletinPdfRoute(app, { resolveActor });
+  registerOfficialBulletinRectificationRoute(
+    app,
+    createOfficialBulletinRectificationService({
+      registry: officialBulletinIssuanceRegistry,
+    }),
+  );
+  registerOfficialBulletinRevocationRoute(
+    app,
+    createOfficialBulletinRevocationService({
+      registry: officialBulletinIssuanceRegistry,
+    }),
+  );
+  if (process.env.OFFICIAL_BULLETIN_PUBLIC_VERIFICATION_ENABLED === 'true') {
+    const verificationService = createOfficialBulletinVerificationService({
+      abuseGuard: createOfficialBulletinVerificationAbuseGuard(),
+    });
+    registerOfficialBulletinVerificationRoute(app, verificationService);
+  }
   registerClassRankingRoute(app, { resolveActor });
   registerClassSubjectPivotRoute(app, { resolveActor });
   registerParentSchoolAdminWhatsAppRoute(app, { resolveActor });
@@ -20513,7 +20705,7 @@ export async function startServer() {
     console.warn('Skipping database initialization because ECOLETRACK_SKIP_LOCAL_DB_INIT=true in development mode.');
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  app.listen(PORT, process.env.ECOLETRACK_BIND_HOST || '0.0.0.0', () => {
     // Print registered routes for debugging
     try {
       const routes: string[] = [];

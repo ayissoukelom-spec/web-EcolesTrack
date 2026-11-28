@@ -490,6 +490,7 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}): Pro
     (error as any).status = response.status;
     if (typeof errBody.code === 'string') (error as any).code = errBody.code;
     if (typeof errBody.schoolId === 'number') (error as any).schoolId = errBody.schoolId;
+    if (Array.isArray(errBody.candidates)) (error as any).candidates = errBody.candidates;
     if (errBody.gpsDiagnostic
       && typeof errBody.gpsDiagnostic === 'object'
       && !Array.isArray(errBody.gpsDiagnostic)) {
@@ -538,7 +539,11 @@ export async function apiFetchBlob(endpoint: string, options: RequestInit = {}):
   } as Record<string, string>;
   const requestAccessToken = getRequestAccessToken(mergedHeaders);
 
-  if (mergedHeaders['Content-Type']) {
+  if (
+    mergedHeaders['Content-Type']
+    && typeof FormData !== 'undefined'
+    && options.body instanceof FormData
+  ) {
     delete mergedHeaders['Content-Type'];
   }
 
@@ -677,24 +682,68 @@ export async function fetchBulletinDetail(id: number): Promise<BulletinDetail> {
   return apiFetch(`/api/bulletins/${id}`);
 }
 
-export async function generateBulletin(studentId: number, termId: number): Promise<{ id?: number }> {
+export interface OfficialBulletinIssuanceDownloadReference {
+  schoolId: number;
+  officialBulletinId: number;
+  versionId: number;
+  issuanceId: number;
+  idempotencyKey: string;
+  copyKind: 'first' | 'duplicate';
+  copyNumber: number;
+}
+
+export interface OfficialBulletinGenerationResult {
+  decision: string;
+  schoolId: number;
+  officialBulletinId: number;
+  versionId: number;
+  issuanceId: number;
+  copyKind: 'first' | 'duplicate';
+  copyNumber: number;
+  status: string;
+  resumed: boolean;
+  idempotencyKey: string;
+}
+
+export async function generateBulletin(
+  studentId: number,
+  termId: number,
+  idempotencyKey?: string,
+): Promise<{ id?: number; officialIssuance?: OfficialBulletinGenerationResult }> {
   return apiFetch('/api/bulletins/generate', {
     method: 'POST',
-    body: JSON.stringify({ studentId, termId }),
+    body: JSON.stringify({
+      studentId,
+      termId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    }),
   });
 }
 
-export async function generateBulletinClass(classId: number, termId: number): Promise<{
+export async function generateBulletinClass(
+  classId: number,
+  termId: number,
+  idempotencyKey?: string,
+): Promise<{
   generationId: number;
   status: 'completed' | 'incomplete' | 'failed';
   expectedCount: number;
   completedCount: number;
   bulletinIds: number[];
-  bulletins: Array<{ id: number; studentId: number }>;
+  bulletins: Array<{
+    id: number;
+    studentId: number;
+    officialIssuance?: OfficialBulletinGenerationResult;
+  }>;
+  failedBulletins?: Array<{ studentId: number; code: string | null; message: string }>;
 }> {
   return apiFetch('/api/bulletins/generate-class', {
     method: 'POST',
-    body: JSON.stringify({ classId, termId }),
+    body: JSON.stringify({
+      classId,
+      termId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    }),
   });
 }
 
@@ -708,6 +757,57 @@ export async function downloadBulletinsPdfBatch(ids: number[]): Promise<Blob> {
   const params = new URLSearchParams();
   params.set('ids', uniqueIds.join(','));
   return apiFetchBlob(`/api/bulletins/pdf/batch?${params.toString()}`);
+}
+
+export async function downloadOfficialBulletinPdf(
+  reference: OfficialBulletinIssuanceDownloadReference,
+): Promise<Blob> {
+  const params = new URLSearchParams({
+    schoolId: String(reference.schoolId),
+    officialBulletinId: String(reference.officialBulletinId),
+  });
+  return apiFetchBlob(
+    `/api/official-bulletins/versions/${reference.versionId}/issuances/${reference.issuanceId}/pdf?${params.toString()}`,
+    { headers: { 'Idempotency-Key': reference.idempotencyKey } },
+  );
+}
+
+export async function downloadOfficialBulletinsPdfBatch(
+  references: OfficialBulletinIssuanceDownloadReference[],
+): Promise<Blob> {
+  if (references.length === 0) throw new Error('Aucun bulletin officiel sélectionné');
+  if (references.length > 500) throw new Error('La sélection dépasse le nombre maximal de bulletins.');
+  const issuanceIds = new Set(references.map((reference) => reference.issuanceId));
+  const bulletinIds = new Set(references.map((reference) => reference.officialBulletinId));
+  if (issuanceIds.size !== references.length || bulletinIds.size !== references.length) {
+    throw new Error('La sélection contient des références officielles dupliquées.');
+  }
+  return apiFetchBlob('/api/official-bulletins/pdfs/batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ references }),
+  });
+}
+
+export async function fetchOfficialBulletinIssuanceStatus(
+  reference: OfficialBulletinIssuanceDownloadReference,
+): Promise<{
+  officialBulletinId: number;
+  versionId: number;
+  issuanceId: number;
+  copyKind: 'first' | 'duplicate';
+  copyNumber: number;
+  status: string;
+  downloadStatus: string;
+}> {
+  const params = new URLSearchParams({
+    schoolId: String(reference.schoolId),
+    officialBulletinId: String(reference.officialBulletinId),
+  });
+  return apiFetch(
+    `/api/official-bulletins/versions/${reference.versionId}/issuances/${reference.issuanceId}?${params.toString()}`,
+    { headers: { 'Idempotency-Key': reference.idempotencyKey } },
+  );
 }
 
 export async function fetchClassExamConfigurations(filters: { schoolId?: number; academicYearId?: number } = {}): Promise<ClassExamConfiguration[]> {

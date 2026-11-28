@@ -1,11 +1,14 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import BulletinsView from './BulletinsView';
 import ParentNotesView from './ParentNotesView';
-import { apiFetch } from '../lib/api.ts';
+import { apiFetch, fetchBulletinDetail } from '../lib/api.ts';
+import type { BulletinDetail, BulletinListItem } from '../types.ts';
 
 const mockRole = vi.hoisted(() => ({ value: 'super_admin' }));
 const mockResetBulletinDetail = vi.hoisted(() => vi.fn());
+const mockBulletinItems = vi.hoisted(() => ({ value: [] as BulletinListItem[] }));
+const mockRunOfficialMany = vi.hoisted(() => vi.fn());
 
 vi.mock('../contexts/AuthContext.tsx', () => ({
   useAuth: () => ({
@@ -24,7 +27,7 @@ vi.mock('../contexts/AuthContext.tsx', () => ({
 
 vi.mock('../hooks/useBulletinsList.ts', () => ({
   useBulletinsList: () => ({
-    items: [],
+    items: mockBulletinItems.value,
     total: 0,
     loading: false,
     error: null,
@@ -62,8 +65,10 @@ vi.mock('../hooks/useDownloadBulletinPDF.ts', () => ({
     batchLoading: false,
     error: null,
     isDownloading: () => false,
+    setError: vi.fn(),
     run: vi.fn(),
     runMany: vi.fn(),
+    runOfficialMany: mockRunOfficialMany,
   }),
 }));
 
@@ -78,7 +83,12 @@ describe('BulletinsView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockRole.value = 'super_admin';
+    mockBulletinItems.value = [];
+    vi.mocked(fetchBulletinDetail).mockReset();
     vi.mocked(apiFetch).mockReset().mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/bulletins/generation-mode') {
+        return { automaticIssuanceEnabled: false } as any;
+      }
       if (endpoint === '/api/school-terms') {
         return [{ id: 7, name: 'Trimestre 1', startDate: '2026-01-01', endDate: '2026-12-31' }] as any;
       }
@@ -111,7 +121,135 @@ describe('BulletinsView', () => {
     expect(schoolSelect).toHaveTextContent('École sans classe');
   });
 
-  it('uses loaded School Admin classes and students without resetting the context while bulletin data loads', () => {
+  it('uses the selected school scope for official batch downloads of shared classes', async () => {
+    const bulletins: BulletinListItem[] = Array.from({ length: 13 }, (_, index) => ({
+      id: 570 + index,
+      studentId: 10 + index,
+      studentName: `Élève ${index + 1}`,
+      classId: 53,
+      className: '5ème',
+      schoolYearId: 2,
+      schoolYearName: '2026',
+      termId: 8,
+      termName: '1er Trimestre',
+      average: 11.92,
+      rank: null,
+      mention: 'Passable',
+      appreciation: null,
+      generatedAt: null,
+      createdAt: null,
+      updatedAt: null,
+    }));
+    mockBulletinItems.value = bulletins;
+    const bulletinsById = new Map(bulletins.map((bulletin) => [bulletin.id, bulletin]));
+    vi.mocked(fetchBulletinDetail).mockImplementation(async (id) => {
+      const selectedBulletin = bulletinsById.get(id);
+      if (!selectedBulletin) throw new Error(`Unexpected bulletin ${id}.`);
+      return {
+        ...selectedBulletin,
+        totalPoints: 0,
+        totalCoefficients: 0,
+        absences: 0,
+        retards: 0,
+        lines: [],
+      } satisfies BulletinDetail;
+    });
+    vi.mocked(apiFetch).mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/bulletins/generation-mode') {
+        return { automaticIssuanceEnabled: true } as any;
+      }
+      if (endpoint === '/api/official-bulletins/issuances/availability') {
+        return {
+          canReadHistory: true,
+          canIssue: true,
+          issueCode: null,
+        } as any;
+      }
+      if (endpoint.startsWith('/api/official-bulletins/history?')) {
+        const studentId = Number(new URLSearchParams(endpoint.split('?')[1]).get('studentId'));
+        const index = studentId - 10;
+        const officialBulletinId = 17 + index;
+        const issuanceId = 23 + index;
+        return {
+          state: 'issued',
+          officialBulletinId,
+          officialNumber: `ETB-${String(officialBulletinId).padStart(9, '0')}`,
+          versions: [{
+            id: issuanceId,
+            versionNumber: 1,
+            sourceBulletinId: index % 2 === 0 ? 546 + index : null,
+            status: 'issued',
+          }],
+          events: [],
+          preparations: [],
+          issuances: [{
+            id: issuanceId,
+            versionId: issuanceId,
+            versionNumber: 1,
+            attemptNumber: 1,
+            copyKind: 'first',
+            copyNumber: 1,
+            issuanceId,
+            status: 'completed',
+            idempotencyKey: `issuance-key-${issuanceId}`,
+            createdAt: null,
+            completedAt: null,
+            downloadStatus: 'available',
+            blockedReasonCode: null,
+          }],
+        };
+      }
+      return [] as any;
+    });
+
+    render(
+      <BulletinsView
+        schoolsList={[{ id: 2, name: 'École B' }]}
+        schoolFilterId={2}
+        classesList={[{ id: 53, schoolId: null, academicYearId: 2, name: '5ème' }]}
+        studentsList={bulletins.map((bulletin) => ({
+          id: bulletin.studentId,
+          schoolId: 2,
+          classId: 53,
+          className: '5ème',
+          firstName: 'Élève',
+          lastName: String(bulletin.studentId),
+        }))}
+        evaluationsList={[]}
+        gradesList={[]}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByText('Bulletins officiels')).not.toBeInTheDocument();
+      expect(screen.queryByText('Registre des bulletins officiels')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Historique officiel/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Télécharger le PDF officiel' })).not.toBeInTheDocument();
+    });
+    bulletins.forEach((bulletin) => {
+      fireEvent.click(within(
+        screen.getByRole('button', { name: new RegExp(`ID ${bulletin.id}`) }),
+      ).getByRole('checkbox'));
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Telecharger la selection (13)' }));
+
+    await waitFor(() => {
+      const [references] = mockRunOfficialMany.mock.calls[0];
+      expect(references).toHaveLength(13);
+      expect(new Set(references.map((reference) => reference.issuanceId)).size).toBe(13);
+      expect(new Set(references.map((reference) => reference.officialBulletinId)).size).toBe(13);
+      expect(references).toEqual(expect.arrayContaining(bulletins.map((bulletin, index) => (
+        expect.objectContaining({
+          schoolId: 2,
+          officialBulletinId: 17 + index,
+          issuanceId: 23 + index,
+        })
+      ))));
+    });
+    expect(apiFetch).toHaveBeenCalledWith(expect.stringContaining('schoolId=2'));
+  });
+
+  it('uses loaded School Admin classes and students without resetting the context while bulletin data loads', async () => {
     mockRole.value = 'school_admin';
     const onSchoolFilterChange = vi.fn();
     render(
@@ -141,33 +279,37 @@ describe('BulletinsView', () => {
     expect(studentSelect).toBeEnabled();
     expect(studentSelect).toHaveTextContent('Dupont Alice - 6A');
     expect(screen.getByText('Chargement des évaluations et des notes…')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Generer le bulletin' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Generer la classe (1)' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Générer le bulletin' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Générer la classe (1)' })).toBeDisabled();
   });
 
   it('distinguishes loading, empty, and failed student lookups without evaluations or grades', () => {
     const props = {
       schoolsList: [],
-      classesList: [],
+      classesList: [{ id: 10, schoolId: 1, academicYearId: 1, name: '6A' }],
       studentsList: [],
       evaluationsList: [],
       gradesList: [],
     };
     const { rerender } = render(
-      <BulletinsView {...props} studentsLoadState="loading" />,
+      <BulletinsView {...props} classesLoadState="ready" studentsLoadState="loading" />,
     );
 
+    const classSelect = screen.getAllByRole('combobox')[1];
     const studentSelect = screen.getAllByRole('combobox')[2];
+    expect(classSelect).toBeEnabled();
     expect(studentSelect).toBeDisabled();
-    expect(screen.getByRole('status')).toHaveTextContent('Chargement des élèves…');
+    expect(screen.getAllByText('Chargement des élèves…').length).toBeGreaterThan(0);
 
-    rerender(<BulletinsView {...props} studentsLoadState="ready" />);
+    rerender(<BulletinsView {...props} classesLoadState="ready" studentsLoadState="ready" />);
+    expect(classSelect).toBeEnabled();
     expect(studentSelect).toBeEnabled();
     expect(screen.getByText('Aucun élève correspondant aux filtres.')).toBeInTheDocument();
 
     rerender(
       <BulletinsView
         {...props}
+        classesLoadState="ready"
         studentsLoadState="error"
         studentLoadError="Échec du chargement des élèves."
       />,
@@ -236,8 +378,8 @@ describe('BulletinsView', () => {
     fireEvent.change(screen.getAllByRole('combobox')[1], { target: { value: '10' } });
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Mathématiques');
-    expect(screen.getByRole('button', { name: 'Generer le bulletin' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Generer la classe (1)' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Générer le bulletin' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Générer la classe (1)' })).toBeDisabled();
   });
 
   it('allows generation with excluded exercises when every selected subject has a composition', async () => {
@@ -260,8 +402,8 @@ describe('BulletinsView', () => {
 
     await waitFor(() => {
       expect(screen.queryByRole('alert')).toBeNull();
-      expect(screen.getByRole('button', { name: 'Generer le bulletin' })).toBeEnabled();
-      expect(screen.getByRole('button', { name: 'Generer la classe (1)' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Générer le bulletin' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Générer la classe (1)' })).toBeEnabled();
     });
   });
 
@@ -285,7 +427,7 @@ describe('BulletinsView', () => {
 
     await waitFor(() => {
       expect(screen.queryByRole('alert')).toBeNull();
-      expect(screen.getByRole('button', { name: 'Generer le bulletin' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Générer le bulletin' })).toBeEnabled();
     });
   });
 

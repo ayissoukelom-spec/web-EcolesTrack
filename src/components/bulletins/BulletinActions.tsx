@@ -21,6 +21,7 @@ interface BulletinActionsProps {
   generateSuccess: string | null;
   canGenerateClassBulk: boolean;
   generateClassStudentsCount: number;
+  isResumingClassGeneration: boolean;
   compositionValidationMessage: string | null;
   studentsLoadState: 'loading' | 'ready' | 'error';
   studentLoadError: string | null;
@@ -57,6 +58,7 @@ export default function BulletinActions({
   generateSuccess,
   canGenerateClassBulk,
   generateClassStudentsCount,
+  isResumingClassGeneration,
   compositionValidationMessage,
   studentsLoadState,
   studentLoadError,
@@ -188,7 +190,7 @@ export default function BulletinActions({
               disabled={isGenerateLoading || generationDataLoadState !== 'ready' || !hasSelectedBulletinEvaluations || !!compositionValidationMessage}
               className="rounded-xl px-4 py-2 bg-indigo-600 text-white font-semibold text-sm hover:bg-indigo-700 disabled:opacity-60"
             >
-              {isGenerateLoading ? 'Generation...' : 'Generer le bulletin'}
+              {isGenerateLoading ? 'Génération en cours…' : 'Générer le bulletin'}
             </button>
 
             <button
@@ -197,7 +199,11 @@ export default function BulletinActions({
               onClick={onGenerateClassSubmit}
               className="rounded-xl px-4 py-2 border border-emerald-200 text-emerald-700 bg-emerald-50 font-semibold text-sm hover:bg-emerald-100 disabled:opacity-60"
             >
-              {isGenerateLoading ? 'Generation...' : `Generer la classe (${generateClassStudentsCount})`}
+              {isGenerateLoading
+                ? 'Génération en cours…'
+                : isResumingClassGeneration
+                  ? 'Reprendre la génération incomplète'
+                  : `Générer la classe (${generateClassStudentsCount})`}
             </button>
           </div>
 

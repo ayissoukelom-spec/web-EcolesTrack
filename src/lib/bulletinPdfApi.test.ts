@@ -66,6 +66,7 @@ const actor: BulletinPdfActor = {
 const snapshotData: BulletinPdfData = {
   id: 1,
   studentId: 10,
+  schoolId: 1,
   studentName: 'Alice Dupont',
   studentMatricule: '00001N',
   studentGender: 'F',
@@ -1504,6 +1505,7 @@ const createApp = (
     resolveActor: async () => currentActor,
     dataProvider: provider,
     pdfGenerator,
+    readOfficialPdfPolicy: async () => 'allow_historical_when_feature_off',
   });
 
   return app;

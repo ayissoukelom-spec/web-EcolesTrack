@@ -7,7 +7,9 @@ import {
   popGraphicsState,
   pushGraphicsState,
   rgb,
+  type PDFFont,
 } from 'pdf-lib';
+import fontkit from '@pdf-lib/fontkit';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { db } from '../db/index.ts';
@@ -63,9 +65,37 @@ import studentAccess, { getActiveStudentsForClassScope } from './studentAccess';
 import { normalizeClassProgressionCode } from './classProgression';
 import { resolveExamPromotionDecision, isExamResultStatus, isExamType, type ExamResultStatus } from './examDecision';
 import { selectPreferredClassExamConfiguration } from './classExamConfiguration';
+import {
+  formatOfficialBulletinPdfNumberFixed as formatPdfDisplayNumberFixed,
+  formatPromotionDecisionForPdf,
+  getFrenchLevelTokenDetails,
+  resolveOfficialBulletinPdfHeadAppreciation,
+  resolveOfficialBulletinPdfSanctions,
+} from './officialBulletinPdfText.ts';
+import {
+  OFFICIAL_BULLETIN_RENDER_TEMPLATE_V1,
+  createOfficialBulletinRenderTemplateV1,
+  serializeOfficialBulletinRenderTemplateV1,
+  validateOfficialBulletinRenderTemplateV1,
+} from './officialBulletinSnapshotV1.ts';
+import type {
+  OfficialBulletinSnapshotV1,
+  OfficialBulletinSnapshotV1Line,
+} from './officialBulletinSnapshotV1.ts';
+import type {
+  OfficialBulletinSnapshotRenderAssetsV1,
+} from './officialBulletinSnapshotProducer.ts';
+export {
+  OFFICIAL_BULLETIN_RENDER_TEMPLATE_V1,
+  createOfficialBulletinRenderTemplateV1,
+  serializeOfficialBulletinRenderTemplateV1,
+  validateOfficialBulletinRenderTemplateV1,
+};
+export type { OfficialBulletinRenderTemplateV1 } from './officialBulletinSnapshotV1.ts';
 import { readStoredFile } from './fileStorage';
 import { normalizeClassNameForDisplay } from './classDisplay';
 import { getParentChildStudentIds } from './parentStudentAccess.ts';
+export { formatPromotionDecisionForPdf } from './officialBulletinPdfText.ts';
 import {
   getCompleteBulletinAttendanceSnapshot,
   unjustifiedAbsenceCondition,
@@ -185,6 +215,7 @@ export interface PreviousPeriodSummary {
 
 export interface BulletinPdfData {
   id: number;
+  schoolId?: number | null;
   studentId: number;
   studentName: string;
   studentMatricule?: string | null;
@@ -304,7 +335,7 @@ export interface BulletinPdfTemplate {
   logoFilePath?: string;
 }
 
-const DEFAULT_TEMPLATE: BulletinPdfTemplate = {
+export const DEFAULT_TEMPLATE: BulletinPdfTemplate = {
   primaryColor: '#1f2937',
   secondaryColor: '#e5e7eb',
   textColor: '#111827',
@@ -366,18 +397,6 @@ export const formatPdfDisplayNumber = (value: number | string | null | undefined
   if (Number.isInteger(numericValue)) return String(numericValue);
 
   return numericValue.toFixed(2).replace('.', ',').replace(/,?0+$/, '');
-};
-
-const formatPdfDisplayNumberFixed = (value: number | string | null | undefined): string => {
-  if (value == null || value === '') return '-';
-  if (typeof value === 'string' && value.trim() === '-') return '-';
-
-  const numericValue = typeof value === 'string'
-    ? Number(value.trim().replace(',', '.'))
-    : Number(value);
-
-  if (!Number.isFinite(numericValue)) return '-';
-  return numericValue.toFixed(2);
 };
 
 const formatGeneralRankLabel = (value: number | string | null | undefined): string => {
@@ -724,7 +743,27 @@ const sanitizePdfText = (value: string): string => {
 
 const sanitizePdfTextPreservingAccents = sanitizePdfText;
 
-const loadPdfFonts = async (pdf: PDFDocument) => {
+interface BulletinPdfFontBytes {
+  readonly regular: Buffer;
+  readonly bold: Buffer;
+  readonly boldItalic: Buffer;
+}
+
+interface BulletinPdfFontSet {
+  readonly regular: PDFFont;
+  readonly bold: PDFFont;
+  readonly boldItalic: PDFFont;
+}
+
+interface BulletinPdfFontLoadOptions {
+  readonly onSubstage?: (substage: string) => void;
+  readonly onCandidateError?: (error: unknown) => void;
+}
+
+const loadBulletinPdfFontResources = async (
+  pdf: PDFDocument,
+  options: BulletinPdfFontLoadOptions = {},
+): Promise<{ readonly bytes: BulletinPdfFontBytes; readonly fonts: BulletinPdfFontSet } | null> => {
   const candidates = [
     { regular: 'C:/Windows/Fonts/calibri.ttf', bold: 'C:/Windows/Fonts/calibrib.ttf', boldItalic: 'C:/Windows/Fonts/calibriz.ttf' },
     { regular: 'C:/Windows/Fonts/segoeui.ttf', bold: 'C:/Windows/Fonts/segoeuib.ttf', boldItalic: 'C:/Windows/Fonts/segoeuiz.ttf' },
@@ -733,15 +772,32 @@ const loadPdfFonts = async (pdf: PDFDocument) => {
 
   for (const candidate of candidates) {
     try {
-      return {
-        regular: await pdf.embedFont(await readFile(candidate.regular)),
-        bold: await pdf.embedFont(await readFile(candidate.bold)),
-        boldItalic: await pdf.embedFont(await readFile(candidate.boldItalic)),
+      options.onSubstage?.('render_font_file_read');
+      const bytes = {
+        regular: await readFile(candidate.regular),
+        bold: await readFile(candidate.bold),
+        boldItalic: await readFile(candidate.boldItalic),
       };
-    } catch {
-      // Fall back to built-in fonts if a local TTF is unavailable.
+      options.onSubstage?.('render_font_embed_regular');
+      const regular = await pdf.embedFont(bytes.regular);
+      options.onSubstage?.('render_font_embed_bold');
+      const bold = await pdf.embedFont(bytes.bold);
+      options.onSubstage?.('render_font_embed_bold_italic');
+      const boldItalic = await pdf.embedFont(bytes.boldItalic);
+      const fonts = { regular, bold, boldItalic };
+      return { bytes, fonts };
+    } catch (error) {
+      options.onCandidateError?.(error);
+      continue;
     }
   }
+
+  return null;
+};
+
+const loadPdfFonts = async (pdf: PDFDocument) => {
+  const resources = await loadBulletinPdfFontResources(pdf);
+  if (resources) return resources.fonts;
 
   return {
     regular: await pdf.embedFont(StandardFonts.TimesRoman),
@@ -749,6 +805,69 @@ const loadPdfFonts = async (pdf: PDFDocument) => {
     boldItalic: await pdf.embedFont(StandardFonts.TimesRomanBoldItalic),
   };
 };
+
+export async function loadOfficialBulletinSnapshotRenderResources(
+  data: BulletinPdfData,
+  onDiagnosticSubstage?: (substage: string) => void,
+): Promise<{
+  readonly templateBytes: Uint8Array;
+  readonly fonts: BulletinPdfFontBytes;
+  readonly logo: { readonly sourcePath: string; readonly bytes: Uint8Array } | null;
+}> {
+  const probePdf = await PDFDocument.create();
+  onDiagnosticSubstage?.('render_fontkit_register');
+  try {
+    probePdf.registerFontkit(fontkit);
+  } catch (cause) {
+    const error = new Error(
+      'Official bulletin rendering could not register the required fontkit implementation.',
+    );
+    Object.assign(error, {
+      code: 'OFFICIAL_BULLETIN_RENDER_FONTKIT_UNAVAILABLE',
+      cause,
+    });
+    throw error;
+  }
+  let lastFontCandidateError: unknown;
+  const fontResources = await loadBulletinPdfFontResources(probePdf, {
+    onSubstage: onDiagnosticSubstage,
+    onCandidateError: (error) => {
+      lastFontCandidateError = error;
+    },
+  });
+  if (!fontResources) {
+    const error = new Error(
+      'Official bulletin rendering requires the exact regular, bold, and bold-italic TTF files successfully embedded by the existing PDF generator. The built-in fallback fonts have no recoverable source bytes.',
+    );
+    Object.assign(error, {
+      code: 'OFFICIAL_BULLETIN_RENDER_FONT_RESOURCES_UNAVAILABLE',
+      ...(lastFontCandidateError === undefined ? {} : { cause: lastFontCandidateError }),
+    });
+    throw error;
+  }
+
+  const logoPath = data.school?.logoPath?.trim() || null;
+  onDiagnosticSubstage?.('render_logo_read');
+  const logoBytes = logoPath
+    ? await readStoredFile('school-logos', logoPath)
+    : null;
+  if (logoPath && !logoBytes) {
+    const error = new Error(
+      'Official bulletin rendering requires the actual stored school logo bytes; the configured logo could not be read.',
+    );
+    Object.assign(error, { code: 'OFFICIAL_BULLETIN_RENDER_LOGO_UNAVAILABLE' });
+    throw error;
+  }
+
+  onDiagnosticSubstage?.('render_template_serialize');
+  return {
+    templateBytes: serializeOfficialBulletinRenderTemplateV1(),
+    fonts: fontResources.bytes,
+    logo: logoPath && logoBytes
+      ? { sourcePath: logoPath, bytes: logoBytes }
+      : null,
+  };
+}
 
 export const BULLETIN_FINAL_AVERAGE_LABEL = 'Note /20';
 export const BULLETIN_BODY_VERTICAL_OFFSET = 10;
@@ -1420,6 +1539,7 @@ export const createDbBulletinPdfDataProvider = (): BulletinPdfDataProvider => ({
 
     return {
       id: header.id,
+      schoolId: header.studentSchoolId,
       studentId: header.studentId,
       studentName: `${header.studentLastName} ${header.studentFirstName}`.trim(),
       studentMatricule: header.studentMatricule,
@@ -1483,48 +1603,6 @@ const drawText = (
     color,
     font,
   });
-};
-
-const normalizeFrenchLevelToken = (value: string): string => value.trim().replace(/[\u00A0\s]+/g, '');
-
-const getFrenchLevelTokenDetails = (value: string): { main: string; suffix: string; suffixSize: number; suffixRise: number; width: number } | null => {
-  const normalized = normalizeFrenchLevelToken(value).toLowerCase();
-
-  if (/^[6543](?:e|eme|ème)$/.test(normalized)) {
-    const main = normalized[0];
-    return { main, suffix: 'ème', suffixSize: 7.5, suffixRise: 4.5, width: 0 };
-  }
-
-  if (/^1(?:er|ere|ère)$/.test(normalized)) {
-    return { main: '1', suffix: 'ère', suffixSize: 7.5, suffixRise: 4.5, width: 0 };
-  }
-
-  if (/^2(?:de|nde)$/.test(normalized)) {
-    return { main: '2', suffix: 'nde', suffixSize: 7.5, suffixRise: 4.5, width: 0 };
-  }
-
-  if (/^2(?:e|eme|ème)$/.test(normalized)) {
-    return { main: '2', suffix: 'ème', suffixSize: 7.5, suffixRise: 4.5, width: 0 };
-  }
-
-  if (/^(?:t(?:le|l[eé])|terminale)$/.test(normalized)) {
-    return { main: 'T', suffix: 'le', suffixSize: 7.5, suffixRise: 4.5, width: 0 };
-  }
-
-  return null;
-};
-
-export const formatPromotionDecisionForPdf = (value: string): string => {
-  const trimmed = value.trim();
-  return trimmed
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((word) => {
-      const levelToken = getFrenchLevelTokenDetails(word);
-      if (levelToken) return word;
-      return word.toLocaleUpperCase('fr-FR');
-    })
-    .join(' ');
 };
 
 const getFrenchLevelTokenWidth = (token: string, size: number, font: any): number => {
@@ -2003,6 +2081,25 @@ export const fitHeaderParagraphFontSize = (
 export const createBulletinPdfDocument = async (
   data: BulletinPdfData,
   templateOverrides?: Partial<BulletinPdfTemplate>,
+  renderOptions?: {
+    readonly archivedRenderAssets?: {
+      readonly fonts?: {
+        readonly regular: Uint8Array;
+        readonly bold: Uint8Array;
+        readonly boldItalic: Uint8Array;
+      };
+      readonly logo: {
+        readonly bytes: Uint8Array;
+        readonly mediaType: 'image/png' | 'image/jpeg';
+      } | null;
+    };
+    readonly officialMark?: {
+      readonly qrPngBytes: Uint8Array;
+      readonly officialNumber: string;
+      readonly copyLabel: 'DUPLICATA' | null;
+    };
+    readonly creationDate?: Date;
+  },
 ): Promise<Uint8Array> => {
   const template: BulletinPdfTemplate = {
     ...DEFAULT_TEMPLATE,
@@ -2023,11 +2120,36 @@ export const createBulletinPdfDocument = async (
   const pageSize: [number, number] = [595.28, 841.89];
   const margin = 16;
 
-  const { regular: fontRegular, bold: fontBold, boldItalic: fontBoldItalic } = await loadPdfFonts(pdf);
+  let fontRegular: PDFFont;
+  let fontBold: PDFFont;
+  let fontBoldItalic: PDFFont;
+  if (renderOptions?.archivedRenderAssets?.fonts) {
+    pdf.registerFontkit(fontkit);
+    fontRegular = await pdf.embedFont(renderOptions.archivedRenderAssets.fonts.regular);
+    fontBold = await pdf.embedFont(renderOptions.archivedRenderAssets.fonts.bold);
+    fontBoldItalic = await pdf.embedFont(renderOptions.archivedRenderAssets.fonts.boldItalic);
+  } else if (renderOptions?.archivedRenderAssets) {
+    // The historical generator falls back to these base fonts when custom-font embedding is unavailable.
+    fontRegular = await pdf.embedFont(StandardFonts.TimesRoman);
+    fontBold = await pdf.embedFont(StandardFonts.TimesRomanBold);
+    fontBoldItalic = await pdf.embedFont(StandardFonts.TimesRomanBoldItalic);
+  } else {
+    const fonts = await loadPdfFonts(pdf);
+    fontRegular = fonts.regular;
+    fontBold = fonts.bold;
+    fontBoldItalic = fonts.boldItalic;
+  }
   let logo: any = null;
   let resolvedLogoPath: string | null = null;
   const logoPath = data.school?.logoPath?.trim();
-  if (logoPath) {
+  if (renderOptions?.archivedRenderAssets) {
+    const archivedLogo = renderOptions.archivedRenderAssets.logo;
+    if (archivedLogo) {
+      logo = archivedLogo.mediaType === 'image/png'
+        ? await pdf.embedPng(archivedLogo.bytes)
+        : await pdf.embedJpg(archivedLogo.bytes);
+    }
+  } else if (logoPath) {
     try {
       const normalizedLogoPath = logoPath.replace(/\\/g, '/');
       const logoExtension = path.extname(normalizedLogoPath).toLowerCase();
@@ -2558,6 +2680,10 @@ export const createBulletinPdfDocument = async (
   };
 
   const page = pdf.addPage(pageSize);
+  if (renderOptions?.creationDate) {
+    pdf.setCreationDate(renderOptions.creationDate);
+    pdf.setModificationDate(renderOptions.creationDate);
+  }
   const studentHeaderOffsetY = 8;
   const resolvedOuterBox = resolveBulletinHeaderFrame(page.getHeight(), tableWidth, studentHeaderOffsetY);
   const classLineY = page.getHeight() - 148 - 25 - studentHeaderOffsetY + 25;
@@ -3165,13 +3291,17 @@ export const createBulletinPdfDocument = async (
   drawText(page, sanctionsText, sanctionsX, distinctionsY, distinctionFontSize, text, fontBold);
   page.drawLine({ start: { x: sanctionsX, y: distinctionsY - 1.5 }, end: { x: sanctionsX + sanctionsWidth, y: distinctionsY - 1.5 }, color: text, thickness: 1 });
 
-  const sanctionWarningText = 'Avertissement pour le travail';
+  const sanctionWarningText = resolveOfficialBulletinPdfSanctions(data.average);
   const sanctionWarningFontSize = 10;
-  const sanctionWarningTextWidth = fontBold.widthOfTextAtSize(sanctionWarningText, sanctionWarningFontSize);
-  const sanctionWarningTextHeight = fontBold.heightAtSize(sanctionWarningFontSize, { descender: false });
+  const sanctionWarningTextWidth = sanctionWarningText
+    ? fontBold.widthOfTextAtSize(sanctionWarningText, sanctionWarningFontSize)
+    : 0;
+  const sanctionWarningTextHeight = sanctionWarningText
+    ? fontBold.heightAtSize(sanctionWarningFontSize, { descender: false })
+    : 0;
   const sanctionWarningY = distinctionsY - sanctionWarningTextHeight - 6;
   const sanctionWarningX = sanctionsX + sanctionsWidth / 2 - sanctionWarningTextWidth / 2;
-  if (data.average != null && Number.isFinite(data.average) && data.average < 9) {
+  if (sanctionWarningText) {
     drawText(page, sanctionWarningText, sanctionWarningX, sanctionWarningY, sanctionWarningFontSize, text, fontBold);
   }
 
@@ -3183,17 +3313,7 @@ export const createBulletinPdfDocument = async (
   drawText(page, appreciationText, decisionProfessorX, appreciationY, appreciationFontSize, text, fontBold);
   page.drawLine({ start: { x: decisionProfessorX, y: appreciationY - 1.5 }, end: { x: decisionProfessorX + appreciationTextWidth, y: appreciationY - 1.5 }, color: text, thickness: 1 });
 
-  const currentBulletinAverage = data.average;
-  const currentBulletinAppreciation = (() => {
-    if (currentBulletinAverage == null || !Number.isFinite(currentBulletinAverage)) return null;
-    if (currentBulletinAverage < 8) return 'Travail faible';
-    if (currentBulletinAverage >= 8 && currentBulletinAverage < 10) return 'Travail Insuffisant';
-    if (currentBulletinAverage >= 10 && currentBulletinAverage < 12) return 'Travail Passable';
-    if (currentBulletinAverage >= 12 && currentBulletinAverage < 14) return 'Travail Assez Bien';
-    if (currentBulletinAverage >= 14 && currentBulletinAverage < 16) return 'Travail Bien';
-    if (currentBulletinAverage >= 16 && currentBulletinAverage < 18) return 'Travail Très bon Travail';
-    return 'Travail excellent';
-  })();
+  const currentBulletinAppreciation = resolveOfficialBulletinPdfHeadAppreciation(data.average);
   if (currentBulletinAppreciation != null) {
     const sentimentFontSize = 10;
     const sentimentTextY = appreciationY - appreciationTextHeight - 6;
@@ -3339,12 +3459,162 @@ export const createBulletinPdfDocument = async (
   drawText(page, `${school.name} · ${template.labels.generationDate}: ${toDateLabel(data.generatedAt)}`, margin, 38, 7.5, muted, fontBold);
   drawText(page, 'Page 1/1', page.getWidth() - margin - 55, 38, 7.5, muted, fontBold);
   page.pushOperators(popGraphicsState());
+  if (renderOptions?.officialMark) {
+    const qrImage = await pdf.embedPng(renderOptions.officialMark.qrPngBytes);
+    const qrSize = 40;
+    const qrX = margin;
+    const qrY = 2;
+    page.drawImage(qrImage, {
+      x: qrX,
+      y: qrY,
+      width: qrSize,
+      height: qrSize,
+    });
+    drawText(
+      page,
+      `Réf. officielle : ${renderOptions.officialMark.officialNumber}`,
+      qrX + qrSize + 6,
+      20,
+      7.5,
+      text,
+      fontBold,
+    );
+    if (renderOptions.officialMark.copyLabel === 'DUPLICATA') {
+      drawText(page, 'DUPLICATA', qrX + qrSize + 6, 8, 7.5, text, fontBold);
+    }
+  }
 
   return pdf.save({ useObjectStreams: false });
 };
 
+function snapshotDecimalToNumber(value: { readonly value: string } | null): number | null {
+  if (value === null) return null;
+  const parsed = Number(value.value);
+  if (!Number.isFinite(parsed)) {
+    throw new Error('The frozen bulletin snapshot contains a non-finite PDF value.');
+  }
+  return parsed;
+}
+
+function snapshotLineToBulletinPdfLine(line: OfficialBulletinSnapshotV1Line): BulletinPdfLine {
+  return {
+    id: line.id,
+    bulletinId: line.bulletinId,
+    subjectId: line.subjectId,
+    subjectName: line.subjectName,
+    subjectCode: line.subjectCode,
+    subjectTypeId: line.subjectTypeId,
+    subjectTypeName: line.subjectTypeName,
+    sortOrder: line.sortOrder,
+    coefficient: snapshotDecimalToNumber(line.coefficient),
+    average: snapshotDecimalToNumber(line.average),
+    teacherName: line.teacherName,
+    teacherLastName: line.teacherLastName,
+    teacherFirstNames: line.teacherFirstNames,
+    interrogation: snapshotDecimalToNumber(line.interrogation),
+    devoir: snapshotDecimalToNumber(line.devoir),
+    composition: snapshotDecimalToNumber(line.composition),
+    classAverage: snapshotDecimalToNumber(line.classAverage),
+    teacherComment: line.teacherComment,
+    rank: line.rank,
+  };
+}
+
+export async function createOfficialBulletinPdfFromSnapshotV1(input: {
+  readonly snapshot: OfficialBulletinSnapshotV1;
+  readonly renderAssets: OfficialBulletinSnapshotRenderAssetsV1;
+  readonly qrPngBytes: Uint8Array;
+  readonly officialNumber: string;
+  readonly copyLabel: 'DUPLICATA' | null;
+}): Promise<Uint8Array> {
+  const { pdf } = input.snapshot;
+  const lines = pdf.subjectGroups.flatMap((group) => group.lines.map(snapshotLineToBulletinPdfLine));
+  const data: BulletinPdfData = {
+    id: pdf.id,
+    schoolId: input.snapshot.schoolId,
+    studentId: pdf.studentId,
+    studentName: pdf.studentName,
+    studentMatricule: pdf.studentMatricule,
+    studentGender: pdf.studentGender,
+    studentStatus: pdf.studentStatus,
+    classId: pdf.classId,
+    className: pdf.className,
+    classTeacherName: pdf.classTeacherName,
+    classTeacherLastName: pdf.classTeacherLastName,
+    classTeacherFirstNames: pdf.classTeacherFirstNames,
+    classStudentCount: pdf.classStudentCount,
+    schoolName: pdf.schoolName,
+    principalName: pdf.principalName,
+    principalGender: pdf.principalGender,
+    schoolHasLycee: pdf.schoolHasLycee,
+    school: pdf.school,
+    schoolYearId: pdf.schoolYearId,
+    schoolYearName: pdf.schoolYearName,
+    termId: pdf.termId,
+    termName: pdf.termName,
+    termStartDate: pdf.termStartDate,
+    termEndDate: pdf.termEndDate,
+    average: snapshotDecimalToNumber(pdf.average),
+    totalPoints: Number(pdf.totalPoints.value),
+    totalCoefficients: Number(pdf.totalCoefficients.value),
+    rank: pdf.rank,
+    annualAverage: snapshotDecimalToNumber(pdf.annualAverage),
+    annualRank: pdf.annualRank,
+    promotionThreshold: snapshotDecimalToNumber(pdf.promotionThreshold),
+    promotionDecision: pdf.promotionDecision,
+    examMention: pdf.examMention,
+    mention: pdf.mention,
+    appreciation: pdf.appreciation,
+    absences: pdf.absences,
+    retards: pdf.retards,
+    classHighestAverage: snapshotDecimalToNumber(pdf.classHighestAverage),
+    classLowestAverage: snapshotDecimalToNumber(pdf.classLowestAverage),
+    classAverage: snapshotDecimalToNumber(pdf.classAverage),
+    generatedAt: pdf.generatedAt,
+    lines,
+    subjectGroups: pdf.subjectGroups.map((group) => ({
+      subjectTypeId: group.subjectTypeId,
+      subjectTypeName: group.subjectTypeName,
+      sortOrder: group.sortOrder,
+      lines: group.lines.map(snapshotLineToBulletinPdfLine),
+    })),
+    previousPeriodSummaries: pdf.previousPeriodSummaries.map((period) => ({
+      termId: period.termId,
+      label: period.label,
+      average: snapshotDecimalToNumber(period.average),
+      rank: period.rank,
+    })),
+  };
+
+  return createBulletinPdfDocument(data, undefined, {
+    archivedRenderAssets: {
+      logo: input.renderAssets.logo
+        ? {
+          bytes: input.renderAssets.logo.bytes,
+          mediaType: input.renderAssets.logo.mediaType,
+        }
+        : null,
+    },
+    officialMark: {
+      qrPngBytes: input.qrPngBytes,
+      officialNumber: input.officialNumber,
+      copyLabel: input.copyLabel,
+    },
+    creationDate: new Date(pdf.generatedAt),
+  });
+}
+
 interface RegisterBulletinPdfRouteOptions {
   resolveActor: (req: any) => Promise<BulletinPdfActor | null>;
+  automaticIssuanceEnabled?: () => boolean;
+  readOfficialPdfPolicy?: (input: {
+    request: any;
+    schoolId: number;
+    studentId: number;
+    academicYearId: number;
+    termId: number;
+    sourceBulletinId: number;
+  }) => Promise<'block_historical' | 'block_unknown_official' | 'allow_historical_when_feature_off'>;
   dataProvider?: BulletinPdfDataProvider;
   pdfGenerator?: (data: BulletinPdfData) => Promise<Uint8Array>;
   template?: Partial<BulletinPdfTemplate>;
@@ -3363,6 +3633,8 @@ const requireBulletinSuperAdmin: express.RequestHandler = (req: any, res, next) 
 export const registerBulletinPdfRoute = (app: express.Express, options: RegisterBulletinPdfRouteOptions) => {
   const {
     resolveActor,
+    automaticIssuanceEnabled = () => false,
+    readOfficialPdfPolicy,
     dataProvider = createDbBulletinPdfDataProvider(),
     pdfGenerator,
     template,
@@ -3372,12 +3644,77 @@ export const registerBulletinPdfRoute = (app: express.Express, options: Register
   } = options;
 
   const buildPdf = pdfGenerator ?? ((data: BulletinPdfData) => createBulletinPdfDocument(data, template));
+  const historicalPdfAllowed = async (
+    request: any,
+    actor: BulletinPdfActor,
+    bulletin: BulletinPdfData,
+  ): Promise<{ allowed: boolean; status?: number; code?: string; error?: string }> => {
+    if (!readOfficialPdfPolicy) {
+      return {
+        allowed: false,
+        status: 503,
+        code: 'OFFICIAL_BULLETIN_PDF_POLICY_UNAVAILABLE',
+        error: 'The PostgreSQL historical PDF policy is not configured.',
+      };
+    }
+    if (actor.role !== 'school_admin' && actor.role !== 'super_admin') {
+      return {
+        allowed: false,
+        status: 403,
+        code: 'OFFICIAL_BULLETIN_POLICY_AUTHORIZATION_REQUIRED',
+        error: 'This role cannot sign the official registry PDF policy assertion.',
+      };
+    }
+    if (
+      !Number.isSafeInteger(bulletin.schoolId)
+      || !Number.isSafeInteger(bulletin.studentId)
+      || !Number.isSafeInteger(bulletin.schoolYearId)
+      || !Number.isSafeInteger(bulletin.termId)
+    ) {
+      return {
+        allowed: false,
+        status: 503,
+        code: 'OFFICIAL_BULLETIN_PDF_POLICY_UNAVAILABLE',
+        error: 'The historical bulletin does not have a complete official identity.',
+      };
+    }
+    let policy: Awaited<ReturnType<NonNullable<typeof readOfficialPdfPolicy>>>;
+    try {
+      policy = await readOfficialPdfPolicy({
+        request,
+        schoolId: bulletin.schoolId!,
+        studentId: bulletin.studentId,
+        academicYearId: bulletin.schoolYearId,
+        termId: bulletin.termId,
+        sourceBulletinId: bulletin.id,
+      });
+    } catch (error) {
+      console.error('Official historical PDF policy lookup failed:', error);
+      return {
+        allowed: false,
+        status: 503,
+        code: 'OFFICIAL_BULLETIN_PDF_POLICY_UNAVAILABLE',
+        error: 'The PostgreSQL historical PDF policy could not be confirmed.',
+      };
+    }
+    const allowed = policy === 'allow_historical_when_feature_off'
+      && !automaticIssuanceEnabled();
+    return allowed
+      ? { allowed: true }
+      : {
+        allowed: false,
+        status: 409,
+        code: policy === 'block_unknown_official'
+          ? 'OFFICIAL_BULLETIN_HISTORICAL_PDF_BLOCKED_UNKNOWN_STATE'
+          : 'OFFICIAL_BULLETIN_HISTORICAL_PDF_BLOCKED',
+        error: 'The official registry policy does not allow this historical PDF.',
+      };
+  };
 
   app.get('/api/bulletins/pdf/batch', verifyMiddleware, batchAccessMiddleware, async (req: any, res) => {
     try {
       const actor = await resolveActor(req);
       if (!actor) return res.status(404).json({ error: 'User not found' });
-
       const rawIds = String(req.query.ids || '')
         .split(',')
         .map((value: string) => Number(value.trim()))
@@ -3398,6 +3735,13 @@ export const registerBulletinPdfRoute = (app: express.Express, options: Register
             return res.status(403).json({ error: 'Forbidden' });
           }
           continue;
+        }
+        const pdfPolicy = await historicalPdfAllowed(req, actor, bulletin);
+        if (!pdfPolicy.allowed) {
+          return res.status(pdfPolicy.status ?? 503).json({
+            error: pdfPolicy.error,
+            code: pdfPolicy.code,
+          });
         }
 
         const pdfBytes = await buildPdf(bulletin);
@@ -3430,7 +3774,6 @@ export const registerBulletinPdfRoute = (app: express.Express, options: Register
     try {
       const actor = await resolveActor(req);
       if (!actor) return res.status(404).json({ error: 'User not found' });
-
       const bulletinId = Number(req.params.id);
       if (!Number.isInteger(bulletinId) || bulletinId <= 0) {
         return res.status(400).json({ error: 'Invalid bulletin id' });
@@ -3439,6 +3782,13 @@ export const registerBulletinPdfRoute = (app: express.Express, options: Register
       const bulletin = await dataProvider.getById(actor, bulletinId);
       if (!bulletin) {
         return res.status(404).json({ error: 'Bulletin not found' });
+      }
+      const pdfPolicy = await historicalPdfAllowed(req, actor, bulletin);
+      if (!pdfPolicy.allowed) {
+        return res.status(pdfPolicy.status ?? 503).json({
+          error: pdfPolicy.error,
+          code: pdfPolicy.code,
+        });
       }
 
       const pdfBytes = await buildPdf(bulletin);

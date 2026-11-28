@@ -1,5 +1,6 @@
 import type express from 'express';
-import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { createHash } from 'node:crypto';
+import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { requireRole, verifyToken } from '../middleware/auth.ts';
 import studentAccess, { isApprovedClassForSchool } from './studentAccess';
@@ -1114,6 +1115,34 @@ interface RegisterBulletinGenerateRouteOptions {
     auditActor?: AuditEventActor,
   ) => Promise<BulletinSnapshotResult>;
   resolveAvailableTerm?: typeof resolveSchoolTermForClass;
+  readOfficialHistory?: (input: {
+    request: any;
+    targetSchoolId: number;
+    studentId: number;
+    academicYearId: number;
+    termId: number;
+  }) => Promise<unknown | null>;
+  issueOfficialAutomatically?: (input: {
+    request: any;
+    targetSchoolId: number;
+    studentId: number;
+    academicYearId: number;
+    termId: number;
+    sourceBulletinId?: number;
+    idempotencyKey: string;
+  }) => Promise<{
+    decision: string;
+    preparationId: string | null;
+    officialBulletinId: number;
+    issuance: {
+      id: number;
+      state: string;
+      copyKind: 'first' | 'duplicate';
+      copyNumber: number;
+      versionId: number;
+    };
+    resumed: boolean;
+  }>;
 }
 
 class StudentAuthorizationError extends Error {
@@ -1195,11 +1224,276 @@ export const registerBulletinGenerateRoute = (
     generateHandler = async (studentId, termId, persistence, generationId, auditActor) => generateBulletinSnapshot(studentId, termId, generationId, persistence, auditActor),
     resolveAvailableTerm = resolveSchoolTermForClass,
   } = options;
+  const automaticIssuanceEnabled = () => (
+    process.env.OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED === 'true'
+  );
+  const validAutomaticIdempotencyKey = (value: unknown): value is string => (
+    typeof value === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+  );
+  type AutomaticGenerationStep = 'request' | 'read_history' | 'load_source_bulletin' | 'official_issuance' | 'item_generation';
+  const asRecord = (value: unknown): Record<string, unknown> | null => (
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : null
+  );
+  const asPositiveInteger = (value: unknown): number | null => {
+    const parsed = typeof value === 'number' ? value : Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  };
+  const automaticGenerationError = (
+    code: string,
+    message: string,
+    status = 409,
+  ): Error & { code: string; status: number } => Object.assign(new Error(message), { code, status });
+  const automaticErrorStatus = (error: unknown): number => {
+    const record = asRecord(error);
+    const status = Number(record?.status);
+    if (Number.isInteger(status) && status >= 400 && status <= 599) return status;
+    const code = typeof record?.code === 'string' ? record.code : '';
+    if (/^[0-9A-Z]{5}$/.test(code) || code.endsWith('_UNAVAILABLE')
+      || code.endsWith('_DISABLED') || code === 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED') return 503;
+    if (code === 'OFFICIAL_BULLETIN_ACTION_FORBIDDEN'
+      || code === 'OFFICIAL_BULLETIN_SCOPE_MISMATCH') return 403;
+    if (code === 'OFFICIAL_BULLETIN_NOT_FOUND') return 404;
+    if (code.startsWith('OFFICIAL_BULLETIN_')) return 409;
+    return 500;
+  };
+  const automaticErrorBody = (error: unknown) => {
+    const record = asRecord(error);
+    const code = typeof record?.code === 'string'
+      && /^OFFICIAL_BULLETIN_[A-Z0-9_]{1,64}$/.test(record.code)
+      ? record.code
+      : /^[0-9A-Z]{5}$/.test(String(record?.code ?? ''))
+        ? 'OFFICIAL_BULLETIN_GENERATION_DATABASE_ERROR'
+        : 'OFFICIAL_BULLETIN_GENERATION_FAILED';
+    const postgresCode = /^[0-9A-Z]{5}$/.test(String(record?.code ?? ''))
+      ? String(record?.code)
+      : null;
+    const status = automaticErrorStatus(error);
+    const message = postgresCode
+      ? `La génération du bulletin officiel a rencontré une erreur technique (PostgreSQL ${postgresCode}). Réessayez; si le problème persiste, contactez l'administrateur.`
+      : error instanceof Error && code !== 'OFFICIAL_BULLETIN_GENERATION_FAILED'
+        ? error.message
+        : 'La génération du bulletin officiel a échoué. Réessayez.';
+    return { error: message, code, status };
+  };
+  const logAutomaticGenerationError = (step: AutomaticGenerationStep, error: unknown) => {
+    const record = asRecord(error);
+    const rawCode = typeof record?.postgresCode === 'string'
+      ? record.postgresCode
+      : typeof record?.code === 'string' && /^[0-9A-Z]{5}$/.test(record.code)
+        ? record.code
+        : null;
+    console.error(JSON.stringify({
+      event: 'official_bulletin_generation_error',
+      step,
+      postgresCode: rawCode,
+      businessCode: typeof record?.code === 'string'
+        && record.code.startsWith('OFFICIAL_BULLETIN_')
+        ? record.code
+        : null,
+      exceptionType: error instanceof Error ? error.name : typeof error,
+    }));
+  };
+  const runAutomaticGeneration = async (input: {
+    request: any;
+    scope: { schoolId: number; classId: number; academicYearId: number; termId: number };
+    generationType: 'individual' | 'class';
+    studentIds: number[];
+    requestKey: string;
+    auditActor: AuditEventActor;
+    onDiagnosticStep: (step: AutomaticGenerationStep) => void;
+  }) => {
+    let diagnosticStep: AutomaticGenerationStep = 'request';
+    const setDiagnosticStep = (step: AutomaticGenerationStep) => {
+      diagnosticStep = step;
+      input.onDiagnosticStep(step);
+    };
+    if (!options.issueOfficialAutomatically || !options.readOfficialHistory) {
+      throw automaticGenerationError(
+        'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
+        "Le registre officiel PostgreSQL n'est pas configuré.",
+        503,
+      );
+    }
+    const studentIds = Array.from(new Set(input.studentIds));
+    if (studentIds.length === 0) {
+      throw automaticGenerationError(
+        'OFFICIAL_BULLETIN_GENERATION_UNAVAILABLE',
+        'Aucun élève autorisé ne peut être généré.',
+        400,
+      );
+    }
+    const batch = await createBulletinGeneration({
+      classId: input.scope.classId,
+      schoolYearId: input.scope.academicYearId,
+      termId: input.scope.termId,
+      generationType: input.generationType,
+      expectedCount: studentIds.length,
+    });
+    const generated: Array<{
+      id: number;
+      studentId: number;
+      officialIssuance: {
+        decision: string;
+        schoolId: number;
+        officialBulletinId: number;
+        versionId: number;
+        issuanceId: number;
+        copyKind: 'first' | 'duplicate';
+        copyNumber: number;
+        status: string;
+        resumed: boolean;
+        idempotencyKey: string;
+      };
+    }> = [];
+    const failed: Array<{ studentId: number; code: string | null; message: string }> = [];
 
+    for (const studentId of studentIds) {
+      const idempotencyKey = createHash('sha256')
+        .update([
+          input.requestKey,
+          input.scope.schoolId,
+          input.scope.classId,
+          input.scope.academicYearId,
+          input.scope.termId,
+          studentId,
+        ].join(':'))
+        .digest('hex');
+      try {
+        setDiagnosticStep('read_history');
+        const history = asRecord(await options.readOfficialHistory({
+          request: input.request,
+          targetSchoolId: input.scope.schoolId,
+          studentId,
+          academicYearId: input.scope.academicYearId,
+          termId: input.scope.termId,
+        }));
+        if (!history || !Array.isArray(history.issuances)) {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+            'The server could not verify this student official history.',
+            503,
+          );
+        }
+        const completedIssuance = history.issuances
+          .map(asRecord)
+          .find((issuance) => (
+            (issuance?.idempotency_key ?? issuance?.idempotencyKey) === idempotencyKey
+              && issuance.state === 'completed'
+          ));
+        const completedVersionId = asPositiveInteger(
+          completedIssuance?.version_id ?? completedIssuance?.versionId,
+        );
+        const completedVersion = completedVersionId !== null && Array.isArray(history.versions)
+          ? history.versions.map(asRecord).find((version) => (
+            asPositiveInteger(version?.id) === completedVersionId
+          ))
+          : undefined;
+        const replaySourceBulletinId = asPositiveInteger(
+          completedVersion?.sourceBulletinId ?? completedVersion?.source_bulletin_id,
+        );
+        let sourceBulletinId: number | undefined;
+        if (!completedIssuance) {
+          setDiagnosticStep('load_source_bulletin');
+          const source = await generateHandler(
+            studentId,
+            input.scope.termId,
+            undefined,
+            batch.id,
+            input.auditActor,
+          );
+          sourceBulletinId = source.bulletinId;
+        } else if (replaySourceBulletinId === null) {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+            'The registry cannot confirm the source bulletin for this completed issuance.',
+            503,
+          );
+        }
+
+        setDiagnosticStep('official_issuance');
+        const issued = await options.issueOfficialAutomatically({
+          request: input.request,
+          targetSchoolId: input.scope.schoolId,
+          studentId,
+          academicYearId: input.scope.academicYearId,
+          termId: input.scope.termId,
+          sourceBulletinId: sourceBulletinId ?? replaySourceBulletinId ?? undefined,
+          idempotencyKey,
+        });
+        if (issued.issuance.state !== 'completed') {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_ISSUANCE_NOT_PENDING',
+            'The official issuance for this student is not finalized.',
+          );
+        }
+        const resolvedSourceId = sourceBulletinId ?? replaySourceBulletinId;
+        if (resolvedSourceId === null || resolvedSourceId === undefined) {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+            'The registry cannot confirm the source bulletin for this issuance.',
+            503,
+          );
+        }
+        generated.push({
+          id: resolvedSourceId,
+          studentId,
+          officialIssuance: {
+            decision: issued.decision,
+            schoolId: input.scope.schoolId,
+            officialBulletinId: issued.officialBulletinId,
+            versionId: issued.issuance.versionId,
+            issuanceId: issued.issuance.id,
+            copyKind: issued.issuance.copyKind,
+            copyNumber: issued.issuance.copyNumber,
+            status: issued.issuance.state,
+            resumed: issued.resumed,
+            idempotencyKey,
+          },
+        });
+      } catch (error) {
+        const failure = automaticErrorBody(error);
+        logAutomaticGenerationError(diagnosticStep, error);
+        failed.push({ studentId, code: failure.code, message: failure.error });
+      }
+    }
+
+    const completedCount = generated.length;
+    const status = completedCount === studentIds.length
+      ? 'completed'
+      : completedCount === 0 ? 'failed' : 'incomplete';
+    await updateBulletinGeneration(batch.id, { completedCount, status }, {
+      actor: input.auditActor,
+      schoolId: input.scope.schoolId,
+    });
+    setDiagnosticStep('request');
+    return {
+      generationId: batch.id,
+      status,
+      expectedCount: studentIds.length,
+      completedCount,
+      bulletins: generated,
+      failedBulletins: failed,
+    };
+  };
+  app.get('/api/bulletins/generation-mode', verifyMiddleware, accessMiddleware, async (req: any, res) => {
+    const actor = await resolveActor(req);
+    if (!actor) return res.status(404).json({ error: 'User not found' });
+    if (!['super_admin', 'school_admin', 'school_accountant'].includes(actor.role || '')) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.json({ automaticIssuanceEnabled: automaticIssuanceEnabled() });
+  });
   app.post('/api/bulletins/generate', verifyMiddleware, accessMiddleware, async (req: any, res) => {
     let generationId: number | null = null;
     let auditActor: AuditEventActor | undefined;
     let auditSchoolId: number | null = null;
+    let auditAcademicYearId: number | null = null;
+    let autoIssuance = false;
+    let automaticGenerationStep: AutomaticGenerationStep = 'request';
     try {
       const actor = await resolveActor(req);
       if (!actor) return res.status(404).json({ error: 'User not found' });
@@ -1218,6 +1512,26 @@ export const registerBulletinGenerateRoute = (
       if (!Number.isInteger(studentId) || studentId <= 0 || !Number.isInteger(termId) || termId <= 0) {
         return res.status(400).json({ error: 'studentId and termId are required' });
       }
+      autoIssuance = automaticIssuanceEnabled();
+      if (autoIssuance && actor.role === 'school_accountant') {
+        return res.status(403).json({
+          error: 'Automatic official bulletin issuance is not authorized for this role.',
+          code: 'OFFICIAL_BULLETIN_ACTION_FORBIDDEN',
+        });
+      }
+      const idempotencyKey = req.body?.idempotencyKey;
+      if (autoIssuance && !validAutomaticIdempotencyKey(idempotencyKey)) {
+        return res.status(400).json({
+          error: 'A valid idempotency key is required for automatic official issuance.',
+          code: 'INVALID_OFFICIAL_BULLETIN_REQUEST',
+        });
+      }
+      if (autoIssuance && !options.issueOfficialAutomatically) {
+        return res.status(503).json({
+          error: 'Automatic official bulletin issuance is not configured.',
+          code: 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
+        });
+      }
 
       const [studentRecord] = await db.select({ classId: students.classId, schoolId: students.schoolId }).from(students).where(eq(students.id, studentId));
       if (actor.role !== 'super_admin' && (actor.schoolId == null || studentRecord?.schoolId !== actor.schoolId)) {
@@ -1233,6 +1547,7 @@ export const registerBulletinGenerateRoute = (
           endDate: schoolTerms.endDate,
         }).from(schoolTerms).where(eq(schoolTerms.id, termId));
         if (classRecord && termRecord) {
+          auditAcademicYearId = classRecord.academicYearId;
           try {
             validateBulletinTermPeriod(termRecord.startDate, termRecord.endDate);
           } catch (error) {
@@ -1297,6 +1612,46 @@ export const registerBulletinGenerateRoute = (
             });
           }
 
+          if (autoIssuance) {
+            const result = await runAutomaticGeneration({
+              request: req,
+              scope: {
+                schoolId,
+                classId: classRecord.id,
+                academicYearId: classRecord.academicYearId,
+                termId,
+              },
+              generationType: 'individual',
+              studentIds: [studentId],
+              requestKey: idempotencyKey,
+              auditActor: currentAuditActor,
+              onDiagnosticStep: (step) => {
+                automaticGenerationStep = step;
+              },
+            });
+            automaticGenerationStep = 'request';
+            generationId = result.generationId;
+            const generated = result.bulletins[0];
+            const failed = result.failedBulletins[0];
+            if (!generated) {
+              return res.status(409).json({
+                error: failed?.message ?? 'Official bulletin generation did not complete.',
+                code: failed?.code ?? 'OFFICIAL_BULLETIN_GENERATION_INCOMPLETE',
+                generationId: result.generationId,
+              });
+            }
+            return res.status(generated.officialIssuance.resumed ? 200 : 201).json({
+              id: generated.id,
+              studentId,
+              termId,
+              generationId: result.generationId,
+              status: result.status,
+              expectedCount: result.expectedCount,
+              completedCount: result.completedCount,
+              officialIssuance: generated.officialIssuance,
+            });
+          }
+
           const generation = await createBulletinGeneration({
             classId: classRecord.id,
             schoolYearId: classRecord.academicYearId,
@@ -1306,6 +1661,13 @@ export const registerBulletinGenerateRoute = (
           });
           generationId = generation.id;
         }
+      }
+
+      if (autoIssuance) {
+        return res.status(409).json({
+          error: 'The official generation identity could not be confirmed from the student, class, and term records.',
+          code: 'OFFICIAL_BULLETIN_GENERATION_IDENTITY_UNAVAILABLE',
+        });
       }
 
       // Build a persistence that uses studentAccess.getAuthorizedStudents when an actor is present
@@ -1484,13 +1846,13 @@ export const registerBulletinGenerateRoute = (
       const result = await generateHandler(studentId, termId, persistence, generationId, {
         ...currentAuditActor,
       });
+      const createdId = (result as BulletinSnapshotResult & { id?: number }).id ?? result.bulletinId;
       if (generationId != null) {
         await updateBulletinGeneration(generationId, { completedCount: 1, status: 'completed' }, {
           actor: currentAuditActor,
           schoolId: auditSchoolId,
         });
       }
-      const createdId = (result as BulletinSnapshotResult & { id?: number }).id ?? result.bulletinId;
       return res.status(201).json({
         id: createdId,
         studentId: result.studentId,
@@ -1507,6 +1869,10 @@ export const registerBulletinGenerateRoute = (
         appreciation: result.appreciation,
       });
     } catch (err: any) {
+      if (autoIssuance) {
+        logAutomaticGenerationError(automaticGenerationStep, err);
+        return res.status(automaticErrorStatus(err)).json(automaticErrorBody(err));
+      }
       if (err instanceof SchoolSuspendedError) {
         return res.status(err.statusCode).json({ error: err.message, code: err.code, schoolId: err.schoolId });
       }
@@ -1525,8 +1891,8 @@ export const registerBulletinGenerateRoute = (
       if (err instanceof Error && err.message === 'Student does not have a current class') {
         return res.status(400).json({ error: 'Student does not have a current class', code: 'STUDENT_WITHOUT_CURRENT_CLASS' });
       }
-      console.error('Failed to generate bulletin:', err);
-      return res.status(500).json({ error: 'Failed to generate bulletin' });
+      console.error('Échec de la génération du bulletin historique.', err);
+      return res.status(500).json({ error: 'La génération du bulletin a échoué.' });
     }
   });
 
@@ -1535,6 +1901,7 @@ export const registerBulletinGenerateRoute = (
     let completedCount = 0;
     let auditActor: AuditEventActor | undefined;
     let auditSchoolId: number | null = null;
+    let automaticGenerationStep: AutomaticGenerationStep = 'request';
     try {
       const actor = await resolveActor(req);
       if (!actor) return res.status(404).json({ error: 'User not found' });
@@ -1552,6 +1919,26 @@ export const registerBulletinGenerateRoute = (
       const termId = Number(req.body?.termId);
       if (!Number.isInteger(classId) || classId <= 0 || !Number.isInteger(termId) || termId <= 0) {
         return res.status(400).json({ error: 'classId and termId are required' });
+      }
+      const autoIssuance = automaticIssuanceEnabled();
+      if (autoIssuance && actor.role === 'school_accountant') {
+        return res.status(403).json({
+          error: 'Automatic official bulletin issuance is not authorized for this role.',
+          code: 'OFFICIAL_BULLETIN_ACTION_FORBIDDEN',
+        });
+      }
+      const batchIdempotencyKey = req.body?.idempotencyKey;
+      if (autoIssuance && !validAutomaticIdempotencyKey(batchIdempotencyKey)) {
+        return res.status(400).json({
+          error: 'A valid batch idempotency key is required for automatic official issuance.',
+          code: 'INVALID_OFFICIAL_BULLETIN_REQUEST',
+        });
+      }
+      if (autoIssuance && !options.issueOfficialAutomatically) {
+        return res.status(503).json({
+          error: 'Automatic official bulletin issuance is not configured.',
+          code: 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
+        });
       }
 
       const [classRecord] = await db.select({ id: classes.id, academicYearId: classes.academicYearId, schoolId: classes.schoolId }).from(classes).where(eq(classes.id, classId));
@@ -1641,6 +2028,45 @@ export const registerBulletinGenerateRoute = (
         }
       }
 
+      if (autoIssuance) {
+        if (schoolIds.length !== 1) {
+          return res.status(409).json({
+            error: 'Automatic class generation requires a single authorized school scope.',
+            code: 'OFFICIAL_BULLETIN_GENERATION_SINGLE_SCHOOL_REQUIRED',
+          });
+        }
+        const result = await runAutomaticGeneration({
+          request: req,
+          scope: {
+            schoolId: schoolIds[0],
+            classId,
+            academicYearId: classRecord.academicYearId,
+            termId,
+          },
+          generationType: 'class',
+          studentIds,
+          requestKey: batchIdempotencyKey,
+          auditActor: currentAuditActor,
+          onDiagnosticStep: (step) => {
+            automaticGenerationStep = step;
+          },
+        });
+        automaticGenerationStep = 'request';
+        generationId = result.generationId;
+        const bulletinIds = result.bulletins
+          .map((bulletin) => bulletin.id)
+          .filter((id) => Number.isSafeInteger(id) && id > 0);
+        return res.status(result.status === 'failed' ? 409 : 201).json({
+          generationId: result.generationId,
+          status: result.status,
+          expectedCount: result.expectedCount,
+          completedCount: result.completedCount,
+          bulletinIds,
+          bulletins: result.bulletins,
+          failedBulletins: result.failedBulletins,
+        });
+      }
+
       const generation = await createBulletinGeneration({
         classId,
         schoolYearId: classRecord.academicYearId,
@@ -1662,7 +2088,11 @@ export const registerBulletinGenerateRoute = (
           generatedBulletins.push({ id: result.bulletinId, studentId });
         } catch (error: any) {
           if (error instanceof SchoolSuspendedError || error instanceof InvalidBulletinTermPeriodError) throw error;
-          console.warn('Failed to generate bulletin for class generation', { studentId, classId, termId, error: error?.message || error });
+          console.warn('Échec de la génération historique d’un bulletin de classe.', {
+            studentId,
+            classId,
+            termId,
+          });
         }
       }
 
@@ -1686,6 +2116,10 @@ export const registerBulletinGenerateRoute = (
         bulletins: generatedBulletins,
       });
     } catch (err: any) {
+      if (automaticIssuanceEnabled()) {
+        logAutomaticGenerationError(automaticGenerationStep, err);
+        return res.status(automaticErrorStatus(err)).json(automaticErrorBody(err));
+      }
       if (err instanceof SchoolSuspendedError) {
         return res.status(err.statusCode).json({ error: err.message, code: err.code, schoolId: err.schoolId });
       }
@@ -1697,8 +2131,8 @@ export const registerBulletinGenerateRoute = (
       if (err instanceof InvalidBulletinTermPeriodError) {
         return res.status(400).json({ error: err.message, code: 'INVALID_BULLETIN_TERM_PERIOD' });
       }
-      console.error('Failed to generate class bulletins:', err);
-      return res.status(500).json({ error: 'Failed to generate class bulletins' });
+      console.error('Échec de la génération historique des bulletins de classe.');
+      return res.status(500).json({ error: 'La génération des bulletins de classe a échoué.' });
     }
   });
 };

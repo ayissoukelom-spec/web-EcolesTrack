@@ -1,5 +1,24 @@
 import { useRef, useState } from 'react';
-import { downloadBulletinPdf, downloadBulletinsPdfBatch } from '../lib/api.ts';
+import {
+  downloadBulletinPdf,
+  downloadBulletinsPdfBatch,
+  downloadOfficialBulletinPdf,
+  downloadOfficialBulletinsPdfBatch,
+  type OfficialBulletinIssuanceDownloadReference,
+} from '../lib/api.ts';
+import { assertOfficialPdfBlob, downloadBlob } from '../lib/downloadBlob.ts';
+
+function downloadErrorMessage(error: unknown, fallback: string): string {
+  const record = error && typeof error === 'object'
+    ? error as { code?: unknown; status?: unknown; message?: unknown }
+    : null;
+  if (record?.code === 'OFFICIAL_BULLETIN_PDF_RECOVERY_UNAVAILABLE') {
+    return 'Le serveur ne peut pas confirmer la récupération du PDF officiel. Aucun DUPLICATA n’a été créé.';
+  }
+  return typeof record?.message === 'string' && record.message
+    ? record.message
+    : fallback;
+}
 
 export function useDownloadBulletinPDF() {
   const [downloadingIds, setDownloadingIds] = useState<Set<number>>(() => new Set());
@@ -10,14 +29,7 @@ export function useDownloadBulletinPDF() {
 
   const downloadOne = async (id: number) => {
     const blob = await downloadBulletinPdf(id);
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `bulletin-${id}.pdf`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, `bulletin-${id}.pdf`);
   };
 
   const run = async (id: number) => {
@@ -27,11 +39,53 @@ export function useDownloadBulletinPDF() {
     setError(null);
     try {
       await downloadOne(id);
-    } catch (err: any) {
-      setError(err?.message || 'Impossible de telecharger le PDF.');
+    } catch (error) {
+      setError(downloadErrorMessage(error, 'Impossible de télécharger le PDF.'));
     } finally {
       downloadingIdsRef.current.delete(id);
       setDownloadingIds(new Set(downloadingIdsRef.current));
+    }
+  };
+
+  const runOfficial = async (reference: OfficialBulletinIssuanceDownloadReference) => {
+    const loadingId = reference.issuanceId;
+    if (downloadingIdsRef.current.has(loadingId)) return;
+    downloadingIdsRef.current.add(loadingId);
+    setDownloadingIds(new Set(downloadingIdsRef.current));
+    setError(null);
+    try {
+      const blob = await downloadOfficialBulletinPdf(reference);
+      await assertOfficialPdfBlob(blob);
+      downloadBlob(blob, `bulletin-official-${reference.officialBulletinId}-${reference.copyNumber}.pdf`);
+    } catch (error) {
+      setError(downloadErrorMessage(error, 'Impossible de télécharger le PDF officiel.'));
+    } finally {
+      downloadingIdsRef.current.delete(loadingId);
+      setDownloadingIds(new Set(downloadingIdsRef.current));
+    }
+  };
+
+  const runOfficialMany = async (references: OfficialBulletinIssuanceDownloadReference[]) => {
+    const uniqueReferences = Array.from(
+      new Map(references.map((reference) => [reference.issuanceId, reference])).values(),
+    );
+    if (uniqueReferences.length === 0 || batchLoadingRef.current) return;
+    batchLoadingRef.current = true;
+    setBatchLoading(true);
+    setError(null);
+    try {
+      if (new Set(uniqueReferences.map((reference) => reference.officialBulletinId)).size
+        !== uniqueReferences.length) {
+        throw new Error('La sélection contient plusieurs versions du même bulletin officiel.');
+      }
+      const blob = await downloadOfficialBulletinsPdfBatch(uniqueReferences);
+      await assertOfficialPdfBlob(blob);
+      downloadBlob(blob, `bulletins-officiels-${Date.now()}.pdf`);
+    } catch (error) {
+      setError(downloadErrorMessage(error, 'Impossible de télécharger les PDF officiels sélectionnés.'));
+    } finally {
+      batchLoadingRef.current = false;
+      setBatchLoading(false);
     }
   };
 
@@ -44,16 +98,9 @@ export function useDownloadBulletinPDF() {
     setError(null);
     try {
       const blob = await downloadBulletinsPdfBatch(uniqueIds);
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `bulletins-batch-${Date.now()}.pdf`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
-    } catch (err: any) {
-      setError(err?.message || 'Impossible de telecharger les PDF selectionnes.');
+      downloadBlob(blob, `bulletins-batch-${Date.now()}.pdf`);
+    } catch (error) {
+      setError(downloadErrorMessage(error, 'Impossible de télécharger les PDF sélectionnés.'));
     } finally {
       batchLoadingRef.current = false;
       setBatchLoading(false);
@@ -67,5 +114,7 @@ export function useDownloadBulletinPDF() {
     setError,
     run,
     runMany,
+    runOfficial,
+    runOfficialMany,
   };
 }

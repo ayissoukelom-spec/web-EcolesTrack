@@ -2,6 +2,14 @@ import { relations, sql } from 'drizzle-orm';
 import { bigint, boolean, check, customType, date, foreignKey, index, integer, jsonb, numeric, pgTable, serial, text, timestamp, unique, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { emailTrimCharactersSql } from '../lib/emailUniqueness.ts';
+import type {
+  OfficialBulletinCopyKind,
+  OfficialBulletinIssuanceState,
+  OfficialBulletinJsonValue,
+  OfficialBulletinManifest,
+  OfficialBulletinQrTokenEnvelope,
+  OfficialBulletinStatusEventType,
+} from '../lib/officialBulletinFoundation.ts';
 import type { VerifiedAccessContext } from '../server/verifiedAccessContext.ts';
 
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
@@ -1030,6 +1038,334 @@ export const bulletinLines = pgTable('bulletin_lines', {
   rank: integer('rank'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+// 15b. Immutable official bulletin registry
+type PersistedOfficialBulletinSnapshot = Readonly<Record<string, OfficialBulletinJsonValue>>;
+type PersistedOfficialBulletinManifest = Omit<OfficialBulletinManifest, 'officialBulletinId'> & {
+  readonly officialBulletinId: number;
+};
+
+export const officialBulletins = pgTable('official_bulletins', {
+  id: serial('id').primaryKey(),
+  officialNumber: text('official_number')
+    .notNull()
+    .default(sql`'ETB-' || lpad(nextval('official_bulletin_number_seq')::text, 9, '0')`),
+  schoolId: integer('school_id').notNull(),
+  studentId: integer('student_id').notNull(),
+  academicYearId: integer('academic_year_id').notNull(),
+  termId: integer('term_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  createdByUserId: integer('created_by_user_id'),
+}, (table) => ({
+  officialNumberUniqueIdx: uniqueIndex('official_bulletins_number_uq').on(table.officialNumber),
+  identityUniqueIdx: uniqueIndex('official_bulletins_identity_uq')
+    .on(table.schoolId, table.studentId, table.academicYearId, table.termId),
+  officialNumberFormatCheck: check(
+    'official_bulletins_number_format',
+    sql`${table.officialNumber} ~ '^ETB-[0-9]{9}$'`,
+  ),
+  identityIdsPositiveCheck: check(
+    'official_bulletins_identity_ids_positive',
+    sql`${table.schoolId} > 0 AND ${table.studentId} > 0 AND ${table.academicYearId} > 0 AND ${table.termId} > 0`,
+  ),
+}));
+
+export const officialBulletinVersions = pgTable('official_bulletin_versions', {
+  id: serial('id').primaryKey(),
+  officialBulletinId: integer('official_bulletin_id')
+    .references(() => officialBulletins.id, { onDelete: 'restrict' })
+    .notNull(),
+  versionNumber: integer('version_number').notNull(),
+  sourceBulletinId: integer('source_bulletin_id'),
+  snapshot: jsonb('snapshot').$type<PersistedOfficialBulletinSnapshot>().notNull(),
+  snapshotSchemaVersion: integer('snapshot_schema_version').notNull(),
+  canonicalizationVersion: integer('canonicalization_version').notNull(),
+  snapshotSha256: text('snapshot_sha256').notNull(),
+  manifest: jsonb('manifest').$type<PersistedOfficialBulletinManifest>().notNull(),
+  signature: text('signature').notNull(),
+  keyId: text('key_id').notNull(),
+  verificationTokenHash: text('verification_token_hash').notNull(),
+  verificationTokenEnvelope: jsonb('verification_token_envelope')
+    .$type<OfficialBulletinQrTokenEnvelope>()
+    .notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  createdByUserId: integer('created_by_user_id'),
+}, (table) => ({
+  versionNumberUniqueIdx: uniqueIndex('official_bulletin_versions_number_uq')
+    .on(table.officialBulletinId, table.versionNumber),
+  idParentUniqueIdx: uniqueIndex('official_bulletin_versions_id_parent_uq')
+    .on(table.id, table.officialBulletinId),
+  tokenHashUniqueIdx: uniqueIndex('official_bulletin_versions_token_hash_uq')
+    .on(table.verificationTokenHash),
+  officialBulletinIdx: index('official_bulletin_versions_official_bulletin_idx')
+    .on(table.officialBulletinId),
+  snapshotObjectCheck: check(
+    'official_bulletin_versions_snapshot_object',
+    sql`jsonb_typeof(${table.snapshot}) = 'object'`,
+  ),
+  versionNumberCheck: check(
+    'official_bulletin_versions_number_positive',
+    sql`${table.versionNumber} > 0`,
+  ),
+  snapshotSchemaVersionCheck: check(
+    'official_bulletin_versions_snapshot_schema_positive',
+    sql`${table.snapshotSchemaVersion} > 0`,
+  ),
+  canonicalizationVersionCheck: check(
+    'official_bulletin_versions_canonicalization_version',
+    sql`${table.canonicalizationVersion} = 2`,
+  ),
+  snapshotHashCheck: check(
+    'official_bulletin_versions_snapshot_hash',
+    sql`${table.snapshotSha256} ~ '^[0-9a-f]{64}$'`,
+  ),
+  signatureCheck: check(
+    'official_bulletin_versions_signature_format',
+    sql`${table.signature} ~ '^[A-Za-z0-9_-]{86}$'`,
+  ),
+  keyIdCheck: check(
+    'official_bulletin_versions_key_id_format',
+    sql`${table.keyId} ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'`,
+  ),
+  tokenHashCheck: check(
+    'official_bulletin_versions_token_hash_format',
+    sql`${table.verificationTokenHash} ~ '^[0-9a-f]{64}$'`,
+  ),
+  manifestShapeCheck: check(
+    'official_bulletin_versions_manifest_shape',
+    sql`
+      jsonb_typeof(${table.manifest}) = 'object'
+      AND ${table.manifest} ?& ARRAY[
+        'academicYearId', 'canonicalizationVersion', 'domain', 'keyId',
+        'manifestVersion', 'officialBulletinId', 'officialNumber',
+        'previousManifestSha256', 'schoolId', 'signedAt',
+        'signatureAlgorithm', 'snapshotSha256', 'snapshotSchemaVersion',
+        'studentId', 'termId', 'versionNumber'
+      ]::text[]
+      AND (${table.manifest} - ARRAY[
+        'academicYearId', 'canonicalizationVersion', 'domain', 'keyId',
+        'manifestVersion', 'officialBulletinId', 'officialNumber',
+        'previousManifestSha256', 'schoolId', 'signedAt',
+        'signatureAlgorithm', 'snapshotSha256', 'snapshotSchemaVersion',
+        'studentId', 'termId', 'versionNumber'
+      ]::text[]) = '{}'::jsonb
+      AND jsonb_typeof(${table.manifest}->'academicYearId') = 'number'
+      AND jsonb_typeof(${table.manifest}->'canonicalizationVersion') = 'number'
+      AND jsonb_typeof(${table.manifest}->'domain') = 'string'
+      AND jsonb_typeof(${table.manifest}->'keyId') = 'string'
+      AND jsonb_typeof(${table.manifest}->'manifestVersion') = 'number'
+      AND jsonb_typeof(${table.manifest}->'officialBulletinId') = 'number'
+      AND jsonb_typeof(${table.manifest}->'officialNumber') = 'string'
+      AND jsonb_typeof(${table.manifest}->'previousManifestSha256') IN ('string', 'null')
+      AND jsonb_typeof(${table.manifest}->'schoolId') = 'number'
+      AND jsonb_typeof(${table.manifest}->'signedAt') = 'string'
+      AND jsonb_typeof(${table.manifest}->'signatureAlgorithm') = 'string'
+      AND jsonb_typeof(${table.manifest}->'snapshotSha256') = 'string'
+      AND jsonb_typeof(${table.manifest}->'snapshotSchemaVersion') = 'number'
+      AND jsonb_typeof(${table.manifest}->'studentId') = 'number'
+      AND jsonb_typeof(${table.manifest}->'termId') = 'number'
+      AND jsonb_typeof(${table.manifest}->'versionNumber') = 'number'
+      AND ${table.manifest}->>'domain' = 'ecoletrack.official-bulletin'
+      AND ${table.manifest}->>'manifestVersion' = '1'
+      AND ${table.manifest}->>'canonicalizationVersion' = '2'
+      AND ${table.manifest}->>'signatureAlgorithm' = 'Ed25519'
+      AND ${table.manifest}->>'officialNumber' ~ '^ETB-[0-9]{9}$'
+      AND ${table.manifest}->>'keyId' ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+      AND ${table.manifest}->>'signedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
+      AND ${table.manifest}->>'snapshotSha256' ~ '^[0-9a-f]{64}$'
+      AND (
+        jsonb_typeof(${table.manifest}->'previousManifestSha256') = 'null'
+        OR ${table.manifest}->>'previousManifestSha256' ~ '^[0-9a-f]{64}$'
+      )
+      AND ${table.manifest}->>'versionNumber' ~ '^[1-9][0-9]*$'
+      AND ${table.manifest}->>'snapshotSchemaVersion' ~ '^[1-9][0-9]*$'
+      AND ${table.manifest}->>'schoolId' ~ '^[1-9][0-9]*$'
+      AND ${table.manifest}->>'studentId' ~ '^[1-9][0-9]*$'
+      AND ${table.manifest}->>'academicYearId' ~ '^[1-9][0-9]*$'
+      AND ${table.manifest}->>'termId' ~ '^[1-9][0-9]*$'
+      AND ${table.manifest}->>'officialBulletinId' ~ '^[1-9][0-9]*$'
+    `,
+  ),
+  manifestColumnMatchCheck: check(
+    'official_bulletin_versions_manifest_columns_match',
+    sql`
+      ${table.manifest}->>'versionNumber' = ${table.versionNumber}::text
+      AND ${table.manifest}->>'snapshotSchemaVersion' = ${table.snapshotSchemaVersion}::text
+      AND ${table.manifest}->>'canonicalizationVersion' = ${table.canonicalizationVersion}::text
+      AND ${table.manifest}->>'snapshotSha256' = ${table.snapshotSha256}
+      AND ${table.manifest}->>'keyId' = ${table.keyId}
+    `,
+  ),
+  qrEnvelopeShapeCheck: check(
+    'official_bulletin_versions_qr_envelope_shape',
+    sql`
+      jsonb_typeof(${table.verificationTokenEnvelope}) = 'object'
+      AND ${table.verificationTokenEnvelope} ?& ARRAY[
+        'version', 'algorithm', 'keyId', 'nonce', 'ciphertext', 'authTag'
+      ]::text[]
+      AND (${table.verificationTokenEnvelope} - ARRAY[
+        'version', 'algorithm', 'keyId', 'nonce', 'ciphertext', 'authTag'
+      ]::text[]) = '{}'::jsonb
+      AND jsonb_typeof(${table.verificationTokenEnvelope}->'version') = 'number'
+      AND jsonb_typeof(${table.verificationTokenEnvelope}->'algorithm') = 'string'
+      AND jsonb_typeof(${table.verificationTokenEnvelope}->'keyId') = 'string'
+      AND jsonb_typeof(${table.verificationTokenEnvelope}->'nonce') = 'string'
+      AND jsonb_typeof(${table.verificationTokenEnvelope}->'ciphertext') = 'string'
+      AND jsonb_typeof(${table.verificationTokenEnvelope}->'authTag') = 'string'
+      AND ${table.verificationTokenEnvelope}->>'version' = '1'
+      AND ${table.verificationTokenEnvelope}->>'algorithm' = 'AES-256-GCM'
+      AND ${table.verificationTokenEnvelope}->>'keyId' ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+      AND ${table.verificationTokenEnvelope}->>'nonce' ~ '^[A-Za-z0-9_-]{16}$'
+      AND ${table.verificationTokenEnvelope}->>'ciphertext' ~ '^[A-Za-z0-9_-]{43}$'
+      AND ${table.verificationTokenEnvelope}->>'authTag' ~ '^[A-Za-z0-9_-]{22}$'
+    `,
+  ),
+}));
+
+export const officialBulletinIssuances = pgTable('official_bulletin_issuances', {
+  id: serial('id').primaryKey(),
+  versionId: integer('version_id')
+    .references(() => officialBulletinVersions.id, { onDelete: 'restrict' })
+    .notNull(),
+  attemptNumber: integer('attempt_number').default(0).notNull(),
+  copyNumber: integer('copy_number').default(0).notNull(),
+  copyKind: text('copy_kind').$type<OfficialBulletinCopyKind>().default('first').notNull(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  state: text('state').$type<OfficialBulletinIssuanceState>().default('pending').notNull(),
+  pdfSha256: text('pdf_sha256'),
+  pdfStorageKey: text('pdf_storage_key'),
+  archiveCommitSha256: text('archive_commit_sha256'),
+  archiveCommitStorageKey: text('archive_commit_storage_key'),
+  archiveCommitSizeBytes: bigint('archive_commit_size_bytes', { mode: 'number' }),
+  archiveCommitCreatedAt: timestamp('archive_commit_created_at', { withTimezone: true }),
+  archiveSha256: text('archive_sha256'),
+  archiveStorageKey: text('archive_storage_key'),
+  archiveSizeBytes: bigint('archive_size_bytes', { mode: 'number' }),
+  archiveVerifiedAt: timestamp('archive_verified_at', { withTimezone: true }),
+  archiveVerificationBasis: text('archive_verification_basis'),
+  archiveWriteDisposition: text('archive_write_disposition'),
+  archiveAttestationNumber: integer('archive_attestation_number'),
+  blockedAt: timestamp('blocked_at', { withTimezone: true }),
+  blockedReasonCode: text('blocked_reason_code'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  failedAt: timestamp('failed_at', { withTimezone: true }),
+  createdByUserId: integer('created_by_user_id'),
+}, (table) => ({
+  attemptNumberUniqueIdx: uniqueIndex('official_bulletin_issuances_attempt_uq')
+    .on(table.versionId, table.attemptNumber),
+  idempotencyKeyUniqueIdx: uniqueIndex('official_bulletin_issuances_idempotency_uq')
+    .on(table.versionId, table.idempotencyKey),
+  pendingVersionUniqueIdx: uniqueIndex('official_bulletin_issuances_pending_version_uq')
+    .on(table.versionId)
+    .where(sql`${table.state} = 'pending'`),
+  copyReservationUniqueIdx: uniqueIndex('official_bulletin_issuances_copy_reservation_uq')
+    .on(table.versionId, table.copyNumber)
+    .where(sql`${table.state} IN ('pending', 'blocked', 'completed')`),
+  pdfStorageKeyUniqueIdx: uniqueIndex('official_bulletin_issuances_pdf_storage_uq')
+    .on(table.pdfStorageKey)
+    .where(sql`${table.pdfStorageKey} IS NOT NULL`),
+  issuanceAttemptIdx: index('official_bulletin_issuances_version_created_idx')
+    .on(table.versionId, table.createdAt),
+  issuanceAttemptNumberCheck: check(
+    'official_bulletin_issuances_attempt_positive',
+    sql`${table.attemptNumber} > 0`,
+  ),
+  issuanceCopyNumberCheck: check(
+    'official_bulletin_issuances_copy_number_positive',
+    sql`${table.copyNumber} > 0`,
+  ),
+  issuanceCopyKindCheck: check(
+    'official_bulletin_issuances_copy_kind_check',
+    sql`(${table.copyNumber} = 1 AND ${table.copyKind} = 'first') OR (${table.copyNumber} > 1 AND ${table.copyKind} = 'duplicate')`,
+  ),
+  issuanceIdempotencyKeyCheck: check(
+    'official_bulletin_issuances_idempotency_key_check',
+    sql`btrim(${table.idempotencyKey}) <> ''`,
+  ),
+  issuanceStateCheck: check(
+    'official_bulletin_issuances_state_check',
+    sql`
+      (${table.state} = 'pending'
+        AND ${table.completedAt} IS NULL AND ${table.failedAt} IS NULL
+        AND ${table.pdfSha256} IS NULL AND ${table.pdfStorageKey} IS NULL)
+      OR (${table.state} = 'blocked'
+        AND ${table.completedAt} IS NULL AND ${table.failedAt} IS NULL
+        AND ${table.pdfSha256} IS NULL AND ${table.pdfStorageKey} IS NULL
+        AND ${table.blockedAt} IS NOT NULL AND ${table.blockedReasonCode} IS NOT NULL)
+      OR (${table.state} = 'completed'
+        AND ${table.completedAt} IS NOT NULL AND ${table.failedAt} IS NULL
+        AND ${table.pdfSha256} ~ '^[0-9a-f]{64}$'
+        AND ${table.pdfStorageKey} IS NOT NULL AND btrim(${table.pdfStorageKey}) <> '')
+      OR (${table.state} = 'failed'
+        AND ${table.failedAt} IS NOT NULL AND ${table.completedAt} IS NULL
+        AND ${table.pdfSha256} IS NULL AND ${table.pdfStorageKey} IS NULL)
+    `,
+  ),
+}));
+
+export const officialBulletinStatusEvents = pgTable('official_bulletin_status_events', {
+  id: serial('id').primaryKey(),
+  officialBulletinId: integer('official_bulletin_id')
+    .references(() => officialBulletins.id, { onDelete: 'restrict' })
+    .notNull(),
+  versionId: integer('version_id').notNull(),
+  relatedVersionId: integer('related_version_id'),
+  eventNumber: integer('event_number').default(0).notNull(),
+  eventType: text('event_type').$type<OfficialBulletinStatusEventType>().notNull(),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).defaultNow().notNull(),
+  actorUserId: integer('actor_user_id'),
+  actorRole: text('actor_role'),
+  reason: text('reason'),
+}, (table) => ({
+  eventNumberUniqueIdx: uniqueIndex('official_bulletin_status_events_number_uq')
+    .on(table.officialBulletinId, table.eventNumber),
+  versionEventIdx: index('official_bulletin_status_events_version_latest_idx')
+    .on(table.versionId, table.eventNumber),
+  officialBulletinLatestIdx: index('official_bulletin_status_events_latest_idx')
+    .on(table.officialBulletinId, table.eventNumber),
+  firstIssuanceUniqueIdx: uniqueIndex('official_bulletin_status_events_first_issuance_uq')
+    .on(table.versionId)
+    .where(sql`${table.eventType} = 'first_issuance_succeeded'`),
+  replacementUniqueIdx: uniqueIndex('official_bulletin_status_events_replaced_uq')
+    .on(table.versionId)
+    .where(sql`${table.eventType} = 'replaced'`),
+  versionBulletinFk: foreignKey({
+    columns: [table.versionId, table.officialBulletinId],
+    foreignColumns: [officialBulletinVersions.id, officialBulletinVersions.officialBulletinId],
+    name: 'official_bulletin_status_events_version_fk',
+  }).onDelete('restrict'),
+  relatedVersionBulletinFk: foreignKey({
+    columns: [table.relatedVersionId, table.officialBulletinId],
+    foreignColumns: [officialBulletinVersions.id, officialBulletinVersions.officialBulletinId],
+    name: 'official_bulletin_status_events_related_version_fk',
+  }).onDelete('restrict'),
+  eventNumberCheck: check(
+    'official_bulletin_status_events_number_positive',
+    sql`${table.eventNumber} > 0`,
+  ),
+  eventTypeCheck: check(
+    'official_bulletin_status_events_type_check',
+    sql`${table.eventType} IN ('prepared', 'published', 'first_issuance_succeeded', 'replaced', 'revoked')`,
+  ),
+  relatedVersionCheck: check(
+    'official_bulletin_status_events_related_version_check',
+    sql`
+      (${table.eventType} = 'replaced' AND ${table.relatedVersionId} IS NOT NULL)
+      OR (${table.eventType} = 'first_issuance_succeeded')
+      OR (${table.eventType} NOT IN ('replaced', 'first_issuance_succeeded') AND ${table.relatedVersionId} IS NULL)
+    `,
+  ),
+}));
+
+export type OfficialBulletinIdentityRow = typeof officialBulletins.$inferSelect;
+export type NewOfficialBulletinIdentityRow = typeof officialBulletins.$inferInsert;
+export type OfficialBulletinVersionRow = typeof officialBulletinVersions.$inferSelect;
+export type NewOfficialBulletinVersionRow = typeof officialBulletinVersions.$inferInsert;
+export type OfficialBulletinIssuanceRow = typeof officialBulletinIssuances.$inferSelect;
+export type NewOfficialBulletinIssuanceRow = typeof officialBulletinIssuances.$inferInsert;
+export type OfficialBulletinStatusEventRow = typeof officialBulletinStatusEvents.$inferSelect;
+export type NewOfficialBulletinStatusEventRow = typeof officialBulletinStatusEvents.$inferInsert;
 
 // 16. Audit Events / Journal d'événements
 export const auditEvents = pgTable('audit_events', {
@@ -2110,5 +2446,48 @@ export const notificationAttachmentsRelations = relations(notificationAttachment
   uploader: one(users, {
     fields: [notificationAttachments.uploadedBy],
     references: [users.id],
+  }),
+}));
+
+export const officialBulletinsRelations = relations(officialBulletins, ({ many }) => ({
+  versions: many(officialBulletinVersions),
+  statusEvents: many(officialBulletinStatusEvents),
+}));
+
+export const officialBulletinVersionsRelations = relations(officialBulletinVersions, ({ one, many }) => ({
+  officialBulletin: one(officialBulletins, {
+    fields: [officialBulletinVersions.officialBulletinId],
+    references: [officialBulletins.id],
+  }),
+  issuances: many(officialBulletinIssuances),
+  statusEvents: many(officialBulletinStatusEvents, {
+    relationName: 'officialBulletinEventVersion',
+  }),
+  relatedStatusEvents: many(officialBulletinStatusEvents, {
+    relationName: 'officialBulletinEventRelatedVersion',
+  }),
+}));
+
+export const officialBulletinIssuancesRelations = relations(officialBulletinIssuances, ({ one }) => ({
+  version: one(officialBulletinVersions, {
+    fields: [officialBulletinIssuances.versionId],
+    references: [officialBulletinVersions.id],
+  }),
+}));
+
+export const officialBulletinStatusEventsRelations = relations(officialBulletinStatusEvents, ({ one }) => ({
+  officialBulletin: one(officialBulletins, {
+    fields: [officialBulletinStatusEvents.officialBulletinId],
+    references: [officialBulletins.id],
+  }),
+  version: one(officialBulletinVersions, {
+    relationName: 'officialBulletinEventVersion',
+    fields: [officialBulletinStatusEvents.versionId, officialBulletinStatusEvents.officialBulletinId],
+    references: [officialBulletinVersions.id, officialBulletinVersions.officialBulletinId],
+  }),
+  relatedVersion: one(officialBulletinVersions, {
+    relationName: 'officialBulletinEventRelatedVersion',
+    fields: [officialBulletinStatusEvents.relatedVersionId, officialBulletinStatusEvents.officialBulletinId],
+    references: [officialBulletinVersions.id, officialBulletinVersions.officialBulletinId],
   }),
 }));
