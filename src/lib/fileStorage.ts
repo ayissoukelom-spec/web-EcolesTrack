@@ -93,6 +93,40 @@ export function sanitizeFileName(fileName: string): string {
   return sanitized === '.' || sanitized === '..' || !sanitized ? 'upload' : sanitized;
 }
 
+export function normalizeSchoolLogoReference(reference: string): string | null {
+  const normalized = reference.trim().replace(/\\/g, '/');
+  if (
+    !normalized
+    || normalized.startsWith('//')
+    || /[%?#\0:]/.test(normalized)
+  ) {
+    return null;
+  }
+
+  const prefixes = [
+    '/uploads/school-logos/',
+    '/school-logos/',
+    'uploads/school-logos/',
+    'school-logos/',
+  ];
+  const prefix = prefixes.find((candidate) => normalized.startsWith(candidate));
+  if (!prefix) return null;
+
+  const fileName = normalized.slice(prefix.length);
+  if (
+    !fileName
+    || fileName.includes('/')
+    || fileName === '.'
+    || fileName === '..'
+    || sanitizeFileName(fileName) !== fileName
+    || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(fileName)
+  ) {
+    return null;
+  }
+
+  return path.posix.join('school-logos', fileName);
+}
+
 export function generateStoredFileName(kind: FileStorageKind, fileName: string): string {
   const safeName = sanitizeFileName(fileName);
   const suffix = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
@@ -173,6 +207,100 @@ export function getS3Client(): S3Client | null {
       ? { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey }
       : undefined,
   });
+}
+
+export type StoredFileReadResult =
+  | { readonly status: 'found'; readonly bytes: Buffer }
+  | { readonly status: 'not_found' }
+  | { readonly status: 'incomplete_response' };
+
+function isMissingLocalPathError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object' || !('code' in error)) return false;
+  return error.code === 'ENOENT' || error.code === 'ENOTDIR';
+}
+
+async function readStoredLocalFileWithStatus(
+  kind: FileStorageKind,
+  reference: string,
+): Promise<StoredFileReadResult> {
+  if (!isSafeRelativeReference(reference, kind)) return { status: 'not_found' };
+
+  const basename = reference.replace(/\\/g, '/').split('/').pop();
+  if (!basename) return { status: 'not_found' };
+
+  for (const root of getLocalStorageCandidates(kind)) {
+    const resolvedRoot = path.resolve(root);
+    const candidate = path.resolve(resolvedRoot, basename);
+    const relative = path.relative(resolvedRoot, candidate);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) continue;
+
+    let realRoot: string;
+    let realCandidate: string;
+    try {
+      [realRoot, realCandidate] = await Promise.all([
+        fs.realpath(resolvedRoot),
+        fs.realpath(candidate),
+      ]);
+    } catch (error) {
+      if (isMissingLocalPathError(error)) continue;
+      throw error;
+    }
+
+    const realRelative = path.relative(realRoot, realCandidate);
+    if (realRelative.startsWith('..') || path.isAbsolute(realRelative)) continue;
+
+    try {
+      return { status: 'found', bytes: await fs.readFile(realCandidate) };
+    } catch (error) {
+      if (isMissingLocalPathError(error)) continue;
+      throw error;
+    }
+  }
+
+  return { status: 'not_found' };
+}
+
+export async function readStoredFileWithStatus(
+  kind: FileStorageKind,
+  storedReference: string | null | undefined,
+): Promise<StoredFileReadResult> {
+  const reference = typeof storedReference === 'string'
+    ? normalizeStoredReference(storedReference, kind)
+    : '';
+  if (!reference) return { status: 'not_found' };
+
+  const storage = getFileStorageConfig();
+  if (storage.mode === 's3' && isSafeObjectKey(reference, kind)) {
+    const client = getS3Client();
+    if (!client || !storage.bucket) {
+      throw new Error('S3 storage is not available for object retrieval.');
+    }
+
+    try {
+      const result = await client.send(new GetObjectCommand({
+        Bucket: storage.bucket,
+        Key: reference,
+      }));
+      if (!result.Body) return { status: 'incomplete_response' };
+      return {
+        status: 'found',
+        bytes: Buffer.from(await result.Body.transformToByteArray()),
+      };
+    } catch (error: unknown) {
+      const errorRecord = error !== null && typeof error === 'object'
+        ? error as Record<string, unknown>
+        : {};
+      const metadata = errorRecord.$metadata !== null && typeof errorRecord.$metadata === 'object'
+        ? errorRecord.$metadata as Record<string, unknown>
+        : {};
+      const statusCode = metadata.httpStatusCode;
+      if (statusCode !== 404 && errorRecord.name !== 'NoSuchKey' && errorRecord.name !== 'NotFound') {
+        throw error;
+      }
+    }
+  }
+
+  return readStoredLocalFileWithStatus(kind, reference);
 }
 
 export async function readStoredFile(

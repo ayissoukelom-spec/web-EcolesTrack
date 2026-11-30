@@ -73,6 +73,32 @@ describe('official bulletin encrypted archive storage', () => {
     }
   });
 
+  it('does not turn a failed official archive write into a successful verification', async () => {
+    useLocalDevelopmentEnvironment();
+    const storage = {
+      putIfAbsent: vi.fn(async () => {
+        throw new Error('mock archive write failure');
+      }),
+      read: vi.fn(async () => null),
+    };
+    const archive = loadOfficialBulletinArchiveEncryptionService(storage, archiveEnvironment);
+    const reservation = archive.createReservation({
+      archiveKind: 'render_resources',
+      preparationId: '00000000-0000-4000-8000-000000000001',
+      schoolId: 5,
+    });
+    const envelope = archive.encrypt({
+      reservation,
+      plaintext: new Uint8Array(Buffer.from('mock render resources')),
+    });
+    const stages: string[] = [];
+
+    await expect(archive.archiveAndVerify(envelope, (stage) => stages.push(stage)))
+      .rejects.toThrow('mock archive write failure');
+    expect(stages).toEqual(['archive_object_write']);
+    expect(storage.read).not.toHaveBeenCalled();
+  });
+
   it('selects local storage explicitly without consulting S3 configuration', async () => {
     useLocalDevelopmentEnvironment();
     vi.stubEnv('OFFICIAL_BULLETIN_ARCHIVE_STORAGE', 'local');

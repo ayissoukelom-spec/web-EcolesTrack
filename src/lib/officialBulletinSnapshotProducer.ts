@@ -62,6 +62,20 @@ export interface OfficialBulletinSnapshotProducerInput {
   readonly renderResources: OfficialBulletinSnapshotRenderResourceInput;
 }
 
+export function bindOfficialBulletinPdfDataToRenderResources(
+  pdfData: BulletinPdfData,
+  renderResources: Pick<OfficialBulletinSnapshotRenderResourceInput, 'logo'>,
+): BulletinPdfData {
+  const school = pdfData.school ?? { name: pdfData.schoolName };
+  return {
+    ...pdfData,
+    school: {
+      ...school,
+      logoPath: renderResources.logo?.sourcePath ?? null,
+    },
+  };
+}
+
 export interface OfficialBulletinSnapshotRenderAssetBytesV1 extends OfficialBulletinSnapshotV1ResourceReference {
   readonly bytes: Uint8Array;
 }

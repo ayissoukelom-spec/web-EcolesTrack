@@ -100,7 +100,11 @@ export {
   validateOfficialBulletinRenderTemplateV1,
 };
 export type { OfficialBulletinRenderTemplateV1 } from './officialBulletinSnapshotV1.ts';
-import { readStoredFile } from './fileStorage';
+import {
+  normalizeSchoolLogoReference,
+  readStoredFile,
+  readStoredFileWithStatus,
+} from './fileStorage';
 import { normalizeClassNameForDisplay } from './classDisplay';
 import { getParentChildStudentIds } from './parentStudentAccess.ts';
 export { formatPromotionDecisionForPdf } from './officialBulletinPdfText.ts';
@@ -815,22 +819,65 @@ export async function loadOfficialBulletinSnapshotRenderResources(
   readonly templateBytes: Uint8Array;
   readonly fonts: OfficialBulletinFontResourceBytes;
   readonly logo: { readonly sourcePath: string; readonly bytes: Uint8Array } | null;
+  readonly logoDisposition: 'not_configured' | 'available' | 'not_found' | 'unusable';
 }> {
   onDiagnosticSubstage?.('render_standard_fonts_preflight');
   await preflightOfficialBulletinStandardFonts();
   const fontResources = createOfficialBulletinStandardFontResources();
 
-  const logoPath = data.school?.logoPath?.trim() || null;
+  const configuredLogoPath = data.school?.logoPath?.trim() || null;
+  let logoPath: string | null = null;
+  let logoBytes: Buffer | null = null;
+  let logoDisposition: 'not_configured' | 'available' | 'not_found' | 'unusable' = 'not_configured';
   onDiagnosticSubstage?.('render_logo_read');
-  const logoBytes = logoPath
-    ? await readStoredFile('school-logos', logoPath)
-    : null;
-  if (logoPath && !logoBytes) {
-    const error = new Error(
-      'Official bulletin rendering requires the actual stored school logo bytes; the configured logo could not be read.',
-    );
-    Object.assign(error, { code: 'OFFICIAL_BULLETIN_RENDER_LOGO_UNAVAILABLE' });
-    throw error;
+
+  if (configuredLogoPath) {
+    const normalizedPath = normalizeSchoolLogoReference(configuredLogoPath);
+    if (!normalizedPath) {
+      throw createOfficialBulletinLogoError(
+        'OFFICIAL_BULLETIN_LOGO_REFERENCE_INVALID',
+        'The configured school logo reference is invalid.',
+      );
+    }
+
+    const extension = path.posix.extname(normalizedPath).toLowerCase();
+    if (!['.png', '.jpg', '.jpeg'].includes(extension)) {
+      logoDisposition = 'unusable';
+    } else {
+      let storedLogo;
+      try {
+        storedLogo = await readStoredFileWithStatus('school-logos', normalizedPath);
+      } catch (error) {
+        const category = classifyOfficialBulletinLogoStorageError(error);
+        const code = category === 'access_denied'
+          ? 'OFFICIAL_BULLETIN_LOGO_STORAGE_ACCESS_DENIED'
+          : category === 'temporary_failure'
+            ? 'OFFICIAL_BULLETIN_LOGO_STORAGE_TEMPORARY_FAILURE'
+            : 'OFFICIAL_BULLETIN_LOGO_STORAGE_READ_FAILED';
+        const message = category === 'access_denied'
+          ? 'Access to the configured school logo was denied.'
+          : category === 'temporary_failure'
+            ? 'The configured school logo storage is temporarily unavailable.'
+            : 'The configured school logo could not be read from storage.';
+        throw createOfficialBulletinLogoError(code, message, error);
+      }
+
+      if (storedLogo.status === 'incomplete_response') {
+        throw createOfficialBulletinLogoError(
+          'OFFICIAL_BULLETIN_LOGO_STORAGE_RESPONSE_INCOMPLETE',
+          'The school logo storage returned an incomplete object response.',
+        );
+      }
+      if (storedLogo.status === 'not_found') {
+        logoDisposition = 'not_found';
+      } else if (await isExploitableOfficialBulletinLogo(storedLogo.bytes, extension)) {
+        logoPath = normalizedPath;
+        logoBytes = storedLogo.bytes;
+        logoDisposition = 'available';
+      } else {
+        logoDisposition = 'unusable';
+      }
+    }
   }
 
   onDiagnosticSubstage?.('render_template_serialize');
@@ -840,7 +887,80 @@ export async function loadOfficialBulletinSnapshotRenderResources(
     logo: logoPath && logoBytes
       ? { sourcePath: logoPath, bytes: logoBytes }
       : null,
+    logoDisposition,
   };
+}
+
+function createOfficialBulletinLogoError(
+  code: string,
+  message: string,
+  cause?: unknown,
+): Error & { code: string } {
+  const error = cause === undefined
+    ? new Error(message)
+    : new Error(message, { cause });
+  return Object.assign(error, { code });
+}
+
+function classifyOfficialBulletinLogoStorageError(
+  error: unknown,
+): 'access_denied' | 'temporary_failure' | 'other' {
+  if (error === null || typeof error !== 'object') return 'other';
+  const record = error as Record<string, unknown>;
+  const metadata = record.$metadata !== null && typeof record.$metadata === 'object'
+    ? record.$metadata as Record<string, unknown>
+    : {};
+  const statusCode = metadata.httpStatusCode;
+  const code = typeof record.Code === 'string'
+    ? record.Code
+    : typeof record.code === 'string'
+      ? record.code
+      : '';
+  const name = typeof record.name === 'string' ? record.name : '';
+
+  if (
+    statusCode === 401
+    || statusCode === 403
+    || /^(AccessDenied|Forbidden|InvalidAccessKeyId)$/i.test(code)
+    || /^(AccessDenied|Forbidden)$/i.test(name)
+    || code === 'EACCES'
+    || code === 'EPERM'
+  ) {
+    return 'access_denied';
+  }
+  if (
+    typeof statusCode === 'number'
+    && (statusCode === 408 || statusCode === 429 || statusCode >= 500)
+    || /^(TimeoutError|NetworkingError|RequestTimeout|SlowDown|ServiceUnavailable|InternalError)$/i.test(code)
+    || /^(TimeoutError|NetworkingError)$/i.test(name)
+    || /^(ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|ETIMEDOUT|EPIPE|EIO)$/i.test(code)
+  ) {
+    return 'temporary_failure';
+  }
+  return 'other';
+}
+
+async function isExploitableOfficialBulletinLogo(
+  bytes: Buffer,
+  extension: string,
+): Promise<boolean> {
+  if (bytes.length === 0) return false;
+  if (extension === '.png' && !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    return false;
+  }
+  if (extension !== '.png' && !(bytes[0] === 0xff && bytes[1] === 0xd8)) {
+    return false;
+  }
+
+  const probe = await PDFDocument.create();
+  try {
+    const imageBytes = Uint8Array.from(bytes);
+    if (extension === '.png') await probe.embedPng(imageBytes);
+    else await probe.embedJpg(imageBytes);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export const BULLETIN_FINAL_AVERAGE_LABEL = 'Note /20';

@@ -71,6 +71,7 @@ import type {
   BulletinPdfLine,
 } from './bulletinPdfApi.ts';
 import {
+  bindOfficialBulletinPdfDataToRenderResources,
   prepareOfficialBulletinSnapshotV1,
   verifyOfficialBulletinSnapshotRenderAssetsV1,
 } from './officialBulletinSnapshotProducer.ts';
@@ -5518,10 +5519,14 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
             'The source bulletin generation timestamp cannot be frozen.',
           );
         }
-        const pdfData: BulletinPdfData = {
+        const pdfDataWithGeneratedAt: BulletinPdfData = {
           ...sourceData,
           generatedAt: generatedAt.toISOString(),
         };
+        const pdfData = bindOfficialBulletinPdfDataToRenderResources(
+          pdfDataWithGeneratedAt,
+          renderResources,
+        );
         const accessContext = input.request.user?.accessContext;
         if (!accessContext) {
           throw new OfficialBulletinIssuanceServiceError(

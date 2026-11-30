@@ -44,9 +44,11 @@ import {
   type BulletinPdfDataProvider,
 } from './bulletinPdfApi';
 import {
+  bindOfficialBulletinPdfDataToRenderResources,
   prepareOfficialBulletinSnapshotV1,
   verifyOfficialBulletinSnapshotRenderAssetsV1,
 } from './officialBulletinSnapshotProducer.ts';
+import { createOfficialBulletinAcademicFingerprintV2 } from './officialBulletinSnapshotV1.ts';
 import {
   createOfficialBulletinStandardFontResources,
   OFFICIAL_BULLETIN_STANDARD_FONT_RENDERER,
@@ -1464,6 +1466,40 @@ const withStoredLogo = async (extension: string, content: string, callback: (log
 const testPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 const testJpegBase64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAH/AP/EABQQAQAAAAAAAAAAAAAAAAAAABD/2gAIAQEAAQUCf//EABQRAQAAAAAAAAAAAAAAAAAAABD/2gAIAQMBAT8Bf//EABQRAQAAAAAAAAAAAAAAAAAAABD/2gAIAQIBAT8Bf//EABQQAQAAAAAAAAAAAAAAAAAAABD/2gAIAQEAAT8Bf//Z';
 
+const withBulletinLogoS3 = async (
+  send: () => unknown,
+  callback: () => Promise<void>,
+) => {
+  const envKeys = [
+    'FILE_STORAGE_PROVIDER',
+    'UPLOADS_DIR',
+    'S3_BUCKET',
+    'S3_REGION',
+    'S3_ENDPOINT',
+    'S3_ACCESS_KEY_ID',
+    'S3_SECRET_ACCESS_KEY',
+    'S3_FORCE_PATH_STYLE',
+  ] as const;
+  const originalEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  for (const key of envKeys) delete process.env[key];
+  process.env.FILE_STORAGE_PROVIDER = 's3';
+  process.env.S3_BUCKET = 'bulletin-logo-test';
+  process.env.S3_REGION = 'eu-west-1';
+  bulletinLogoS3.send.mockReset();
+  bulletinLogoS3.send.mockImplementation(send);
+
+  try {
+    await callback();
+  } finally {
+    bulletinLogoS3.send.mockReset();
+    for (const key of envKeys) {
+      const original = originalEnv[key];
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    }
+  }
+};
+
 const createPngBase64 = (width: number, height: number): string => {
   const crc32 = (value: Buffer): number => {
     let crc = 0xffffffff;
@@ -2168,8 +2204,13 @@ describe('bulletin PDF API', () => {
   it('normalise uniquement la classe affichée sans changer les résultats du bulletin', async () => {
     const storedClassName = '4EME';
     const data = { ...snapshotData, className: storedClassName };
-    const generatedPdf = await createBulletinPdfDocument(data);
-    const expectedDisplayPdf = await createBulletinPdfDocument({ ...snapshotData, className: '4ème' });
+    const renderOptions = { creationDate: new Date('2026-01-01T00:00:00.000Z') };
+    const generatedPdf = await createBulletinPdfDocument(data, undefined, renderOptions);
+    const expectedDisplayPdf = await createBulletinPdfDocument(
+      { ...snapshotData, className: '4ème' },
+      undefined,
+      renderOptions,
+    );
 
     expect(Buffer.from(generatedPdf).equals(Buffer.from(expectedDisplayPdf))).toBe(true);
     expect(data.className).toBe(storedClassName);
@@ -2822,20 +2863,22 @@ describe('bulletin PDF API', () => {
   });
 });
 
-async function prepareBulletinWithStandardFontResources() {
+async function prepareBulletinWithStandardFontResources(
+  inputData: BulletinPdfData = snapshotData,
+) {
   const pdfData: BulletinPdfData = {
-    ...snapshotData,
+    ...inputData,
     subjectGroups: [{
       subjectTypeId: null,
       subjectTypeName: 'MATIÈRES GÉNÉRALES',
       sortOrder: 0,
-      lines: snapshotData.lines,
+      lines: inputData.lines,
     }],
   };
   const renderResources = await loadOfficialBulletinSnapshotRenderResources(pdfData);
   expect(renderResources.fonts.regular.byteLength).toBeGreaterThan(0);
   return prepareOfficialBulletinSnapshotV1({
-    pdfData,
+    pdfData: bindOfficialBulletinPdfDataToRenderResources(pdfData, renderResources),
     identity: {
       schoolId: 1,
       studentId: 10,
@@ -2864,6 +2907,151 @@ async function prepareBulletinWithStandardFontResources() {
     },
   });
 }
+
+describe('official bulletin logo resource loading', () => {
+  const withLogoPath = (logoPath: string | null): BulletinPdfData => ({
+    ...snapshotData,
+    school: { ...snapshotData.school, logoPath },
+  });
+
+  it('continues without a logo when none is configured', async () => {
+    const renderResources = await loadOfficialBulletinSnapshotRenderResources(withLogoPath(null));
+
+    expect(renderResources.logoDisposition).toBe('not_configured');
+    expect(renderResources.logo).toBeNull();
+    expect(bulletinLogoS3.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['PNG', '.png', testPngBase64],
+    ['JPEG', '.jpeg', testJpegBase64],
+  ])('archives a valid %s logo from its canonical key', async (_label, extension, encodedBytes) => {
+    await withBulletinLogoS3(
+      () => ({
+        Body: {
+          transformToByteArray: async () => new Uint8Array(Buffer.from(encodedBytes, 'base64')),
+        },
+      }),
+      async () => {
+        const key = `school-logos/valid-logo-${Date.now()}${extension}`;
+        const renderResources = await loadOfficialBulletinSnapshotRenderResources(withLogoPath(key));
+
+        expect(renderResources.logoDisposition).toBe('available');
+        expect(renderResources.logo?.sourcePath).toBe(key);
+        expect(renderResources.logo?.bytes).toEqual(Buffer.from(encodedBytes, 'base64'));
+      },
+    );
+  });
+
+  it('normalizes recognized legacy references before reading and archiving the logo', async () => {
+    await withBulletinLogoS3(
+      () => ({
+        Body: { transformToByteArray: async () => new Uint8Array(Buffer.from(testPngBase64, 'base64')) },
+      }),
+      async () => {
+        const fileName = `legacy-logo-${Date.now()}.png`;
+        const renderResources = await loadOfficialBulletinSnapshotRenderResources(
+          withLogoPath(`uploads\\school-logos\\${fileName}`),
+        );
+
+        expect(bulletinLogoS3.send.mock.calls[0]?.[0].input).toEqual({
+          Bucket: 'bulletin-logo-test',
+          Key: `school-logos/${fileName}`,
+        });
+        expect(renderResources.logo?.sourcePath).toBe(`school-logos/${fileName}`);
+      },
+    );
+  });
+
+  it('treats a confirmed missing object as no logo and freezes a coherent snapshot', async () => {
+    await withBulletinLogoS3(
+      () => Promise.reject(Object.assign(new Error('missing'), {
+        name: 'NoSuchKey',
+        $metadata: { httpStatusCode: 404 },
+      })),
+      async () => {
+        const source = withLogoPath(`school-logos/missing-logo-${Date.now()}.png`);
+        const renderResources = await loadOfficialBulletinSnapshotRenderResources(source);
+        const prepared = await prepareBulletinWithStandardFontResources(source);
+        const effectiveSource = bindOfficialBulletinPdfDataToRenderResources(source, renderResources);
+
+        expect(renderResources.logoDisposition).toBe('not_found');
+        expect(renderResources.logo).toBeNull();
+        expect(source.school?.logoPath).not.toBeNull();
+        expect(effectiveSource.school?.logoPath).toBeNull();
+        expect(createOfficialBulletinAcademicFingerprintV2(source))
+          .toBe(createOfficialBulletinAcademicFingerprintV2(effectiveSource));
+        expect(prepared.snapshot.pdf.school.logoPath).toBeNull();
+        expect(prepared.snapshot.renderResources.logo).toBeNull();
+        expect(verifyOfficialBulletinSnapshotRenderAssetsV1(
+          prepared.snapshot,
+          prepared.renderAssets,
+        )).toBe(true);
+      },
+    );
+  });
+
+  it('omits unsupported or undecodable image content without weakening storage failures', async () => {
+    const badPng = Buffer.from('iVBORw0KGgo=', 'base64');
+    await withBulletinLogoS3(
+      () => ({
+        Body: { transformToByteArray: async () => new Uint8Array(badPng) },
+      }),
+      async () => {
+        const renderResources = await loadOfficialBulletinSnapshotRenderResources(
+          withLogoPath(`school-logos/broken-logo-${Date.now()}.png`),
+        );
+        expect(renderResources.logoDisposition).toBe('unusable');
+        expect(renderResources.logo).toBeNull();
+
+        const unsupported = await loadOfficialBulletinSnapshotRenderResources(
+          withLogoPath('school-logos/unsupported-logo.gif'),
+        );
+        expect(unsupported.logoDisposition).toBe('unusable');
+        expect(unsupported.logo).toBeNull();
+        expect(bulletinLogoS3.send).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  it('rejects invalid references without attempting storage access', async () => {
+    await expect(loadOfficialBulletinSnapshotRenderResources(
+      withLogoPath('https://external.example/logo.png'),
+    )).rejects.toMatchObject({ code: 'OFFICIAL_BULLETIN_LOGO_REFERENCE_INVALID' });
+    expect(bulletinLogoS3.send).not.toHaveBeenCalled();
+  });
+
+  it('rejects incomplete, denied, and temporary storage responses distinctly', async () => {
+    const cases = [
+      {
+        response: () => ({}),
+        code: 'OFFICIAL_BULLETIN_LOGO_STORAGE_RESPONSE_INCOMPLETE',
+      },
+      {
+        response: () => Promise.reject(Object.assign(new Error('denied'), {
+          name: 'AccessDenied',
+          $metadata: { httpStatusCode: 403 },
+        })),
+        code: 'OFFICIAL_BULLETIN_LOGO_STORAGE_ACCESS_DENIED',
+      },
+      {
+        response: () => Promise.reject(Object.assign(new Error('unavailable'), {
+          name: 'ServiceUnavailable',
+          $metadata: { httpStatusCode: 503 },
+        })),
+        code: 'OFFICIAL_BULLETIN_LOGO_STORAGE_TEMPORARY_FAILURE',
+      },
+    ];
+
+    for (const [index, scenario] of cases.entries()) {
+      await withBulletinLogoS3(scenario.response, async () => {
+        await expect(loadOfficialBulletinSnapshotRenderResources(
+          withLogoPath(`school-logos/storage-failure-${index}.png`),
+        )).rejects.toMatchObject({ code: scenario.code });
+      });
+    }
+  });
+});
 
 describe('official bulletin standard PDF fonts', () => {
   it('preflights and renders the versioned historical standard fonts without system font files', async () => {

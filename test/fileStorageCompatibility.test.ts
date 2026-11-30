@@ -7,8 +7,10 @@ import {
   buildObjectKey,
   deleteStoredFile,
   getFileStorageConfig,
+  normalizeSchoolLogoReference,
   persistUploadedFile,
   readStoredFile,
+  readStoredFileWithStatus,
   resolveStoredLocalPath,
   streamStoredFileToResponse,
 } from '../src/lib/fileStorage';
@@ -188,6 +190,64 @@ describe('file storage compatibility', () => {
     }));
 
     await expect(readStoredFile('school-logos', 'school-logos/legacy-logo.png')).resolves.toEqual(legacyBody);
+  });
+
+  it('normalizes only recognized school-logo references and rejects ambiguous paths', () => {
+    for (const reference of [
+      'school-logos/logo.png',
+      '/school-logos/logo.png',
+      'uploads/school-logos/logo.png',
+      '/uploads/school-logos/logo.png',
+      String.raw`uploads\school-logos\logo.png`,
+    ]) {
+      expect(normalizeSchoolLogoReference(reference)).toBe('school-logos/logo.png');
+    }
+
+    for (const reference of [
+      'https://external.example/logo.png',
+      '//external.example/logo.png',
+      'uploads/school-logos/../logo.png',
+      'school-logos/school-logos/logo.png',
+      'uploads/uploads/school-logos/logo.png',
+      'uploads/school-logos/logo.png?token=secret',
+      'school-logos/C:/logo.png',
+    ]) {
+      expect(normalizeSchoolLogoReference(reference)).toBeNull();
+    }
+  });
+
+  it('distinguishes an incomplete S3 response from a definitely missing object', async () => {
+    configureS3();
+    process.env.UPLOADS_DIR = tempRoot;
+    s3Mocks.send
+      .mockResolvedValueOnce({ ContentType: 'image/png' })
+      .mockRejectedValueOnce(Object.assign(new Error('missing'), {
+        name: 'NoSuchKey',
+        $metadata: { httpStatusCode: 404 },
+      }));
+
+    await expect(readStoredFileWithStatus('school-logos', 'school-logos/incomplete-logo.png'))
+      .resolves.toEqual({ status: 'incomplete_response' });
+    await expect(readStoredFileWithStatus('school-logos', 'school-logos/missing-logo.png'))
+      .resolves.toEqual({ status: 'not_found' });
+  });
+
+  it('propagates S3 access and temporary failures without treating them as missing files', async () => {
+    configureS3();
+    s3Mocks.send
+      .mockRejectedValueOnce(Object.assign(new Error('denied'), {
+        name: 'AccessDenied',
+        $metadata: { httpStatusCode: 403 },
+      }))
+      .mockRejectedValueOnce(Object.assign(new Error('unavailable'), {
+        name: 'ServiceUnavailable',
+        $metadata: { httpStatusCode: 503 },
+      }));
+
+    await expect(readStoredFileWithStatus('school-logos', 'school-logos/denied-logo.png'))
+      .rejects.toMatchObject({ name: 'AccessDenied' });
+    await expect(readStoredFileWithStatus('school-logos', 'school-logos/temporary-logo.png'))
+      .rejects.toMatchObject({ name: 'ServiceUnavailable' });
   });
 
   it('downloads an S3 object and sets safe attachment headers', async () => {
