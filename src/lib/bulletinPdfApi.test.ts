@@ -1,12 +1,15 @@
 import express from 'express';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { toBuffer } from 'qrcode';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
 import {
   registerBulletinPdfRoute,
   createBulletinPdfDocument,
+  createOfficialBulletinPdfFromSnapshotV1,
+  loadOfficialBulletinSnapshotRenderResources,
   BULLETIN_BODY_VERTICAL_OFFSET,
   BULLETIN_FINAL_AVERAGE_LABEL,
   formatStudentStatusForPdf,
@@ -40,6 +43,16 @@ import {
   type BulletinPdfData,
   type BulletinPdfDataProvider,
 } from './bulletinPdfApi';
+import {
+  prepareOfficialBulletinSnapshotV1,
+  verifyOfficialBulletinSnapshotRenderAssetsV1,
+} from './officialBulletinSnapshotProducer.ts';
+import {
+  createOfficialBulletinStandardFontResources,
+  OFFICIAL_BULLETIN_STANDARD_FONT_RENDERER,
+  preflightOfficialBulletinStandardFonts,
+  resolveOfficialBulletinFontResources,
+} from './officialBulletinStandardFonts.ts';
 
 const bulletinLogoS3 = vi.hoisted(() => ({
   send: vi.fn(),
@@ -55,6 +68,7 @@ vi.mock('@aws-sdk/client-s3', () => ({
   GetObjectCommand: class { constructor(public input: any) {} },
   PutObjectCommand: class { constructor(public input: any) {} },
 }));
+vi.mock('../db/index.ts', () => ({ db: {} }));
 import { resolveSubjectCoefficientFromPublishedComposition } from './bulletinService';
 import { calculateAnnualBulletinResults } from './bulletinSnapshotService';
 
@@ -2805,5 +2819,185 @@ describe('bulletin PDF API', () => {
     expect(text1).toContain('Retard : 1 min');
     expect(text2).toContain('Absences : 7');
     expect(text2).toContain('Retard : 2 min');
+  });
+});
+
+async function prepareBulletinWithStandardFontResources() {
+  const pdfData: BulletinPdfData = {
+    ...snapshotData,
+    subjectGroups: [{
+      subjectTypeId: null,
+      subjectTypeName: 'MATIÈRES GÉNÉRALES',
+      sortOrder: 0,
+      lines: snapshotData.lines,
+    }],
+  };
+  const renderResources = await loadOfficialBulletinSnapshotRenderResources(pdfData);
+  expect(renderResources.fonts.regular.byteLength).toBeGreaterThan(0);
+  return prepareOfficialBulletinSnapshotV1({
+    pdfData,
+    identity: {
+      schoolId: 1,
+      studentId: 10,
+      classId: 3,
+      academicYearId: 100,
+      termId: 7,
+      sourceBulletinId: 1,
+    },
+    provenance: {
+      authenticatedUserId: 7,
+      accessContext: {
+        kind: 'global',
+        globalRole: 'super_admin',
+        identity: { userId: 7 },
+      },
+      schoolId: 1,
+    },
+    renderResources: {
+      templateBytes: renderResources.templateBytes,
+      fonts: {
+        regular: renderResources.fonts.regular,
+        bold: renderResources.fonts.bold,
+        boldItalic: renderResources.fonts.boldItalic,
+      },
+      logo: renderResources.logo,
+    },
+  });
+}
+
+describe('official bulletin standard PDF fonts', () => {
+  it('preflights and renders the versioned historical standard fonts without system font files', async () => {
+    await expect(preflightOfficialBulletinStandardFonts()).resolves.toBeUndefined();
+    const stages: string[] = [];
+    const renderResources = await loadOfficialBulletinSnapshotRenderResources(
+      snapshotData,
+      (stage) => stages.push(stage),
+    );
+    const descriptors = [
+      renderResources.fonts.regular,
+      renderResources.fonts.bold,
+      renderResources.fonts.boldItalic,
+    ].map((bytes) => JSON.parse(Buffer.from(bytes).toString('utf8').split('\n').slice(1).join('\n')));
+
+    expect(descriptors).toMatchObject([
+      {
+        format: 'ecoletrack.standard-pdf-font',
+        version: 1,
+        renderer: { package: 'pdf-lib', version: '1.17.1' },
+        standardFontData: { package: '@pdf-lib/standard-fonts', version: '1.0.0' },
+        encoding: 'WinAnsiEncoding',
+        style: 'regular',
+        standardFont: StandardFonts.TimesRoman,
+      },
+      {
+        encoding: 'WinAnsiEncoding',
+        style: 'bold',
+        standardFont: StandardFonts.TimesRomanBold,
+      },
+      {
+        encoding: 'WinAnsiEncoding',
+        style: 'bold-italic',
+        standardFont: StandardFonts.TimesRomanBoldItalic,
+      },
+    ]);
+    expect(stages).toEqual([
+      'render_standard_fonts_preflight',
+      'render_logo_read',
+      'render_template_serialize',
+    ]);
+
+    const lock = JSON.parse(await readFile(path.resolve(process.cwd(), 'package-lock.json'), 'utf8')) as {
+      packages: Record<string, { version?: string }>;
+    };
+    expect(lock.packages['node_modules/pdf-lib']?.version)
+      .toBe(OFFICIAL_BULLETIN_STANDARD_FONT_RENDERER.version);
+    expect(lock.packages['node_modules/@pdf-lib/standard-fonts']?.version)
+      .toBe(OFFICIAL_BULLETIN_STANDARD_FONT_RENDERER.standardFontDataVersion);
+
+    const prepared = await prepareBulletinWithStandardFontResources();
+    expect(verifyOfficialBulletinSnapshotRenderAssetsV1(
+      prepared.snapshot,
+      prepared.renderAssets,
+    )).toBe(true);
+
+    const pdfBytes = await createOfficialBulletinPdfFromSnapshotV1({
+      snapshot: prepared.snapshot,
+      renderAssets: prepared.renderAssets,
+      qrPngBytes: await toBuffer('official-bulletin-test'),
+      officialNumber: 'ETB-000000001',
+      copyLabel: 'DUPLICATA',
+    });
+    const pdf = await PDFDocument.load(pdfBytes);
+    const page = pdf.getPage(0);
+    const rawPdf = Buffer.from(pdfBytes).toString('latin1');
+    const text = extractPdfText(pdfBytes);
+
+    expect(pdf.getPageCount()).toBe(1);
+    expect(page.getWidth()).toBeCloseTo(595.28, 2);
+    expect(page.getHeight()).toBeCloseTo(841.89, 2);
+    expect(rawPdf).toContain(`/BaseFont /${StandardFonts.TimesRoman}`);
+    expect(rawPdf).toContain(`/BaseFont /${StandardFonts.TimesRomanBold}`);
+    expect(rawPdf).toContain(`/BaseFont /${StandardFonts.TimesRomanBoldItalic}`);
+    expect(text).toContain('Mathématiques');
+    expect(text).toContain('ETB-000000001');
+    expect(text).toContain('DUPLICATA');
+  });
+
+  it('rejects altered descriptors and rejects them as mismatched snapshot resources', async () => {
+    const prepared = await prepareBulletinWithStandardFontResources();
+    const alteredRegular = Buffer.from(prepared.renderAssets.fonts.regular.bytes);
+    const alteredIndex = alteredRegular.length - 2;
+    alteredRegular[alteredIndex] = (alteredRegular[alteredIndex] ?? 0) ^ 0x01;
+    const alteredAssets = {
+      ...prepared.renderAssets,
+      fonts: {
+        ...prepared.renderAssets.fonts,
+        regular: {
+          ...prepared.renderAssets.fonts.regular,
+          bytes: alteredRegular,
+        },
+      },
+    };
+
+    expect(verifyOfficialBulletinSnapshotRenderAssetsV1(
+      prepared.snapshot,
+      alteredAssets,
+    )).toBe(false);
+    let descriptorError: unknown;
+    try {
+      resolveOfficialBulletinFontResources({
+        regular: alteredRegular,
+        bold: prepared.renderAssets.fonts.bold.bytes,
+        boldItalic: prepared.renderAssets.fonts.boldItalic.bytes,
+      });
+    } catch (error) {
+      descriptorError = error;
+    }
+    expect(descriptorError).toMatchObject({
+      code: 'OFFICIAL_BULLETIN_RENDER_FONT_DESCRIPTOR_INVALID',
+    });
+    await expect(createOfficialBulletinPdfFromSnapshotV1({
+      snapshot: prepared.snapshot,
+      renderAssets: alteredAssets,
+      qrPngBytes: await toBuffer('official-bulletin-test'),
+      officialNumber: 'ETB-000000001',
+      copyLabel: null,
+    })).rejects.toMatchObject({
+      code: 'OFFICIAL_BULLETIN_RENDER_FONT_DESCRIPTOR_INVALID',
+    });
+  });
+
+  it('passes legacy archived font payloads through the existing TTF embedding path', () => {
+    const legacyBytes = Buffer.from([0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const resources = {
+      regular: legacyBytes,
+      bold: legacyBytes,
+      boldItalic: legacyBytes,
+    };
+
+    expect(resolveOfficialBulletinFontResources(resources)).toEqual({
+      kind: 'legacy_ttf',
+      bytes: resources,
+    });
   });
 });

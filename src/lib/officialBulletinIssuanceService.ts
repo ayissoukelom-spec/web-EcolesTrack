@@ -63,6 +63,7 @@ import type { OfficialBulletinSnapshotV1 } from './officialBulletinSnapshotV1.ts
 import {
   loadOfficialBulletinSnapshotRenderResources,
 } from './bulletinPdfApi.ts';
+import { preflightOfficialBulletinStandardFonts } from './officialBulletinStandardFonts.ts';
 import type {
   BulletinPdfActor,
   BulletinPdfData,
@@ -5028,6 +5029,8 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           }
         }
       }
+      setDiagnosticStage('render_resource_archive', 'render_standard_font_preflight');
+      await preflightOfficialBulletinStandardFonts();
       setDiagnosticStage('preparation_reservation_assertion');
       const preparationAssertion = buildAssertionV2(
         getAssertionKeyring(),
@@ -7464,6 +7467,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         };
       }
 
+      await preflightOfficialBulletinStandardFonts();
       const reservationAssertion = buildAssertionV2(
         getAssertionKeyring(),
         assertionIdentity,

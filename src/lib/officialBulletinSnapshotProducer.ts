@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import type { BulletinPdfData, BulletinPdfLine } from './bulletinPdfApi.ts';
 import type { VerifiedAccessContext } from '../server/verifiedAccessContext.ts';
@@ -25,6 +26,10 @@ import type {
 const DECIMAL_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function isByteArray(value: unknown): value is Uint8Array {
+  return value instanceof Uint8Array || Buffer.isBuffer(value);
+}
 
 export interface OfficialBulletinSnapshotProducerIdentity extends OfficialBulletinSnapshotV1Identity {
   readonly sourceBulletinId: number;
@@ -304,7 +309,7 @@ function createResourceAsset(
   bytesValue: Uint8Array,
   path: string,
 ): OfficialBulletinSnapshotRenderAssetBytesV1 {
-  if (!(bytesValue instanceof Uint8Array) || bytesValue.byteLength === 0) {
+  if (!isByteArray(bytesValue) || bytesValue.byteLength === 0) {
     return invalid(path, 'actual resource bytes are required to calculate its SHA-256 reference', 'MISSING_RENDER_RESOURCE');
   }
   const bytes = Uint8Array.from(bytesValue);
@@ -333,7 +338,7 @@ function getLogoAsset(
     !logo
     || typeof logo.sourcePath !== 'string'
     || logo.sourcePath.trim().replace(/\\/g, '/') !== logoPath.replace(/\\/g, '/')
-    || !(logo.bytes instanceof Uint8Array)
+    || !isByteArray(logo.bytes)
     || logo.bytes.byteLength === 0
   ) {
     return invalid(
@@ -379,7 +384,7 @@ function assetMatchesReference(
   reference: OfficialBulletinSnapshotV1ResourceReference,
   asset: OfficialBulletinSnapshotRenderAssetBytesV1,
 ): boolean {
-  return asset.bytes instanceof Uint8Array
+  return isByteArray(asset.bytes)
     && asset.sizeBytes === reference.sizeBytes
     && asset.sha256 === reference.sha256
     && asset.sizeBytes === asset.bytes.byteLength

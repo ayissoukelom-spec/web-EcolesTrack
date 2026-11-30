@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createHmac } from 'node:crypto';
+
+vi.mock('../db/index.ts', () => ({ db: {} }));
+
 import {
   assertOfficialBulletinIssuanceTransition,
   OfficialBulletinFoundationError,

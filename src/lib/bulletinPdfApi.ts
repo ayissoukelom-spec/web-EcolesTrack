@@ -78,6 +78,14 @@ import {
   serializeOfficialBulletinRenderTemplateV1,
   validateOfficialBulletinRenderTemplateV1,
 } from './officialBulletinSnapshotV1.ts';
+import {
+  createOfficialBulletinStandardFontResources,
+  preflightOfficialBulletinStandardFonts,
+  resolveOfficialBulletinFontResources,
+} from './officialBulletinStandardFonts.ts';
+import type {
+  OfficialBulletinFontResourceBytes,
+} from './officialBulletinStandardFonts.ts';
 import type {
   OfficialBulletinSnapshotV1,
   OfficialBulletinSnapshotV1Line,
@@ -743,12 +751,6 @@ const sanitizePdfText = (value: string): string => {
 
 const sanitizePdfTextPreservingAccents = sanitizePdfText;
 
-interface BulletinPdfFontBytes {
-  readonly regular: Buffer;
-  readonly bold: Buffer;
-  readonly boldItalic: Buffer;
-}
-
 interface BulletinPdfFontSet {
   readonly regular: PDFFont;
   readonly bold: PDFFont;
@@ -763,7 +765,7 @@ interface BulletinPdfFontLoadOptions {
 const loadBulletinPdfFontResources = async (
   pdf: PDFDocument,
   options: BulletinPdfFontLoadOptions = {},
-): Promise<{ readonly bytes: BulletinPdfFontBytes; readonly fonts: BulletinPdfFontSet } | null> => {
+): Promise<{ readonly bytes: OfficialBulletinFontResourceBytes; readonly fonts: BulletinPdfFontSet } | null> => {
   const candidates = [
     { regular: 'C:/Windows/Fonts/calibri.ttf', bold: 'C:/Windows/Fonts/calibrib.ttf', boldItalic: 'C:/Windows/Fonts/calibriz.ttf' },
     { regular: 'C:/Windows/Fonts/segoeui.ttf', bold: 'C:/Windows/Fonts/segoeuib.ttf', boldItalic: 'C:/Windows/Fonts/segoeuiz.ttf' },
@@ -811,40 +813,12 @@ export async function loadOfficialBulletinSnapshotRenderResources(
   onDiagnosticSubstage?: (substage: string) => void,
 ): Promise<{
   readonly templateBytes: Uint8Array;
-  readonly fonts: BulletinPdfFontBytes;
+  readonly fonts: OfficialBulletinFontResourceBytes;
   readonly logo: { readonly sourcePath: string; readonly bytes: Uint8Array } | null;
 }> {
-  const probePdf = await PDFDocument.create();
-  onDiagnosticSubstage?.('render_fontkit_register');
-  try {
-    probePdf.registerFontkit(fontkit);
-  } catch (cause) {
-    const error = new Error(
-      'Official bulletin rendering could not register the required fontkit implementation.',
-    );
-    Object.assign(error, {
-      code: 'OFFICIAL_BULLETIN_RENDER_FONTKIT_UNAVAILABLE',
-      cause,
-    });
-    throw error;
-  }
-  let lastFontCandidateError: unknown;
-  const fontResources = await loadBulletinPdfFontResources(probePdf, {
-    onSubstage: onDiagnosticSubstage,
-    onCandidateError: (error) => {
-      lastFontCandidateError = error;
-    },
-  });
-  if (!fontResources) {
-    const error = new Error(
-      'Official bulletin rendering requires the exact regular, bold, and bold-italic TTF files successfully embedded by the existing PDF generator. The built-in fallback fonts have no recoverable source bytes.',
-    );
-    Object.assign(error, {
-      code: 'OFFICIAL_BULLETIN_RENDER_FONT_RESOURCES_UNAVAILABLE',
-      ...(lastFontCandidateError === undefined ? {} : { cause: lastFontCandidateError }),
-    });
-    throw error;
-  }
+  onDiagnosticSubstage?.('render_standard_fonts_preflight');
+  await preflightOfficialBulletinStandardFonts();
+  const fontResources = createOfficialBulletinStandardFontResources();
 
   const logoPath = data.school?.logoPath?.trim() || null;
   onDiagnosticSubstage?.('render_logo_read');
@@ -862,7 +836,7 @@ export async function loadOfficialBulletinSnapshotRenderResources(
   onDiagnosticSubstage?.('render_template_serialize');
   return {
     templateBytes: serializeOfficialBulletinRenderTemplateV1(),
-    fonts: fontResources.bytes,
+    fonts: fontResources,
     logo: logoPath && logoBytes
       ? { sourcePath: logoPath, bytes: logoBytes }
       : null,
@@ -2124,10 +2098,19 @@ export const createBulletinPdfDocument = async (
   let fontBold: PDFFont;
   let fontBoldItalic: PDFFont;
   if (renderOptions?.archivedRenderAssets?.fonts) {
-    pdf.registerFontkit(fontkit);
-    fontRegular = await pdf.embedFont(renderOptions.archivedRenderAssets.fonts.regular);
-    fontBold = await pdf.embedFont(renderOptions.archivedRenderAssets.fonts.bold);
-    fontBoldItalic = await pdf.embedFont(renderOptions.archivedRenderAssets.fonts.boldItalic);
+    const fontSelection = resolveOfficialBulletinFontResources(
+      renderOptions.archivedRenderAssets.fonts,
+    );
+    if (fontSelection.kind === 'standard') {
+      fontRegular = await pdf.embedFont(fontSelection.fonts.regular);
+      fontBold = await pdf.embedFont(fontSelection.fonts.bold);
+      fontBoldItalic = await pdf.embedFont(fontSelection.fonts.boldItalic);
+    } else {
+      pdf.registerFontkit(fontkit);
+      fontRegular = await pdf.embedFont(fontSelection.bytes.regular);
+      fontBold = await pdf.embedFont(fontSelection.bytes.bold);
+      fontBoldItalic = await pdf.embedFont(fontSelection.bytes.boldItalic);
+    }
   } else if (renderOptions?.archivedRenderAssets) {
     // The historical generator falls back to these base fonts when custom-font embedding is unavailable.
     fontRegular = await pdf.embedFont(StandardFonts.TimesRoman);
@@ -3460,7 +3443,7 @@ export const createBulletinPdfDocument = async (
   drawText(page, 'Page 1/1', page.getWidth() - margin - 55, 38, 7.5, muted, fontBold);
   page.pushOperators(popGraphicsState());
   if (renderOptions?.officialMark) {
-    const qrImage = await pdf.embedPng(renderOptions.officialMark.qrPngBytes);
+    const qrImage = await pdf.embedPng(Uint8Array.from(renderOptions.officialMark.qrPngBytes));
     const qrSize = 40;
     const qrX = margin;
     const qrY = 2;
@@ -3588,6 +3571,11 @@ export async function createOfficialBulletinPdfFromSnapshotV1(input: {
 
   return createBulletinPdfDocument(data, undefined, {
     archivedRenderAssets: {
+      fonts: {
+        regular: input.renderAssets.fonts.regular.bytes,
+        bold: input.renderAssets.fonts.bold.bytes,
+        boldItalic: input.renderAssets.fonts.boldItalic.bytes,
+      },
       logo: input.renderAssets.logo
         ? {
           bytes: input.renderAssets.logo.bytes,
