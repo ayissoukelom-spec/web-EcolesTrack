@@ -63,6 +63,7 @@ import { updateLocalAuthCredentials, LocalAuthCredentialUpdateError } from './sr
 import { DrizzleGenerationAwareAccessSessionStore } from './src/server/drizzleGenerationAwareAccessSessionStore.ts';
 import { registerBulletinGenerateRoute } from './src/lib/bulletinSnapshotService.ts';
 import { registerBulletinReadRoutes } from './src/lib/bulletinReadApi.ts';
+import { registerMonthlyBulletinRoutes } from './src/lib/monthlyBulletinApi.ts';
 import {
   createDbBulletinPdfDataProvider,
   registerBulletinPdfRoute,
@@ -3104,6 +3105,7 @@ export async function createApp() {
     },
   });
   registerBulletinReadRoutes(app, { resolveActor });
+  registerMonthlyBulletinRoutes(app, { resolveActor });
   registerOfficialBulletinRectificationRoute(
     app,
     createOfficialBulletinRectificationService({

@@ -2,11 +2,13 @@ import { useRef, useState } from 'react';
 import {
   downloadBulletinPdf,
   downloadBulletinsPdfBatch,
+  downloadMonthlyBulletinPdf,
+  downloadMonthlyBulletinsPdfBatch,
   downloadOfficialBulletinPdf,
   downloadOfficialBulletinsPdfBatch,
   type OfficialBulletinIssuanceDownloadReference,
 } from '../lib/api.ts';
-import { assertOfficialPdfBlob, downloadBlob } from '../lib/downloadBlob.ts';
+import { assertOfficialPdfBlob, assertPdfBlob, downloadBlob } from '../lib/downloadBlob.ts';
 
 function downloadErrorMessage(error: unknown, fallback: string): string {
   const record = error && typeof error === 'object'
@@ -26,6 +28,9 @@ export function useDownloadBulletinPDF() {
   const [batchLoading, setBatchLoading] = useState(false);
   const batchLoadingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [monthlyLoading, setMonthlyLoading] = useState(false);
+  const monthlyLoadingRef = useRef(false);
+  const [monthlyError, setMonthlyError] = useState<string | null>(null);
 
   const downloadOne = async (id: number) => {
     const blob = await downloadBulletinPdf(id);
@@ -107,13 +112,56 @@ export function useDownloadBulletinPDF() {
     }
   };
 
+  const runMonthly = async (id: string) => {
+    if (monthlyLoadingRef.current) return;
+    monthlyLoadingRef.current = true;
+    setMonthlyLoading(true);
+    setMonthlyError(null);
+    try {
+      const blob = await downloadMonthlyBulletinPdf(id);
+      await assertPdfBlob(blob);
+      downloadBlob(blob, `bulletin-mensuel-${id}.pdf`);
+    } catch (error) {
+      setMonthlyError(downloadErrorMessage(error, 'Le PDF mensuel n’a pas pu être téléchargé.'));
+    } finally {
+      monthlyLoadingRef.current = false;
+      setMonthlyLoading(false);
+    }
+  };
+
+  const runMonthlyMany = async (generationId: number) => {
+    if (monthlyLoadingRef.current || batchLoadingRef.current) return;
+    monthlyLoadingRef.current = true;
+    batchLoadingRef.current = true;
+    setMonthlyLoading(true);
+    setBatchLoading(true);
+    setMonthlyError(null);
+    try {
+      const blob = await downloadMonthlyBulletinsPdfBatch(generationId);
+      await assertPdfBlob(blob);
+      downloadBlob(blob, `bulletins-mensuels-generation-${generationId}.pdf`);
+    } catch (error) {
+      setMonthlyError(downloadErrorMessage(error, 'Le téléchargement collectif mensuel a échoué.'));
+    } finally {
+      monthlyLoadingRef.current = false;
+      batchLoadingRef.current = false;
+      setMonthlyLoading(false);
+      setBatchLoading(false);
+    }
+  };
+
   return {
     batchLoading,
+    monthlyLoading,
+    monthlyError,
+    setMonthlyError,
     isDownloading: (id: number) => downloadingIds.has(id),
     error,
     setError,
     run,
     runMany,
+    runMonthly,
+    runMonthlyMany,
     runOfficial,
     runOfficialMany,
   };

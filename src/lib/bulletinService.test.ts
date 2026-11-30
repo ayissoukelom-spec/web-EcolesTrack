@@ -3,10 +3,15 @@ import {
   calculateStudentTermAverage,
   calculateClassAverage,
   calculateFinalSubjectAverage,
+  calculateMonthlySubjectBreakdown,
   calculateWeightedSubjectAverage,
+  findSubjectsMissingValidMonthlyEvaluation,
   findSubjectsMissingValidComposition,
   formatMissingCompositionMessage,
+  normalizeEvaluationSchoolDate,
+  resolveSubjectCoefficientFromMonthlyEvaluations,
   resolveSubjectCoefficientFromPublishedComposition,
+  selectBulletinEvaluationsForMonth,
   selectBulletinEvaluationsForTerm,
   summarizeTypeAveragesBySubject,
 } from './bulletinService';
@@ -59,6 +64,55 @@ describe('bulletinService', () => {
     ];
 
     expect(selectBulletinEvaluationsForTerm(7, evaluations).map((evaluation) => evaluation.id)).toEqual([1]);
+  });
+
+  it('filtre les évaluations mensuelles selon la sélection, la date et le périmètre sans lire countInBulletin', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Évaluation mensuelle', type: 'evaluation_mensuelle', coefficient: 2, maxScore: 20, countInBulletin: false, date: '2026-06-10' },
+      { id: 2, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Mois précédent', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-05-31' },
+      { id: 3, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Composition', type: 'composition', coefficient: 2, maxScore: 20, date: '2026-06-11' },
+      { id: 4, schoolId: 2, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Autre établissement', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-06-12' },
+      { id: 5, schoolId: 1, classId: 10, teacherId: null, termId: 8, subject: 'Math', title: 'Autre période', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-06-13' },
+      { id: 6, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Non sélectionnée', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-06-14' },
+    ];
+
+    expect(selectBulletinEvaluationsForMonth(evaluations, {
+      month: 6,
+      year: 2026,
+      schoolId: 1,
+      classId: 10,
+      termId: 7,
+      selectedEvaluationIds: [1, 2, 3, 4, 5],
+    }).map((evaluation) => evaluation.id)).toEqual([1]);
+  });
+
+  it('normalizes valid school dates without timezone conversion and rejects invalid date-times', () => {
+    expect(normalizeEvaluationSchoolDate('2026-11-30')).toBe('2026-11-30');
+    expect(normalizeEvaluationSchoolDate('2026-11-30T16:54')).toBe('2026-11-30');
+    expect(normalizeEvaluationSchoolDate('2026-11-30T23:59')).toBe('2026-11-30');
+    expect(normalizeEvaluationSchoolDate('2026-12-01T00:00')).toBe('2026-12-01');
+    expect(normalizeEvaluationSchoolDate('2026-11-31T12:00')).toBeNull();
+    expect(normalizeEvaluationSchoolDate('2026-11-30T24:00')).toBeNull();
+    expect(normalizeEvaluationSchoolDate('2026-11-30T16:54:00Z')).toBeNull();
+  });
+
+  it('selects by the normalized school date at month boundaries', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Date seule', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-11-30' },
+      { id: 2, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Heure locale', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-11-30T16:54' },
+      { id: 3, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Dernière minute', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-11-30T23:59' },
+      { id: 4, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Mois suivant', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-12-01T00:00' },
+      { id: 5, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Date impossible', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-11-31T12:00' },
+    ];
+
+    expect(selectBulletinEvaluationsForMonth(evaluations, {
+      month: 11,
+      year: 2026,
+      schoolId: 1,
+      classId: 10,
+      termId: 7,
+      selectedEvaluationIds: [1, 2, 3, 4, 5],
+    }).map((evaluation) => evaluation.id)).toEqual([1, 2, 3]);
   });
 
   it('calcule une moyenne simple', () => {
@@ -262,6 +316,88 @@ describe('bulletinService', () => {
     expect(summarizeTypeAveragesBySubject(monthlyResult.snapshots)).toEqual(summarizeTypeAveragesBySubject(homeworkResult.snapshots));
   });
 
+  it('calcule le bulletin mensuel sans countInBulletin et applique les pondérations validées', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, schoolId: 1, classId: 10, teacherId: 2, termId: 7, subject: 'Math', title: 'Évaluation mensuelle', type: 'evaluation_mensuelle', coefficient: 2, maxScore: 40, countInBulletin: false, date: '2026-06-10' },
+      { id: 2, schoolId: 1, classId: 10, teacherId: 2, termId: 7, subject: 'Math', title: 'Interrogation', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-11' },
+      { id: 3, schoolId: 1, classId: 10, teacherId: 2, termId: 7, subject: 'Math', title: 'Devoir', type: 'devoir', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-12' },
+      { id: 4, schoolId: 1, classId: 10, teacherId: 2, termId: 7, subject: 'Math', title: 'Composition', type: 'composition', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-13' },
+    ];
+    const selection = {
+      month: 6,
+      year: 2026,
+      schoolId: 1,
+      classId: 10,
+      termId: 7,
+      selectedEvaluationIds: [1, 2, 3, 4],
+    };
+    const result = calculateStudentTermAverage({
+      mode: 'monthly',
+      term,
+      student,
+      evaluations,
+      grades: [
+        { id: 1, evaluationId: 1, studentId: 1, score: '30' },
+        { id: 2, evaluationId: 2, studentId: 1, score: '10' },
+        { id: 3, evaluationId: 3, studentId: 1, score: '14' },
+        { id: 4, evaluationId: 4, studentId: 1, score: '20' },
+      ],
+      selection,
+    });
+
+    expect(result.selectedEvaluations.map((evaluation) => evaluation.id)).toEqual([1, 2, 3]);
+    expect(result.snapshots[0]?.normalizedScore).toBe(15);
+    expect(calculateMonthlySubjectBreakdown(result.snapshots).Math).toEqual({
+      interrogation: 10,
+      devoir: 14,
+      evaluationMensuelle: 15,
+      average: 13.5,
+      classAverage: 12,
+    });
+    expect(resolveSubjectCoefficientFromMonthlyEvaluations(
+      selectBulletinEvaluationsForMonth(evaluations, selection),
+      'Math',
+      10,
+      7,
+      1,
+    )).toBe(2);
+  });
+
+  it('utilise les devoirs et interrogations disponibles si la note mensuelle individuelle manque', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, schoolId: 1, classId: 10, teacherId: 2, termId: 7, subject: 'Math', title: 'Évaluation mensuelle', type: 'evaluation_mensuelle', coefficient: 2, maxScore: 20, date: '2026-06-10' },
+      { id: 2, schoolId: 1, classId: 10, teacherId: 2, termId: 7, subject: 'Math', title: 'Interrogation', type: 'interrogation', coefficient: 1, maxScore: 20, date: '2026-06-11' },
+      { id: 3, schoolId: 1, classId: 10, teacherId: 2, termId: 7, subject: 'Math', title: 'Devoir', type: 'devoir', coefficient: 1, maxScore: 20, date: '2026-06-12' },
+    ];
+    const result = calculateStudentTermAverage({
+      mode: 'monthly',
+      term,
+      student,
+      evaluations,
+      grades: [
+        { id: 2, evaluationId: 2, studentId: 1, score: '10' },
+        { id: 3, evaluationId: 3, studentId: 1, score: '14' },
+      ],
+      selection: {
+        month: 6,
+        year: 2026,
+        schoolId: 1,
+        classId: 10,
+        termId: 7,
+        selectedEvaluationIds: [1, 2, 3],
+      },
+    });
+
+    expect(result.snapshots[0]).toMatchObject({ countedInAverage: false, excludedReason: 'missing-grade' });
+    expect(calculateMonthlySubjectBreakdown(result.snapshots).Math).toEqual({
+      interrogation: 10,
+      devoir: 14,
+      evaluationMensuelle: null,
+      average: 12,
+      classAverage: 12,
+    });
+  });
+
   it('calcule la moyenne d interrogations et de devoirs uniquement à partir des évaluations retenues pour le bulletin', () => {
     const evaluations: Evaluation[] = [
       { id: 1, classId: 10, teacherId: 2, termId: 7, subject: 'Math', title: 'Interro 1', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-10' },
@@ -416,6 +552,56 @@ describe('bulletinService', () => {
     ];
 
     expect(findSubjectsMissingValidComposition(evaluations, 10, 7)).toEqual([]);
+  });
+
+  it('exige une évaluation mensuelle cohérente par matière retenue sans dépendre de countInBulletin', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Évaluation mensuelle', type: 'evaluation_mensuelle', coefficient: 2, maxScore: 20, countInBulletin: false, date: '2026-06-10' },
+      { id: 2, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Devoir', type: 'devoir', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-11' },
+      { id: 3, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Français', title: 'Interrogation', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-12' },
+      { id: 4, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Français', title: 'Composition', type: 'composition', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-13' },
+    ];
+    const selection = {
+      month: 6,
+      year: 2026,
+      schoolId: 1,
+      classId: 10,
+      termId: 7,
+      selectedEvaluationIds: [1, 2, 3, 4],
+    };
+
+    expect(findSubjectsMissingValidMonthlyEvaluation(evaluations, selection)).toEqual(['Français']);
+    expect(resolveSubjectCoefficientFromMonthlyEvaluations(
+      selectBulletinEvaluationsForMonth(evaluations, selection),
+      'Math',
+      10,
+      7,
+      1,
+    )).toBe(2);
+  });
+
+  it('refuse les coefficients divergents des évaluations mensuelles sélectionnées', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Mensuelle 1', type: 'evaluation_mensuelle', coefficient: 2, maxScore: 20, date: '2026-06-10' },
+      { id: 2, schoolId: 1, classId: 10, teacherId: null, termId: 7, subject: 'Math', title: 'Mensuelle 2', type: 'evaluation_mensuelle', coefficient: 3, maxScore: 20, date: '2026-06-11' },
+    ];
+    const selection = {
+      month: 6,
+      year: 2026,
+      schoolId: 1,
+      classId: 10,
+      termId: 7,
+      selectedEvaluationIds: [1, 2],
+    };
+
+    expect(findSubjectsMissingValidMonthlyEvaluation(evaluations, selection)).toEqual(['Math']);
+    expect(resolveSubjectCoefficientFromMonthlyEvaluations(
+      selectBulletinEvaluationsForMonth(evaluations, selection),
+      'Math',
+      10,
+      7,
+      1,
+    )).toBeNull();
   });
 
   it('utilise la somme des coefficients matière pour la moyenne générale du bulletin', () => {

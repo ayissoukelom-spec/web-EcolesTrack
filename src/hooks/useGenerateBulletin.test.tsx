@@ -1,11 +1,12 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateBulletin, generateBulletinClass } from '../lib/api.ts';
+import { generateBulletin, generateBulletinClass, generateMonthlyBulletin } from '../lib/api.ts';
 import { useGenerateBulletin } from './useGenerateBulletin';
 
 vi.mock('../lib/api.ts', () => ({
   generateBulletin: vi.fn(),
   generateBulletinClass: vi.fn(),
+  generateMonthlyBulletin: vi.fn(),
 }));
 
 afterEach(() => {
@@ -97,5 +98,40 @@ describe('useGenerateBulletin', () => {
     expect(generated?.bulletins).toHaveLength(13);
     expect(generateBulletinClass).toHaveBeenCalledTimes(1);
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('resumes the same monthly generation ID after an incomplete request', async () => {
+    const monthlyMock = vi.mocked(generateMonthlyBulletin);
+    const failure = Object.assign(new Error('Génération mensuelle incomplète.'), { generationId: 73 });
+    monthlyMock
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce({
+        generationId: 73,
+        generationType: 'monthly',
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+        bulletins: [{ id: 'monthly-uuid', studentId: 10 }],
+        failedBulletins: [],
+      });
+    const { result } = renderHook(() => useGenerateBulletin());
+    const input = {
+      studentId: 10,
+      termId: 8,
+      month: 6,
+      year: 2026,
+      selectedEvaluationIds: [4, 5],
+    };
+
+    await act(async () => {
+      await result.current.runMonthly('individual', 'scope-monthly-individual', input);
+    });
+    await act(async () => {
+      await result.current.runMonthly('individual', 'scope-monthly-individual', input);
+    });
+
+    expect(monthlyMock).toHaveBeenNthCalledWith(1, 'individual', input);
+    expect(monthlyMock).toHaveBeenNthCalledWith(2, 'individual', { ...input, generationId: 73 });
+    expect(result.current.hasPendingMonthlyGeneration('scope-monthly-individual')).toBe(false);
   });
 });

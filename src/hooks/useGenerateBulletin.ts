@@ -1,5 +1,11 @@
 import { useRef, useState } from 'react';
-import { generateBulletin, generateBulletinClass } from '../lib/api.ts';
+import {
+  generateBulletin,
+  generateBulletinClass,
+  generateMonthlyBulletin,
+  type MonthlyBulletinGenerationInput,
+  type MonthlyBulletinGenerationResult,
+} from '../lib/api.ts';
 
 function createIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -69,6 +75,45 @@ export function useGenerateBulletin() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const pendingKeys = useRef(new Map<string, string>());
+  const pendingMonthlyGenerationIds = useRef(new Map<string, number>());
+  const monthlyRequestInFlight = useRef(false);
+
+  const getPendingMonthlyGenerationId = (scope: string): number | null => {
+    const inMemory = pendingMonthlyGenerationIds.current.get(scope);
+    if (inMemory) return inMemory;
+    try {
+      const persisted = Number(localStorage.getItem(`ecoletrack_monthly_bulletin_generation:${scope}`));
+      if (Number.isSafeInteger(persisted) && persisted > 0) {
+        pendingMonthlyGenerationIds.current.set(scope, persisted);
+        return persisted;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const persistMonthlyGenerationId = (scope: string, generationId: number) => {
+    pendingMonthlyGenerationIds.current.set(scope, generationId);
+    try {
+      localStorage.setItem(`ecoletrack_monthly_bulletin_generation:${scope}`, String(generationId));
+    } catch {
+      // The in-memory generation ID remains available for a same-page retry.
+    }
+  };
+
+  const clearPendingMonthlyGeneration = (scope: string) => {
+    pendingMonthlyGenerationIds.current.delete(scope);
+    try {
+      localStorage.removeItem(`ecoletrack_monthly_bulletin_generation:${scope}`);
+    } catch {
+      // A stale local key is harmless; the server remains authoritative.
+    }
+  };
+
+  const hasPendingMonthlyGeneration = (scope: string) => (
+    getPendingMonthlyGenerationId(scope) != null
+  );
 
   const run = async (
     studentId: number,
@@ -177,6 +222,49 @@ export function useGenerateBulletin() {
     }
   };
 
+  const runMonthly = async (
+    mode: 'individual' | 'class',
+    scope: string,
+    input: MonthlyBulletinGenerationInput,
+  ): Promise<MonthlyBulletinGenerationResult | null> => {
+    if (monthlyRequestInFlight.current || loading) return null;
+    monthlyRequestInFlight.current = true;
+    setLoading(true);
+    setError(null);
+    setSuccess(null);
+    const pendingGenerationId = getPendingMonthlyGenerationId(scope);
+    try {
+      const result = await generateMonthlyBulletin(mode, {
+        ...input,
+        ...(pendingGenerationId == null ? {} : { generationId: pendingGenerationId }),
+      });
+      if (result.generationId > 0 && result.status !== 'completed') {
+        persistMonthlyGenerationId(scope, result.generationId);
+        setError(
+          `Génération mensuelle incomplète : ${result.completedCount}/${result.expectedCount} bulletin(s). Une nouvelle tentative reprendra cette génération.`,
+        );
+      } else {
+        clearPendingMonthlyGeneration(scope);
+        setSuccess(`${result.completedCount}/${result.expectedCount} bulletin(s) mensuel(s) généré(s).`);
+      }
+      return result;
+    } catch (err) {
+      const record = err && typeof err === 'object' ? err as Record<string, unknown> : null;
+      const generationId = record?.generationId;
+      if (typeof generationId === 'number' && Number.isSafeInteger(generationId) && generationId > 0) {
+        persistMonthlyGenerationId(scope, generationId);
+      }
+      if (record?.code === 'MONTHLY_GENERATION_SOURCE_CHANGED') {
+        clearPendingMonthlyGeneration(scope);
+      }
+      setError(getGenerationErrorMessage(err, 'La génération mensuelle a échoué.'));
+      return null;
+    } finally {
+      monthlyRequestInFlight.current = false;
+      setLoading(false);
+    }
+  };
+
   return {
     loading,
     error,
@@ -186,5 +274,7 @@ export function useGenerateBulletin() {
     run,
     runMany,
     runClass,
+    runMonthly,
+    hasPendingMonthlyGeneration,
   };
 }

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   downloadBulletinPdf,
   downloadBulletinsPdfBatch,
+  downloadMonthlyBulletinPdf,
+  downloadMonthlyBulletinsPdfBatch,
   downloadOfficialBulletinPdf,
   downloadOfficialBulletinsPdfBatch,
   type OfficialBulletinIssuanceDownloadReference,
@@ -14,6 +16,8 @@ import { useDownloadBulletinPDF } from './useDownloadBulletinPDF';
 vi.mock('../lib/api.ts', () => ({
   downloadBulletinPdf: vi.fn(),
   downloadBulletinsPdfBatch: vi.fn(),
+  downloadMonthlyBulletinPdf: vi.fn(),
+  downloadMonthlyBulletinsPdfBatch: vi.fn(),
   downloadOfficialBulletinPdf: vi.fn(),
   downloadOfficialBulletinsPdfBatch: vi.fn(),
 }));
@@ -39,6 +43,107 @@ const deferred = <T,>() => {
 };
 
 describe('useDownloadBulletinPDF', () => {
+  it('downloads a valid monthly PDF without showing an error and rejects an invalid response', async () => {
+    const downloadBlobSpy = vi.spyOn(downloadBlobModule, 'downloadBlob').mockImplementation(() => {});
+    vi.mocked(downloadMonthlyBulletinPdf)
+      .mockResolvedValueOnce(new Blob(['%PDF-1.7\n'], { type: 'application/pdf' }))
+      .mockResolvedValueOnce(new Blob(['not a PDF'], { type: 'application/pdf' }));
+    const { result } = renderHook(() => useDownloadBulletinPDF());
+
+    await act(async () => {
+      await result.current.runMonthly('monthly-id');
+    });
+
+    expect(downloadBlobSpy).toHaveBeenCalledOnce();
+    expect(downloadBlobSpy).toHaveBeenCalledWith(
+      expect.any(Blob),
+      'bulletin-mensuel-monthly-id.pdf',
+    );
+    expect(result.current.monthlyError).toBeNull();
+
+    await act(async () => {
+      await result.current.runMonthly('invalid-monthly-id');
+    });
+
+    expect(downloadMonthlyBulletinPdf).toHaveBeenCalledTimes(2);
+    expect(downloadBlobSpy).toHaveBeenCalledOnce();
+    expect(result.current.monthlyError).toBe('Le serveur n’a pas renvoyé un document PDF.');
+  });
+
+  it('clears a previous monthly error on success and prevents duplicate downloads', async () => {
+    const downloadBlobSpy = vi.spyOn(downloadBlobModule, 'downloadBlob').mockImplementation(() => {});
+    const pending = deferred<Blob>();
+    vi.mocked(downloadMonthlyBulletinPdf)
+      .mockResolvedValueOnce(new Blob(['invalid'], { type: 'application/pdf' }))
+      .mockReturnValueOnce(pending.promise);
+    const { result } = renderHook(() => useDownloadBulletinPDF());
+
+    await act(async () => {
+      await result.current.runMonthly('monthly-id');
+    });
+    expect(result.current.monthlyError).not.toBeNull();
+
+    act(() => {
+      void result.current.runMonthly('monthly-id');
+      void result.current.runMonthly('monthly-id');
+    });
+    expect(downloadMonthlyBulletinPdf).toHaveBeenCalledTimes(2);
+    expect(result.current.monthlyLoading).toBe(true);
+
+    await act(async () => {
+      pending.resolve(new Blob(['%PDF-1.7\n'], { type: 'application/pdf' }));
+      await pending.promise;
+    });
+
+    expect(downloadBlobSpy).toHaveBeenCalledOnce();
+    expect(result.current.monthlyError).toBeNull();
+    expect(result.current.monthlyLoading).toBe(false);
+  });
+
+  it('validates and downloads one collective monthly PDF for the generation', async () => {
+    const downloadBlobSpy = vi.spyOn(downloadBlobModule, 'downloadBlob').mockImplementation(() => {});
+    const pending = deferred<Blob>();
+    vi.mocked(downloadMonthlyBulletinsPdfBatch).mockReturnValue(pending.promise);
+    const { result } = renderHook(() => useDownloadBulletinPDF());
+
+    act(() => {
+      void result.current.runMonthlyMany(42);
+      void result.current.runMonthlyMany(42);
+    });
+    expect(downloadMonthlyBulletinsPdfBatch).toHaveBeenCalledOnce();
+    expect(result.current.batchLoading).toBe(true);
+
+    await act(async () => {
+      pending.resolve(new Blob(['%PDF-1.7\n'], { type: 'application/pdf' }));
+      await pending.promise;
+    });
+
+    expect(downloadMonthlyBulletinsPdfBatch).toHaveBeenCalledOnce();
+    expect(downloadMonthlyBulletinsPdfBatch).toHaveBeenCalledWith(42);
+    expect(downloadBlobSpy).toHaveBeenCalledOnce();
+    expect(downloadBlobSpy).toHaveBeenCalledWith(
+      expect.any(Blob),
+      'bulletins-mensuels-generation-42.pdf',
+    );
+    expect(result.current.monthlyError).toBeNull();
+    expect(result.current.batchLoading).toBe(false);
+    expect(downloadBlobSpy).toHaveBeenCalledOnce();
+  });
+
+  it('preserves classic individual downloads without applying the monthly PDF validator', async () => {
+    const downloadBlobSpy = vi.spyOn(downloadBlobModule, 'downloadBlob').mockImplementation(() => {});
+    vi.mocked(downloadBulletinPdf).mockResolvedValue(new Blob(['legacy PDF response']));
+    const { result } = renderHook(() => useDownloadBulletinPDF());
+
+    await act(async () => {
+      await result.current.run(12);
+    });
+
+    expect(downloadBulletinPdf).toHaveBeenCalledWith(12);
+    expect(downloadBlobSpy).toHaveBeenCalledOnce();
+    expect(result.current.error).toBeNull();
+  });
+
   it('sends every distinct class issuance to the server and downloads its single merged PDF', async () => {
     const downloadBlobSpy = vi.spyOn(downloadBlobModule, 'downloadBlob').mockImplementation(() => {});
     const references = Array.from({ length: 13 }, (_, index): OfficialBulletinIssuanceDownloadReference => ({

@@ -33,6 +33,7 @@ export interface BulletinEvaluationLike {
   subject: string;
   title: string;
   type?: string | null;
+  date?: string | null;
   coefficient: number;
   maxScore: number;
   countInBulletin?: boolean;
@@ -63,6 +64,37 @@ export interface BulletinTypeAverageSummary {
   interrogation: number | null;
   devoir: number | null;
   composition: number | null;
+}
+
+export interface BulletinMonthlyTypeAverageSummary {
+  interrogation: number | null;
+  devoir: number | null;
+  evaluationMensuelle: number | null;
+}
+
+export interface BulletinMonthSelection {
+  month: number;
+  year: number;
+  schoolId: number;
+  classId: number;
+  termId: number;
+  selectedEvaluationIds: readonly number[];
+}
+
+interface BulletinAverageInputBase {
+  term: BulletinTermLike;
+  student: BulletinStudentLike;
+  evaluations: BulletinEvaluationLike[];
+  grades: BulletinGradeLike[];
+}
+
+export interface BulletinAverageInput extends BulletinAverageInputBase {
+  mode?: 'classic';
+}
+
+export interface BulletinMonthlyAverageInput extends BulletinAverageInputBase {
+  mode: 'monthly';
+  selection: BulletinMonthSelection;
 }
 
 export const normalizeEvaluationType = (value?: string | null): BulletinEvaluationType | null => {
@@ -135,6 +167,33 @@ export const resolveSubjectCoefficientFromPublishedComposition = (
   return rest.every((value) => value === first) ? first : null;
 };
 
+export const resolveSubjectCoefficientFromMonthlyEvaluations = (
+  evaluations: BulletinEvaluationLike[],
+  subjectName: string,
+  classId: number,
+  termId: number,
+  schoolId?: number | null,
+): number | null => {
+  const coefficients = Array.from(new Set(
+    evaluations
+      .filter((evaluation) => (
+        evaluation.subject === subjectName
+        && evaluation.classId === classId
+        && evaluation.termId === termId
+        && (schoolId == null || evaluation.schoolId === schoolId)
+        && normalizeEvaluationType(evaluation.type) === 'evaluation_mensuelle'
+      ))
+      .map((evaluation) => Number(evaluation.coefficient))
+      .filter((coefficient) => Number.isFinite(coefficient) && coefficient >= 0),
+  ));
+
+  if (coefficients.length === 0) return null;
+  if (coefficients.length === 1) return coefficients[0];
+
+  const [first, ...rest] = coefficients;
+  return rest.every((value) => value === first) ? first : null;
+};
+
 const isEvaluationSelectedForBulletinTerm = (
   evaluation: BulletinEvaluationLike,
   classId: number,
@@ -157,6 +216,77 @@ export const findSubjectsMissingValidComposition = (
 
   return selectedSubjects.filter((subjectName) => (
     resolveSubjectCoefficientFromPublishedComposition(evaluations, subjectName, classId, termId) == null
+  ));
+};
+
+export const normalizeEvaluationSchoolDate = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/.exec(value);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || month < 1 || month > 12) return null;
+
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const monthDayLimit = daysInMonth[month - 1];
+  if (monthDayLimit == null || day < 1 || day > monthDayLimit) return null;
+
+  if (match[4] != null && (Number(match[4]) > 23 || Number(match[5]) > 59)) {
+    return null;
+  }
+
+  return `${match[1]}-${match[2]}-${match[3]}`;
+};
+
+export const selectBulletinEvaluationsForMonth = (
+  evaluations: BulletinEvaluationLike[],
+  selection: BulletinMonthSelection,
+): BulletinEvaluationLike[] => {
+  const { month, year, schoolId, classId, termId, selectedEvaluationIds } = selection;
+  if (!Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year) || year < 1) {
+    throw new RangeError('Le mois et l’année du bulletin mensuel doivent être valides.');
+  }
+
+  const selectedIds = new Set(selectedEvaluationIds);
+  return evaluations.filter((evaluation) => {
+    if (
+      !selectedIds.has(evaluation.id)
+      || evaluation.classId !== classId
+      || evaluation.schoolId !== schoolId
+      || evaluation.termId !== termId
+      || !['evaluation_mensuelle', 'devoir', 'interrogation'].includes(normalizeEvaluationType(evaluation.type) ?? '')
+    ) {
+      return false;
+    }
+
+    const schoolDate = normalizeEvaluationSchoolDate(evaluation.date);
+    if (!schoolDate) return false;
+    return schoolDate.slice(0, 4) === String(year).padStart(4, '0')
+      && Number(schoolDate.slice(5, 7)) === month;
+  });
+};
+
+export const findSubjectsMissingValidMonthlyEvaluation = (
+  evaluations: BulletinEvaluationLike[],
+  selection: BulletinMonthSelection,
+): string[] => {
+  const selectedEvaluations = selectBulletinEvaluationsForMonth(evaluations, selection);
+  const selectedSubjects = Array.from(new Set(selectedEvaluations
+    .map((evaluation) => String(evaluation.subject ?? '').trim())
+    .filter(Boolean)));
+
+  return selectedSubjects.filter((subjectName) => (
+    resolveSubjectCoefficientFromMonthlyEvaluations(
+      selectedEvaluations,
+      subjectName,
+      selection.classId,
+      selection.termId,
+      selection.schoolId,
+    ) == null
   ));
 };
 
@@ -237,6 +367,63 @@ export const summarizeTypeAveragesBySubject = (subjectSnapshots: BulletinEvaluat
   };
 };
 
+export const summarizeMonthlyTypeAveragesBySubject = (
+  subjectSnapshots: BulletinEvaluationSnapshot[],
+): BulletinMonthlyTypeAverageSummary => {
+  const grouped: Record<'interrogation' | 'devoir' | 'evaluation_mensuelle', Array<{ coefficient: number; normalizedScore: number | null }>> = {
+    interrogation: [],
+    devoir: [],
+    evaluation_mensuelle: [],
+  };
+
+  for (const snapshot of subjectSnapshots) {
+    const type = normalizeEvaluationType(snapshot.type ?? (snapshot as any).evaluationType ?? null);
+    if (!type || type === 'composition') continue;
+    grouped[type].push({
+      coefficient: Number(snapshot.coefficient ?? 0),
+      normalizedScore: snapshot.normalizedScore,
+    });
+  }
+
+  return {
+    interrogation: calculateTypeWeightedAverage(grouped.interrogation),
+    devoir: calculateTypeWeightedAverage(grouped.devoir),
+    evaluationMensuelle: calculateTypeWeightedAverage(grouped.evaluation_mensuelle),
+  };
+};
+
+export const calculateMonthlySubjectBreakdown = (
+  snapshots: BulletinEvaluationSnapshot[],
+  classAveragesBySubject: Record<string, number | null> = {},
+): Record<string, BulletinMonthlyTypeAverageSummary & { average: number | null; classAverage: number | null }> => {
+  const bySubject = new Map<string, BulletinEvaluationSnapshot[]>();
+  for (const snapshot of snapshots) {
+    const list = bySubject.get(snapshot.subject) ?? [];
+    list.push(snapshot);
+    bySubject.set(snapshot.subject, list);
+  }
+
+  const result: Record<string, BulletinMonthlyTypeAverageSummary & { average: number | null; classAverage: number | null }> = {};
+  for (const [subjectName, subjectSnapshots] of bySubject.entries()) {
+    const typeSummary = summarizeMonthlyTypeAveragesBySubject(subjectSnapshots);
+    const classAverage = classAveragesBySubject[subjectName]
+      ?? calculateClassAverage(typeSummary.interrogation, typeSummary.devoir);
+
+    result[subjectName] = {
+      ...typeSummary,
+      average: calculateFinalMonthlySubjectAverage(classAverage, typeSummary.evaluationMensuelle),
+      classAverage,
+    };
+  }
+
+  return result;
+};
+
+export const calculateFinalMonthlySubjectAverage = (
+  classAverage: number | null | undefined,
+  monthlyEvaluationAverage: number | null | undefined,
+): number | null => calculateFinalSubjectAverage(classAverage, monthlyEvaluationAverage);
+
 export const calculateFinalSubjectAverage = (
   classAverage: number | null | undefined,
   composition: number | null | undefined,
@@ -253,13 +440,6 @@ export interface BulletinTermAverageResult {
   totalCoefficient: number;
   totalWeightedScore: number;
   average: number | null;
-}
-
-export interface BulletinAverageInput {
-  term: BulletinTermLike;
-  student: BulletinStudentLike;
-  evaluations: BulletinEvaluationLike[];
-  grades: BulletinGradeLike[];
 }
 
 export const selectBulletinEvaluationsForTerm = (termId: number, evaluations: BulletinEvaluationLike[]): BulletinEvaluationLike[] =>
@@ -297,8 +477,26 @@ const resolveCoefficient = (evaluation: BulletinEvaluationLike): number => {
   return Number.isFinite(coefficient) && coefficient > 0 ? coefficient : 0;
 };
 
-export const calculateStudentTermAverage = ({ term, student, evaluations, grades }: BulletinAverageInput): BulletinTermAverageResult => {
-  const selectedEvaluations = evaluations.filter((evaluation) => isEvaluationSelectedForBulletinTerm(evaluation, student.classId, term.id));
+export const calculateStudentTermAverage = (
+  input: BulletinAverageInput | BulletinMonthlyAverageInput,
+): BulletinTermAverageResult => {
+  const { term, student, evaluations, grades } = input;
+  let selectedEvaluations: BulletinEvaluationLike[];
+  if (input.mode === 'monthly') {
+    const { selection } = input;
+    if (
+      selection.termId !== term.id
+      || selection.classId !== student.classId
+      || (student.schoolId != null && selection.schoolId !== student.schoolId)
+    ) {
+      throw new RangeError('La sélection mensuelle ne correspond pas à l’élève et à la période de calcul.');
+    }
+    selectedEvaluations = selectBulletinEvaluationsForMonth(evaluations, selection);
+  } else {
+    selectedEvaluations = evaluations.filter((evaluation) => (
+      isEvaluationSelectedForBulletinTerm(evaluation, student.classId, term.id)
+    ));
+  }
 
   const snapshots: BulletinEvaluationSnapshot[] = [];
   let totalWeightedScore = 0;

@@ -966,13 +966,64 @@ export const bulletinGenerations = pgTable('bulletin_generations', {
   classId: integer('class_id').references(() => classes.id, { onDelete: 'cascade' }).notNull(),
   schoolYearId: integer('school_year_id').references(() => academicYears.id, { onDelete: 'cascade' }).notNull(),
   termId: integer('term_id').references(() => schoolTerms.id, { onDelete: 'cascade' }).notNull(),
+  periodMonth: date('period_month', { mode: 'string' }),
+  monthlySelectionSnapshot: jsonb('monthly_selection_snapshot')
+    .$type<{
+      evaluationSelection: Array<Record<string, unknown>>;
+      calculationParameters: Record<string, unknown>;
+    }>(),
   generationType: text('generation_type').notNull(),
   expectedCount: integer('expected_count').notNull(),
   completedCount: integer('completed_count').notNull().default(0),
   status: text('status').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   completedAt: timestamp('completed_at'),
-});
+}, (table) => ({
+  monthlyPeriodCheck: check(
+    'bulletin_generations_monthly_period_check',
+    sql`(
+      (${table.generationType} = 'monthly'
+        AND ${table.periodMonth} IS NOT NULL
+        AND EXTRACT(DAY FROM ${table.periodMonth}) = 1)
+      OR (${table.generationType} <> 'monthly' AND ${table.periodMonth} IS NULL)
+    )`,
+  ),
+  monthlySelectionSnapshotCheck: check(
+    'bulletin_generations_monthly_selection_snapshot_check',
+    sql`(
+      COALESCE((
+        (
+          ${table.generationType} = 'monthly'
+          AND ${table.monthlySelectionSnapshot} IS NOT NULL
+          AND jsonb_typeof(${table.monthlySelectionSnapshot}) = 'object'
+          AND ${table.monthlySelectionSnapshot} ? 'evaluationSelection'
+          AND ${table.monthlySelectionSnapshot} ? 'calculationParameters'
+          AND jsonb_typeof(${table.monthlySelectionSnapshot}->'evaluationSelection') = 'array'
+          AND CASE
+            WHEN jsonb_typeof(${table.monthlySelectionSnapshot}->'evaluationSelection') = 'array'
+              THEN jsonb_array_length(${table.monthlySelectionSnapshot}->'evaluationSelection') > 0
+            ELSE false
+          END
+          AND jsonb_typeof(${table.monthlySelectionSnapshot}->'calculationParameters') = 'object'
+          AND CASE
+            WHEN jsonb_typeof(${table.monthlySelectionSnapshot}->'calculationParameters') = 'object'
+              THEN ${table.monthlySelectionSnapshot}->'calculationParameters' <> '{}'::jsonb
+            ELSE false
+          END
+        )
+        OR (
+          ${table.generationType} <> 'monthly'
+          AND ${table.monthlySelectionSnapshot} IS NULL
+        )
+      ), false)
+    )`,
+  ),
+  monthlyLookupIdx: index('bulletin_generations_monthly_lookup_idx')
+    .on(table.classId, table.schoolYearId, table.termId, table.periodMonth, table.status)
+    .where(sql`${table.generationType} = 'monthly'`),
+  monthlyScopeFkUq: uniqueIndex('bulletin_generations_monthly_scope_fk_uq')
+    .on(table.id, table.classId, table.schoolYearId, table.termId, table.periodMonth),
+}));
 
 // 14. Bulletins (persisted snapshots)
 export const bulletins = pgTable('bulletins', {
@@ -1038,6 +1089,114 @@ export const bulletinLines = pgTable('bulletin_lines', {
   rank: integer('rank'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+// 15a. Monthly bulletin snapshots
+export const monthlyBulletins = pgTable('monthly_bulletins', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  schoolId: integer('school_id').references(() => schools.id, { onDelete: 'cascade' }).notNull(),
+  studentId: integer('student_id').references(() => students.id, { onDelete: 'cascade' }).notNull(),
+  classId: integer('class_id').references(() => classes.id, { onDelete: 'cascade' }).notNull(),
+  schoolYearId: integer('school_year_id').references(() => academicYears.id, { onDelete: 'cascade' }).notNull(),
+  termId: integer('term_id').references(() => schoolTerms.id, { onDelete: 'set null' }),
+  periodMonth: date('period_month', { mode: 'string' }).notNull(),
+  generationId: integer('generation_id').references(() => bulletinGenerations.id, { onDelete: 'set null' }),
+  average: text('average'),
+  classHighestAverage: text('class_highest_average'),
+  classLowestAverage: text('class_lowest_average'),
+  classAverage: text('class_average'),
+  totalPoints: text('total_points').notNull(),
+  totalCoefficients: text('total_coefficients').notNull(),
+  rank: integer('rank'),
+  unjustifiedAbsencesCount: integer('unjustified_absences_count').notNull(),
+  unjustifiedLateArrivalMinutes: integer('unjustified_late_arrival_minutes').notNull(),
+  appreciation: text('appreciation'),
+  evaluationSelectionSnapshot: jsonb('evaluation_selection_snapshot')
+    .$type<Array<Record<string, unknown>>>()
+    .notNull(),
+  subjectResultsSnapshot: jsonb('subject_results_snapshot')
+    .$type<Array<Record<string, unknown>>>()
+    .notNull(),
+  calculationParametersSnapshot: jsonb('calculation_parameters_snapshot')
+    .$type<Record<string, unknown> & {
+      periodStartDate: string;
+      periodEndDate: string;
+      classSize: number;
+    }>()
+    .notNull(),
+  generatedAt: timestamp('generated_at').defaultNow().notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (table) => ({
+  periodMonthCheck: check(
+    'monthly_bulletins_period_month_check',
+    sql`EXTRACT(DAY FROM ${table.periodMonth}) = 1`,
+  ),
+  rankCheck: check(
+    'monthly_bulletins_rank_check',
+    sql`${table.rank} IS NULL OR ${table.rank} > 0`,
+  ),
+  attendanceCheck: check(
+    'monthly_bulletins_attendance_check',
+    sql`${table.unjustifiedAbsencesCount} >= 0 AND ${table.unjustifiedLateArrivalMinutes} >= 0`,
+  ),
+  evaluationSelectionSnapshotCheck: check(
+    'monthly_bulletins_evaluation_selection_snapshot_check',
+    sql`jsonb_typeof(${table.evaluationSelectionSnapshot}) = 'array'`,
+  ),
+  subjectResultsSnapshotCheck: check(
+    'monthly_bulletins_subject_results_snapshot_check',
+    sql`jsonb_typeof(${table.subjectResultsSnapshot}) = 'array'`,
+  ),
+  calculationParametersSnapshotCheck: check(
+    'monthly_bulletins_calculation_parameters_snapshot_check',
+    sql`(
+      COALESCE((
+        jsonb_typeof(${table.calculationParametersSnapshot}) = 'object'
+        AND ${table.calculationParametersSnapshot} ? 'periodStartDate'
+        AND ${table.calculationParametersSnapshot} ? 'periodEndDate'
+        AND ${table.calculationParametersSnapshot} ? 'classSize'
+        AND ${table.calculationParametersSnapshot}->'periodStartDate' IS NOT NULL
+        AND ${table.calculationParametersSnapshot}->'periodEndDate' IS NOT NULL
+        AND ${table.calculationParametersSnapshot}->'classSize' IS NOT NULL
+        AND jsonb_typeof(${table.calculationParametersSnapshot}->'periodStartDate') = 'string'
+        AND jsonb_typeof(${table.calculationParametersSnapshot}->'periodEndDate') = 'string'
+        AND jsonb_typeof(${table.calculationParametersSnapshot}->'classSize') = 'number'
+        AND (${table.calculationParametersSnapshot}->>'periodStartDate') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+        AND (${table.calculationParametersSnapshot}->>'periodEndDate') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+        AND to_char((${table.calculationParametersSnapshot}->>'periodStartDate')::date, 'YYYY-MM-DD')
+          = ${table.calculationParametersSnapshot}->>'periodStartDate'
+        AND to_char((${table.calculationParametersSnapshot}->>'periodEndDate')::date, 'YYYY-MM-DD')
+          = ${table.calculationParametersSnapshot}->>'periodEndDate'
+        AND (${table.calculationParametersSnapshot}->>'periodStartDate')::date
+          <= (${table.calculationParametersSnapshot}->>'periodEndDate')::date
+        AND (${table.calculationParametersSnapshot}->>'periodStartDate')::date >= ${table.periodMonth}
+        AND (${table.calculationParametersSnapshot}->>'periodStartDate')::date
+          < (${table.periodMonth} + INTERVAL '1 month')::date
+        AND (${table.calculationParametersSnapshot}->>'periodEndDate')::date >= ${table.periodMonth}
+        AND (${table.calculationParametersSnapshot}->>'periodEndDate')::date
+          < (${table.periodMonth} + INTERVAL '1 month')::date
+        AND (${table.calculationParametersSnapshot}->>'classSize') ~ '^[1-9][0-9]*$'
+      ), false)
+    )`,
+  ),
+  generationStudentUniqueIdx: uniqueIndex('monthly_bulletins_generation_student_uq')
+    .on(table.generationId, table.studentId)
+    .where(sql`${table.generationId} IS NOT NULL`),
+  studentHistoryIdx: index('monthly_bulletins_student_history_idx')
+    .on(table.studentId, table.schoolYearId, table.termId, table.periodMonth),
+  scopeMonthIdx: index('monthly_bulletins_scope_month_idx')
+    .on(table.schoolId, table.classId, table.schoolYearId, table.termId, table.periodMonth),
+  generationScopeFk: foreignKey({
+    name: 'monthly_bulletins_generation_scope_fk',
+    columns: [table.generationId, table.classId, table.schoolYearId, table.termId, table.periodMonth],
+    foreignColumns: [
+      bulletinGenerations.id,
+      bulletinGenerations.classId,
+      bulletinGenerations.schoolYearId,
+      bulletinGenerations.termId,
+      bulletinGenerations.periodMonth,
+    ],
+  }),
+}));
 
 // 15b. Immutable official bulletin registry
 type PersistedOfficialBulletinSnapshot = Readonly<Record<string, OfficialBulletinJsonValue>>;
@@ -2020,6 +2179,7 @@ export const schoolsRelations = relations(schools, ({ many }) => ({
   users: many(users),
   classes: many(classes),
   students: many(students),
+  monthlyBulletins: many(monthlyBulletins),
   schoolSubjects: many(schoolSubjects),
   classHomeroomAssignments: many(classHomeroomAssignments),
   periodTypeApprovals: many(schoolPeriodTypeApprovals),
@@ -2033,6 +2193,7 @@ export const academicYearsRelations = relations(academicYears, ({ one, many }) =
   }),
   terms: many(schoolTerms),
   classes: many(classes),
+  monthlyBulletins: many(monthlyBulletins),
 }));
 
 export const cyclesRelations = relations(cycles, ({ many }) => ({
@@ -2073,6 +2234,7 @@ export const schoolTermsRelations = relations(schoolTerms, ({ one, many }) => ({
   cycle: one(cycles, { fields: [schoolTerms.cycleId], references: [cycles.id] }),
   template: one(cyclePeriodTemplates, { fields: [schoolTerms.templateId], references: [cyclePeriodTemplates.id] }),
   evaluations: many(evaluations),
+  monthlyBulletins: many(monthlyBulletins),
 }));
 
 export const evaluationPublicationsRelations = relations(evaluationPublications, ({ one, many }) => ({
@@ -2218,6 +2380,7 @@ export const classesRelations = relations(classes, ({ one, many }) => ({
     references: [teachers.id],
   }),
   students: many(students),
+  monthlyBulletins: many(monthlyBulletins),
   evaluations: many(evaluations),
   teachingAssignments: many(teacherClassSubjects),
   absences: many(absences),
@@ -2254,6 +2417,7 @@ export const studentsRelations = relations(students, ({ one, many }) => ({
   absences: many(absences),
   lateArrivals: many(lateArrivals),
   bulletins: many(bulletins),
+  monthlyBulletins: many(monthlyBulletins),
   academicYearStatuses: many(studentAcademicYearStatuses),
 }));
 
@@ -2306,6 +2470,34 @@ export const bulletinGenerationsRelations = relations(bulletinGenerations, ({ on
     references: [schoolTerms.id],
   }),
   bulletins: many(bulletins),
+  monthlyBulletins: many(monthlyBulletins),
+}));
+
+export const monthlyBulletinsRelations = relations(monthlyBulletins, ({ one }) => ({
+  school: one(schools, {
+    fields: [monthlyBulletins.schoolId],
+    references: [schools.id],
+  }),
+  student: one(students, {
+    fields: [monthlyBulletins.studentId],
+    references: [students.id],
+  }),
+  class: one(classes, {
+    fields: [monthlyBulletins.classId],
+    references: [classes.id],
+  }),
+  schoolYear: one(academicYears, {
+    fields: [monthlyBulletins.schoolYearId],
+    references: [academicYears.id],
+  }),
+  term: one(schoolTerms, {
+    fields: [monthlyBulletins.termId],
+    references: [schoolTerms.id],
+  }),
+  generation: one(bulletinGenerations, {
+    fields: [monthlyBulletins.generationId],
+    references: [bulletinGenerations.id],
+  }),
 }));
 
 export const bulletinLinesRelations = relations(bulletinLines, ({ one }) => ({

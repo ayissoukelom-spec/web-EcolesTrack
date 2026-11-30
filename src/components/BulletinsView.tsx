@@ -18,8 +18,11 @@ import {
   apiFetch,
   apiFetchBlob,
   type OfficialBulletinIssuanceDownloadReference,
+  type MonthlyBulletinDetail,
+  type MonthlyBulletinGenerationResult,
+  type MonthlyBulletinListItem,
 } from '../lib/api.ts';
-import { assertOfficialPdfBlob, downloadBlob } from '../lib/downloadBlob.ts';
+import { assertOfficialPdfBlob } from '../lib/downloadBlob.ts';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { useBulletinsList } from '../hooks/useBulletinsList.ts';
 import { useBulletinDetail } from '../hooks/useBulletinDetail.ts';
@@ -34,7 +37,11 @@ import {
   findSubjectsMissingValidComposition,
   formatMissingCompositionMessage,
   getBulletinCalculationType,
+  normalizeEvaluationSchoolDate,
   normalizeEvaluationType,
+  findSubjectsMissingValidMonthlyEvaluation,
+  resolveSubjectCoefficientFromMonthlyEvaluations,
+  selectBulletinEvaluationsForMonth,
 } from '../lib/bulletinService.ts';
 
 interface BulletinsViewProps {
@@ -93,6 +100,9 @@ interface OfficialBulletinHistory {
   issuances: OfficialBulletinHistoryIssuance[];
 }
 
+type BulletinHistoryType = 'all' | 'classic' | 'monthly';
+type MonthlyEvaluationTypeFilter = 'all' | 'interrogation' | 'devoir' | 'evaluation_mensuelle' | 'composition';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -103,6 +113,128 @@ function isPositiveInteger(value: unknown): value is number {
 
 function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === 'string';
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && Number(value) >= 0;
+}
+
+function parseRecordArray(value: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(value)) throw new Error('Le snapshot du bulletin mensuel est invalide.');
+  const records: Array<Record<string, unknown>> = [];
+  value.forEach((entry) => {
+    if (!isRecord(entry)) throw new Error('Le snapshot du bulletin mensuel est invalide.');
+    records.push(entry);
+  });
+  return records;
+}
+
+function parseStringField(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('La réponse mensuelle est invalide.');
+  return value;
+}
+
+function parseNullableStringField(value: unknown): string | null {
+  return value === null ? null : parseStringField(value);
+}
+
+function parsePositiveIntegerField(value: unknown): number {
+  if (!isPositiveInteger(value)) throw new Error('La réponse mensuelle est invalide.');
+  return value;
+}
+
+function parseNullablePositiveIntegerField(value: unknown): number | null {
+  return value === null ? null : parsePositiveIntegerField(value);
+}
+
+function parseFiniteNumberField(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('La réponse mensuelle est invalide.');
+  return value;
+}
+
+function parseNullableFiniteNumberField(value: unknown): number | null {
+  return value === null ? null : parseFiniteNumberField(value);
+}
+
+function parseNonNegativeIntegerField(value: unknown): number {
+  if (!isNonNegativeSafeInteger(value)) throw new Error('La réponse mensuelle est invalide.');
+  return value;
+}
+
+function parseMonthlyBulletinListItem(value: unknown): MonthlyBulletinListItem {
+  if (!isRecord(value)) {
+    throw new Error('La réponse de l’historique mensuel est invalide.');
+  }
+  const id = parseStringField(value.id);
+  if (!id) throw new Error('La réponse de l’historique mensuel est invalide.');
+  const schoolId = parsePositiveIntegerField(value.schoolId);
+  const studentId = parsePositiveIntegerField(value.studentId);
+  const studentName = parseStringField(value.studentName);
+  const classId = parsePositiveIntegerField(value.classId);
+  const className = parseStringField(value.className);
+  const schoolYearId = parsePositiveIntegerField(value.schoolYearId);
+  const schoolYearName = parseStringField(value.schoolYearName);
+  const termId = parseNullablePositiveIntegerField(value.termId);
+  const termName = parseNullableStringField(value.termName);
+  const periodMonth = parseStringField(value.periodMonth);
+  if (!/^\d{4}-\d{2}-01$/.test(periodMonth)) throw new Error('La réponse de l’historique mensuel est invalide.');
+  const average = parseNullableFiniteNumberField(value.average);
+  const rank = parseNullablePositiveIntegerField(value.rank);
+  const generatedAt = parseStringField(value.generatedAt);
+  const createdAt = parseStringField(value.createdAt);
+
+  return {
+    id,
+    schoolId,
+    studentId,
+    studentName,
+    classId,
+    className,
+    schoolYearId,
+    schoolYearName,
+    termId,
+    termName,
+    periodMonth,
+    average,
+    rank,
+    generatedAt,
+    createdAt,
+  };
+}
+
+function parseMonthlyBulletinDetail(value: unknown): MonthlyBulletinDetail {
+  if (!isRecord(value)) {
+    throw new Error('Le détail du bulletin mensuel est invalide.');
+  }
+  const evaluationSelectionSnapshot = parseRecordArray(value.evaluationSelectionSnapshot);
+  const subjectResultsSnapshot = parseRecordArray(value.subjectResultsSnapshot);
+  const calculationParametersSnapshot = value.calculationParametersSnapshot;
+  if (!isRecord(calculationParametersSnapshot)) throw new Error('Le détail du bulletin mensuel est invalide.');
+  const classHighestAverage = parseNullableFiniteNumberField(value.classHighestAverage);
+  const classLowestAverage = parseNullableFiniteNumberField(value.classLowestAverage);
+  const classAverage = parseNullableFiniteNumberField(value.classAverage);
+  const totalPoints = parseFiniteNumberField(value.totalPoints);
+  const totalCoefficients = parseFiniteNumberField(value.totalCoefficients);
+  const unjustifiedAbsencesCount = parseNonNegativeIntegerField(value.unjustifiedAbsencesCount);
+  const unjustifiedLateArrivalMinutes = parseNonNegativeIntegerField(value.unjustifiedLateArrivalMinutes);
+  const appreciation = parseNullableStringField(value.appreciation);
+  const generationId = parseNullablePositiveIntegerField(value.generationId);
+
+  return {
+    ...parseMonthlyBulletinListItem(value),
+    classHighestAverage,
+    classLowestAverage,
+    classAverage,
+    totalPoints,
+    totalCoefficients,
+    unjustifiedAbsencesCount,
+    unjustifiedLateArrivalMinutes,
+    appreciation,
+    evaluationSelectionSnapshot,
+    subjectResultsSnapshot,
+    calculationParametersSnapshot,
+    generationId,
+  };
 }
 
 function isOfficialCopyKind(value: unknown): value is 'first' | 'duplicate' {
@@ -292,6 +424,37 @@ const toParentListItem = (detail: BulletinDetail): BulletinListItem => ({
   updatedAt: detail.updatedAt,
 });
 
+function getTermMonthOptions(startDate?: string | null, endDate?: string | null) {
+  const start = String(startDate ?? '').slice(0, 10);
+  const end = String(endDate ?? '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end) || start > end) {
+    return [];
+  }
+  const startParts = start.split('-').map(Number);
+  const endParts = end.split('-').map(Number);
+  const isValidDate = (parts: number[]) => {
+    const parsed = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    return parsed.getUTCFullYear() === parts[0]
+      && parsed.getUTCMonth() + 1 === parts[1]
+      && parsed.getUTCDate() === parts[2];
+  };
+  if (!isValidDate(startParts) || !isValidDate(endParts)) return [];
+  const cursor = new Date(Date.UTC(startParts[0], startParts[1] - 1, 1));
+  const last = Date.UTC(endParts[0], endParts[1] - 1, 1);
+  const options: Array<{ value: string; label: string }> = [];
+  while (cursor.getTime() <= last) {
+    const year = cursor.getUTCFullYear();
+    const month = cursor.getUTCMonth() + 1;
+    const value = `${year}-${String(month).padStart(2, '0')}-01`;
+    options.push({
+      value,
+      label: cursor.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric', timeZone: 'UTC' }),
+    });
+    cursor.setUTCMonth(cursor.getUTCMonth() + 1);
+  }
+  return options;
+}
+
 export default function BulletinsView({
   schoolsList,
   schoolFilterId,
@@ -316,6 +479,7 @@ export default function BulletinsView({
   const canList = currentRole === 'school_admin' || currentRole === 'school_accountant' || currentRole === 'super_admin' || currentRole === 'teacher' || currentRole === 'parent';
   const isTeacher = currentRole === 'teacher';
   const isParent = currentRole === 'parent';
+  const canAccessMonthlyHistory = currentRole === 'super_admin' || currentRole === 'school_admin';
   const selectedSchoolId = currentRole === 'super_admin' ? schoolFilterId ?? null : null;
   const studentsList = selectedSchoolId == null
     ? allStudentsList
@@ -334,6 +498,11 @@ export default function BulletinsView({
   const pageSize = 20;
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedMonthlyId, setSelectedMonthlyId] = useState<string | null>(null);
+  const [monthlyDetail, setMonthlyDetail] = useState<MonthlyBulletinDetail | null>(null);
+  const [monthlyDetailLoading, setMonthlyDetailLoading] = useState(false);
+  const [monthlyDetailError, setMonthlyDetailError] = useState<string | null>(null);
+  const monthlyDetailRequestRef = useRef(0);
   const [selectedBatchIds, setSelectedBatchIds] = useState<number[]>([]);
   const [localGenerateSchoolId, setLocalGenerateSchoolId] = useState<string>('');
   const generateSchoolId = currentRole === 'super_admin' && schoolFilterId !== undefined
@@ -348,6 +517,21 @@ export default function BulletinsView({
   const [generateClassId, setGenerateClassId] = useState<string>('');
   const [generateStudentId, setGenerateStudentId] = useState<string>('');
   const [generateTermId, setGenerateTermId] = useState<string>('');
+  const [generateMonthId, setGenerateMonthId] = useState<string>('');
+  const [evaluationTypeFilter, setEvaluationTypeFilter] = useState<MonthlyEvaluationTypeFilter>('all');
+  const [monthlySelectionState, setMonthlySelectionState] = useState<{ contextKey: string; ids: number[] }>({
+    contextKey: '',
+    ids: [],
+  });
+  const [historyTypeFilter, setHistoryTypeFilter] = useState<BulletinHistoryType>('all');
+  const [historySchoolYearId, setHistorySchoolYearId] = useState('');
+  const [historyPeriodMonth, setHistoryPeriodMonth] = useState('');
+  const [monthlyHistoryItems, setMonthlyHistoryItems] = useState<MonthlyBulletinListItem[]>([]);
+  const [monthlyHistoryTotal, setMonthlyHistoryTotal] = useState(0);
+  const [monthlyHistoryLoading, setMonthlyHistoryLoading] = useState(false);
+  const [monthlyHistoryError, setMonthlyHistoryError] = useState<string | null>(null);
+  const monthlyHistoryRequestRef = useRef(0);
+  const [monthlyHistoryRefreshKey, setMonthlyHistoryRefreshKey] = useState(0);
   const [pendingClassGenerationScopes, setPendingClassGenerationScopes] = useState<Record<string, boolean>>({});
   const [schoolScopedClasses, setSchoolScopedClasses] = useState<Class[] | null>(null);
   const [schoolScopedClassesLoading, setSchoolScopedClassesLoading] = useState(false);
@@ -375,6 +559,17 @@ export default function BulletinsView({
     if (!isTeacher) return schoolScopedClasses;
     return schoolScopedClasses.filter((c) => teacherClassIds.includes(c.id));
   }, [classesList, isTeacher, selectedSchoolId, teacherClassIds]);
+
+  const historyAcademicYearOptions = useMemo(() => {
+    const years = new Map<number, string>();
+    visibleClasses.forEach((klass) => {
+      if (!Number.isSafeInteger(klass.academicYearId) || klass.academicYearId <= 0) return;
+      years.set(klass.academicYearId, klass.yearName || `Année scolaire ${klass.academicYearId}`);
+    });
+    return Array.from(years.entries())
+      .map(([id, name]) => ({ id, name }))
+      .sort((left, right) => left.id - right.id);
+  }, [visibleClasses]);
 
   const visibleStudents = useMemo(() => {
     const scopedByClass = filters.classId
@@ -503,11 +698,23 @@ export default function BulletinsView({
       .sort((a, b) => a.id - b.id);
   }, [availableTermIds, termsFromApi]);
 
+  const selectedGenerateTerm = termsFromApi.find((term) => String(term.id) === generateTermId);
+  const generateMonthOptions = useMemo(
+    () => getTermMonthOptions(selectedGenerateTerm?.startDate, selectedGenerateTerm?.endDate),
+    [selectedGenerateTerm?.endDate, selectedGenerateTerm?.startDate],
+  );
+
   useEffect(() => {
     if (generateTermId && !termOptions.some((term) => String(term.id) === generateTermId)) {
       setGenerateTermId('');
     }
   }, [generateTermId, termOptions]);
+
+  useEffect(() => {
+    if (generateMonthId && !generateMonthOptions.some((month) => month.value === generateMonthId)) {
+      setGenerateMonthId('');
+    }
+  }, [generateMonthId, generateMonthOptions]);
 
   const generateEvaluations = useMemo(() => {
     const classId = generateClassId ? Number(generateClassId) : null;
@@ -523,16 +730,46 @@ export default function BulletinsView({
     });
   }, [evaluationsList, generateClassId, generateTermId, termsFromApi]);
 
+  const selectedGenerateClass = generateClasses.find((klass) => String(klass.id) === generateClassId);
+  const monthlySchoolId = Number(generateSchoolId)
+    || selectedGenerateClass?.schoolId
+    || (currentRole === 'school_admin' ? activeSchoolId : null);
+  const monthlySelectionContextKey = monthlySchoolId && selectedGenerateClass && generateTermId
+    ? `${monthlySchoolId}:${selectedGenerateClass.id}:${selectedGenerateClass.academicYearId}:${generateTermId}`
+    : '';
+  const monthlySelectedEvaluationIds = monthlySelectionState.contextKey === monthlySelectionContextKey
+    ? monthlySelectionState.ids
+    : [];
+  const monthlySelectedIdSet = useMemo(
+    () => new Set(monthlySelectedEvaluationIds),
+    [monthlySelectedEvaluationIds],
+  );
+
+  useEffect(() => {
+    if (monthlySelectionState.contextKey !== monthlySelectionContextKey) {
+      setMonthlySelectionState({ contextKey: monthlySelectionContextKey, ids: [] });
+    }
+  }, [monthlySelectionContextKey, monthlySelectionState.contextKey]);
+
+  const displayedEvaluations = useMemo(() => generateEvaluations.filter((evaluation) => {
+    if (generateMonthId) {
+      const schoolDate = normalizeEvaluationSchoolDate(evaluation.date);
+      if (!schoolDate || schoolDate.slice(0, 7) !== generateMonthId.slice(0, 7)) return false;
+    }
+    if (evaluationTypeFilter !== 'all' && normalizeEvaluationType(evaluation.type) !== evaluationTypeFilter) return false;
+    return true;
+  }), [evaluationTypeFilter, generateEvaluations, generateMonthId]);
+
   const evaluationGroups = useMemo(() => {
     const groups = new Map<string, Evaluation[]>();
-    generateEvaluations.forEach((evaluation) => {
+    displayedEvaluations.forEach((evaluation) => {
       const subject = String(evaluation.subject || '').trim() || 'Matiere non renseignee';
       const group = groups.get(subject) ?? [];
       group.push(evaluation);
       groups.set(subject, group);
     });
     return Array.from(groups.entries()).map(([subject, evaluations]) => ({ subject, evaluations }));
-  }, [generateEvaluations]);
+  }, [displayedEvaluations]);
 
   const isEvaluationValidated = (evaluation: Evaluation) =>
     evaluationValidationOverrides[evaluation.id] ?? evaluation.countInBulletin !== false;
@@ -583,7 +820,20 @@ export default function BulletinsView({
     }
   };
 
-  const selectedEvaluationCount = generateEvaluations.filter(isEvaluationValidated).length;
+  const toggleMonthlyEvaluationSelection = (evaluationId: number) => {
+    if (!monthlySelectionContextKey) return;
+    setMonthlySelectionState((current) => {
+      const ids = current.contextKey === monthlySelectionContextKey ? current.ids : [];
+      return {
+        contextKey: monthlySelectionContextKey,
+        ids: ids.includes(evaluationId)
+          ? ids.filter((id) => id !== evaluationId)
+          : [...ids, evaluationId],
+      };
+    });
+  };
+
+  const selectedEvaluationCount = displayedEvaluations.filter(isEvaluationValidated).length;
   const hasSelectedBulletinEvaluations = generateEvaluations.some((evaluation) => (
     isEvaluationValidated(evaluation) && normalizeEvaluationType(evaluation.type) != null
   ));
@@ -594,6 +844,98 @@ export default function BulletinsView({
       : 'ready';
   const generationDataLoadError = evaluationLoadError || gradeLoadError;
   const targetStudent = studentsList.find((student) => String(student.id) === generateStudentId);
+  const monthlySelectionMessage = useMemo(() => {
+    if (!monthlySelectionContextKey || !monthlySchoolId || !selectedGenerateClass || !generateTermId) {
+      if (!generateSchoolId && !generateClassId && !generateStudentId && !generateTermId) return null;
+      return 'Sélectionnez un établissement, une classe et une période scolaire avant de préparer un bulletin mensuel.';
+    }
+    if (!generateMonthId || !generateMonthOptions.some((month) => month.value === generateMonthId)) {
+      return 'Choisissez un mois précis compris dans la période scolaire.';
+    }
+    if (monthlySelectedEvaluationIds.length === 0) {
+      return 'Sélectionnez les évaluations mensuelles à retenir. Cette sélection est indépendante de la validation classique.';
+    }
+
+    const [year, month] = generateMonthId.split('-').map(Number);
+    const selection = {
+      month,
+      year,
+      schoolId: monthlySchoolId,
+      classId: selectedGenerateClass.id,
+      termId: Number(generateTermId),
+      selectedEvaluationIds: monthlySelectedEvaluationIds,
+    };
+    const selectedRows = evaluationsList.filter((evaluation) => monthlySelectedIdSet.has(evaluation.id));
+    if (selectedRows.length !== monthlySelectedEvaluationIds.length) {
+      return 'Certaines évaluations sélectionnées ne sont plus disponibles. Retirez-les et sélectionnez à nouveau les évaluations du contexte courant.';
+    }
+    const validRows = selectBulletinEvaluationsForMonth(evaluationsList, selection);
+    if (validRows.length !== monthlySelectedEvaluationIds.length) {
+      const containsComposition = selectedRows.some(
+        (evaluation) => normalizeEvaluationType(evaluation.type) === 'composition',
+      );
+      return containsComposition
+        ? 'Les compositions ne peuvent pas être incluses dans un bulletin mensuel. Retirez-les de la sélection.'
+        : 'La sélection contient des évaluations hors établissement, classe, période ou mois, ou un type non autorisé. Aucune évaluation n’a été retirée automatiquement.';
+    }
+    if (validRows.some((evaluation) => (
+      !Number.isFinite(Number(evaluation.coefficient))
+      || Number(evaluation.coefficient) <= 0
+      || !Number.isFinite(Number(evaluation.maxScore))
+      || Number(evaluation.maxScore) <= 0
+      || !String(evaluation.subject ?? '').trim()
+    ))) {
+      return 'Chaque évaluation retenue doit avoir une matière renseignée, un coefficient et un barème strictement positifs.';
+    }
+    const missingSubjects = findSubjectsMissingValidMonthlyEvaluation(validRows, selection);
+    if (missingSubjects.length > 0) {
+      return `Ajoutez une évaluation mensuelle valide et cohérente pour chaque matière retenue : ${missingSubjects.join(', ')}.`;
+    }
+    const invalidCoefficientSubjects = Array.from(new Set(validRows.map((evaluation) => evaluation.subject.trim())))
+      .filter((subject) => {
+        const coefficient = resolveSubjectCoefficientFromMonthlyEvaluations(
+          validRows,
+          subject,
+          selection.classId,
+          selection.termId,
+          selection.schoolId,
+        );
+        return coefficient == null || coefficient <= 0;
+      });
+    if (invalidCoefficientSubjects.length > 0) {
+      return `Les coefficients des évaluations mensuelles sont absents, nuls ou incohérents pour : ${invalidCoefficientSubjects.join(', ')}.`;
+    }
+    return null;
+  }, [
+    evaluationsList,
+    generateClassId,
+    generateMonthId,
+    generateMonthOptions,
+    generateSchoolId,
+    generateStudentId,
+    generateTermId,
+    monthlySchoolId,
+    monthlySelectedEvaluationIds,
+    monthlySelectedIdSet,
+    monthlySelectionContextKey,
+    selectedGenerateClass,
+  ]);
+  const monthlyGenerationScope = (mode: 'individual' | 'class', studentId?: number) => {
+    const selectedMonth = generateMonthId.slice(0, 7);
+    const selectedIds = [...monthlySelectedEvaluationIds].sort((a, b) => a - b).join(',');
+    return [
+      currentRole,
+      simulated?.uid ?? simulated?.id ?? 'unknown-user',
+      mode,
+      monthlySchoolId,
+      selectedGenerateClass?.id,
+      selectedGenerateClass?.academicYearId,
+      generateTermId,
+      selectedMonth,
+      studentId ?? 'class',
+      selectedIds,
+    ].join(':');
+  };
   const compositionValidationClassId = generateClassId ? Number(generateClassId) : targetStudent?.classId ?? null;
   const compositionValidationEvaluations = useMemo(() => {
     const classId = compositionValidationClassId;
@@ -625,8 +967,8 @@ export default function BulletinsView({
   useEffect(() => {
     if (!allEvaluationsCheckboxRef.current) return;
     allEvaluationsCheckboxRef.current.indeterminate = selectedEvaluationCount > 0
-      && selectedEvaluationCount < generateEvaluations.length;
-  }, [generateEvaluations.length, selectedEvaluationCount]);
+      && selectedEvaluationCount < displayedEvaluations.length;
+  }, [displayedEvaluations.length, selectedEvaluationCount]);
 
   const suggestedParentStudentId = useMemo(() => {
     if (!isParent) return null;
@@ -687,6 +1029,87 @@ export default function BulletinsView({
   const detailHook = useBulletinDetail();
   const generateHook = useGenerateBulletin();
   const pdfHook = useDownloadBulletinPDF();
+  useEffect(() => {
+    if (!canAccessMonthlyHistory && historyTypeFilter === 'monthly') {
+      setHistoryTypeFilter('all');
+      setSelectedId(null);
+      setSelectedMonthlyId(null);
+      setMonthlyDetail(null);
+      setMonthlyDetailLoading(false);
+      setMonthlyDetailError(null);
+      monthlyDetailRequestRef.current += 1;
+      detailHook.reset();
+    }
+  }, [canAccessMonthlyHistory, detailHook.reset, historyTypeFilter]);
+
+  useEffect(() => {
+    if (!canAccessMonthlyHistory || historyTypeFilter === 'classic') {
+      monthlyHistoryRequestRef.current += 1;
+      setMonthlyHistoryLoading(false);
+      if (!canAccessMonthlyHistory) {
+        setMonthlyHistoryItems([]);
+        setMonthlyHistoryTotal(0);
+        setMonthlyHistoryError(null);
+      }
+      return;
+    }
+
+    const requestId = monthlyHistoryRequestRef.current + 1;
+    monthlyHistoryRequestRef.current = requestId;
+    setMonthlyHistoryLoading(true);
+    setMonthlyHistoryError(null);
+    const params = new URLSearchParams({
+      page: String(page),
+      pageSize: String(pageSize),
+    });
+    if (selectedSchoolId != null) params.set('schoolId', String(selectedSchoolId));
+    if (filters.classId) params.set('classId', String(filters.classId));
+    if (filters.studentId) params.set('studentId', String(filters.studentId));
+    if (filters.termId) params.set('termId', String(filters.termId));
+    if (historySchoolYearId) params.set('schoolYearId', historySchoolYearId);
+    if (historyPeriodMonth) params.set('periodMonth', `${historyPeriodMonth}-01`);
+
+    apiFetch(`/api/monthly-bulletins?${params.toString()}`)
+      .then((value: unknown) => {
+        if (monthlyHistoryRequestRef.current !== requestId) return;
+        if (!isRecord(value)
+          || !Array.isArray(value.items)
+          || !isPositiveInteger(value.page)
+          || !isPositiveInteger(value.pageSize)
+          || !Number.isSafeInteger(value.total)
+          || Number(value.total) < 0
+        ) throw new Error('La réponse de l’historique mensuel est invalide.');
+        setMonthlyHistoryItems(value.items.map(parseMonthlyBulletinListItem));
+        setMonthlyHistoryTotal(Number(value.total));
+      })
+      .catch((error: unknown) => {
+        if (monthlyHistoryRequestRef.current !== requestId) return;
+        setMonthlyHistoryItems([]);
+        setMonthlyHistoryTotal(0);
+        setMonthlyHistoryError(error instanceof Error
+          ? error.message
+          : 'Impossible de charger l’historique mensuel.');
+      })
+      .finally(() => {
+        if (monthlyHistoryRequestRef.current === requestId) setMonthlyHistoryLoading(false);
+      });
+
+    return () => {
+      if (monthlyHistoryRequestRef.current === requestId) monthlyHistoryRequestRef.current += 1;
+    };
+  }, [
+    canAccessMonthlyHistory,
+    filters.classId,
+    filters.studentId,
+    filters.termId,
+    historyPeriodMonth,
+    historySchoolYearId,
+    historyTypeFilter,
+    page,
+    pageSize,
+    selectedSchoolId,
+    monthlyHistoryRefreshKey,
+  ]);
   const isOfficialAdmin = currentRole === 'school_admin' || currentRole === 'super_admin';
   const officialSchoolId = currentRole === 'school_admin' ? activeSchoolId : selectedSchoolId;
   const [officialAvailability, setOfficialAvailability] = useState<OfficialBulletinAvailability | null>(null);
@@ -819,6 +1242,11 @@ export default function BulletinsView({
 
   useEffect(() => {
     setSelectedId(null);
+    setSelectedMonthlyId(null);
+    setMonthlyDetail(null);
+    setMonthlyDetailLoading(false);
+    setMonthlyDetailError(null);
+    monthlyDetailRequestRef.current += 1;
     setSelectedBatchIds([]);
     setPage(1);
     detailHook.reset();
@@ -937,6 +1365,11 @@ export default function BulletinsView({
   }, [isParent, listHook.error]);
 
   const loadDetailAndMaybeCache = async (id: number) => {
+    setSelectedMonthlyId(null);
+    setMonthlyDetail(null);
+    setMonthlyDetailLoading(false);
+    setMonthlyDetailError(null);
+    monthlyDetailRequestRef.current += 1;
     setSelectedId(id);
     const detail = await detailHook.loadDetail(id);
     if (!detail || !isParent) return;
@@ -947,6 +1380,37 @@ export default function BulletinsView({
     const nextItems = [toParentListItem(detail), ...parentKnownItems.filter((it) => it.id !== detail.id)].slice(0, 20);
     setParentKnownItems(nextItems);
     localStorage.setItem(parentCacheKey(uid), JSON.stringify(nextItems.map((it) => it.id)));
+  };
+
+  const loadMonthlyDetail = async (id: string, generationId?: number) => {
+    const requestId = monthlyDetailRequestRef.current + 1;
+    monthlyDetailRequestRef.current = requestId;
+    pdfHook.setMonthlyError(null);
+    setSelectedId(null);
+    setSelectedMonthlyId(id);
+    setSelectedBatchIds([]);
+    detailHook.reset();
+    setMonthlyDetail(null);
+    setMonthlyDetailError(null);
+    setMonthlyDetailLoading(true);
+    try {
+      const value = await apiFetch(`/api/monthly-bulletins/${encodeURIComponent(id)}`);
+      if (monthlyDetailRequestRef.current !== requestId) return;
+      const detail = parseMonthlyBulletinDetail(value);
+      if (generationId != null && detail.generationId != null && detail.generationId !== generationId) {
+        throw new Error('La génération du bulletin mensuel ne correspond pas au résultat reçu.');
+      }
+      setMonthlyDetail(detail.generationId == null && generationId != null
+        ? { ...detail, generationId }
+        : detail);
+    } catch (error) {
+      if (monthlyDetailRequestRef.current !== requestId) return;
+      setMonthlyDetailError(error instanceof Error
+        ? error.message
+        : 'Impossible de charger le détail du bulletin mensuel.');
+    } finally {
+      if (monthlyDetailRequestRef.current === requestId) setMonthlyDetailLoading(false);
+    }
   };
 
   const loadParentCached = async () => {
@@ -1175,6 +1639,100 @@ export default function BulletinsView({
     }
   };
 
+  const finishMonthlyGeneration = async (
+    classId: number,
+    result: MonthlyBulletinGenerationResult,
+    studentId?: number,
+  ) => {
+    setLastGeneratedClassSummary([]);
+    setLastGeneratedClassIds([]);
+    setSelectedBatchIds([]);
+    setSelectedId(null);
+    setSelectedMonthlyId(null);
+    setMonthlyDetail(null);
+    setMonthlyDetailLoading(false);
+    setMonthlyDetailError(null);
+    detailHook.reset();
+    setHistoryTypeFilter('monthly');
+    setHistoryPeriodMonth(generateMonthId.slice(0, 7));
+    setHistorySchoolYearId(String(selectedGenerateClass?.academicYearId ?? ''));
+    setFilters((previous) => ({
+      ...previous,
+      classId,
+      termId: Number(generateTermId),
+      studentId,
+    }));
+    setPage(1);
+    setMonthlyHistoryRefreshKey((current) => current + 1);
+    const firstGeneratedBulletin = result.bulletins.find(
+      (bulletin) => typeof bulletin.id === 'string' && bulletin.id.trim().length > 0,
+    );
+    if (firstGeneratedBulletin) {
+      await loadMonthlyDetail(firstGeneratedBulletin.id, result.generationId);
+    }
+  };
+
+  const handleGenerateMonthlySubmit = async () => {
+    const studentId = Number(generateStudentId);
+    const classId = Number(generateClassId);
+    const termId = Number(generateTermId);
+    const [year, month] = generateMonthId.split('-').map(Number);
+    if (monthlySelectionMessage) {
+      generateHook.setError(monthlySelectionMessage);
+      return;
+    }
+    if (!Number.isSafeInteger(studentId) || studentId <= 0
+      || !Number.isSafeInteger(classId) || classId <= 0
+      || !Number.isSafeInteger(termId) || termId <= 0
+      || !Number.isSafeInteger(year) || !Number.isSafeInteger(month)
+      || targetStudent?.classId !== classId
+    ) {
+      generateHook.setError('Sélectionnez un élève, une classe, une période et un mois valides pour la génération mensuelle.');
+      return;
+    }
+
+    const scope = monthlyGenerationScope('individual', studentId);
+    const result = await generateHook.runMonthly('individual', scope, {
+      studentId,
+      termId,
+      month,
+      year,
+      selectedEvaluationIds: [...monthlySelectedEvaluationIds].sort((a, b) => a - b),
+    });
+    if (!result) return;
+    await finishMonthlyGeneration(classId, result, studentId);
+  };
+
+  const handleGenerateMonthlyClassSubmit = async () => {
+    const classId = Number(generateClassId);
+    const termId = Number(generateTermId);
+    const [year, month] = generateMonthId.split('-').map(Number);
+    const classStudentCount = generateStudents.filter((student) => student.classId === classId).length;
+    if (monthlySelectionMessage) {
+      generateHook.setError(monthlySelectionMessage);
+      return;
+    }
+    if (!Number.isSafeInteger(classId) || classId <= 0
+      || !Number.isSafeInteger(termId) || termId <= 0
+      || !Number.isSafeInteger(year) || !Number.isSafeInteger(month)
+      || classStudentCount === 0
+    ) {
+      generateHook.setError('Sélectionnez une classe, une période, un mois et des élèves valides pour la génération mensuelle collective.');
+      return;
+    }
+
+    const scope = monthlyGenerationScope('class');
+    const result = await generateHook.runMonthly('class', scope, {
+      classId,
+      termId,
+      month,
+      year,
+      selectedEvaluationIds: [...monthlySelectedEvaluationIds].sort((a, b) => a - b),
+    });
+    if (!result) return;
+    await finishMonthlyGeneration(classId, result);
+  };
+
   const handleParentLookupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const id = Number(lookupIdInput);
@@ -1216,6 +1774,16 @@ export default function BulletinsView({
       }
     }
     await pdfHook.run(selectedId);
+  };
+
+  const handleDownloadMonthlyPdf = async () => {
+    if (!selectedMonthlyId) return;
+    await pdfHook.runMonthly(selectedMonthlyId);
+  };
+
+  const handleDownloadMonthlyBatch = async (generationId: number | null) => {
+    if (generationId == null) return;
+    await pdfHook.runMonthlyMany(generationId);
   };
 
   const handleDownloadBatch = async (ids: number[] = selectedBatchIds) => {
@@ -1328,6 +1896,16 @@ export default function BulletinsView({
     }
   };
 
+  const clearHistorySelection = () => {
+    setSelectedId(null);
+    setSelectedMonthlyId(null);
+    setMonthlyDetail(null);
+    setMonthlyDetailLoading(false);
+    setMonthlyDetailError(null);
+    monthlyDetailRequestRef.current += 1;
+    detailHook.reset();
+  };
+
   const renderedItems = canList
     ? (isTeacher
       ? listHook.items.filter((item) => teacherClassIds.includes(item.classId) && visibleStudentIds.has(item.studentId))
@@ -1335,7 +1913,11 @@ export default function BulletinsView({
         ? listHook.items.filter((item) => visibleStudentIds.has(item.studentId))
         : listHook.items)
     : parentKnownItems;
-  const total = canList ? listHook.total : parentKnownItems.length;
+  const classicHistoryTotal = canList ? listHook.total : parentKnownItems.length;
+  const total = canList
+    ? (historyTypeFilter !== 'monthly' ? listHook.total : 0)
+    + (historyTypeFilter !== 'classic' && canAccessMonthlyHistory ? monthlyHistoryTotal : 0)
+    : parentKnownItems.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const automaticGenerationUnavailableReason = canGenerate
     ? automaticIssuanceMode === null
@@ -1372,10 +1954,11 @@ export default function BulletinsView({
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 className="text-2xl font-bold text-slate-800">Bulletins scolaires</h2>
-          <p className="text-sm text-slate-500">Liste, detail et telechargement PDF via APIs backend existantes.</p>
+          <p className="text-sm text-slate-500">Bulletins classiques et mensuels.</p>
         </div>
         <div className="flex items-center gap-2">
-          <button
+          {selectedMonthlyId == null && historyTypeFilter !== 'monthly' && (
+            <button
             type="button"
             onClick={() => handleDownloadBatch()}
             disabled={pdfHook.batchLoading || selectedBatchIds.length === 0}
@@ -1383,7 +1966,21 @@ export default function BulletinsView({
           >
             {pdfHook.batchLoading && <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
             {pdfHook.batchLoading ? 'Téléchargement en cours…' : `Telecharger la selection (${selectedBatchIds.length})`}
-          </button>
+            </button>
+          )}
+          {selectedMonthlyId != null
+            && monthlyDetail?.generationId != null
+            && monthlyDetail.calculationParametersSnapshot.generationMode === 'class' && (
+              <button
+                type="button"
+                onClick={() => handleDownloadMonthlyBatch(monthlyDetail.generationId)}
+                disabled={pdfHook.batchLoading}
+                className="inline-flex items-center gap-2 text-xs px-3 py-2 rounded-xl border border-indigo-200 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50"
+              >
+                {pdfHook.batchLoading && <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                {pdfHook.batchLoading ? 'Téléchargement en cours…' : 'Télécharger les bulletins de la classe'}
+              </button>
+            )}
           <div className="flex items-center gap-2 text-xs text-emerald-700 bg-emerald-50 border border-emerald-100 px-3 py-2 rounded-xl">
             <ShieldCheck className="h-4 w-4" />
             <span>Securise par role et ownership</span>
@@ -1398,10 +1995,12 @@ export default function BulletinsView({
         classesList={generateClasses}
         studentsList={generateStudents}
         termOptions={termOptions}
+        monthOptions={generateMonthOptions}
         generateSchoolId={generateSchoolId}
         generateClassId={generateClassId}
         generateStudentId={generateStudentId}
         generateTermId={generateTermId}
+        generateMonthId={generateMonthId}
         lookupIdInput={lookupIdInput}
         isGenerateLoading={generateHook.loading}
         hasSelectedBulletinEvaluations={
@@ -1421,6 +2020,22 @@ export default function BulletinsView({
           && pendingClassGenerationScopes[`${Number(generateClassId)}:${Number(generateTermId)}`] === true
         }
         compositionValidationMessage={compositionValidationMessage}
+        monthlySelectionMessage={monthlySelectionMessage}
+        canGenerateMonthlyClass={
+          Boolean(generateClassId)
+          && Boolean(generateTermId)
+          && generateStudents.some((student) => String(student.classId) === generateClassId)
+        }
+        isResumingMonthlyIndividual={
+          Boolean(generateStudentId)
+          && generateHook.hasPendingMonthlyGeneration(
+            monthlyGenerationScope('individual', Number(generateStudentId)),
+          )
+        }
+        isResumingMonthlyGeneration={
+          Boolean(monthlyGenerationScope('class'))
+          && generateHook.hasPendingMonthlyGeneration(monthlyGenerationScope('class'))
+        }
         studentsLoadState={studentsLoadState}
         studentLoadError={studentLoadError}
         classesLoadState={classesLoadState}
@@ -1439,7 +2054,10 @@ export default function BulletinsView({
         }}
         onGenerateStudentChange={setGenerateStudentId}
         onGenerateTermChange={setGenerateTermId}
+        onGenerateMonthChange={setGenerateMonthId}
         onGenerateClassSubmit={() => handleGenerateClassSubmit()}
+        onGenerateMonthlySubmit={() => handleGenerateMonthlySubmit()}
+        onGenerateMonthlyClassSubmit={() => handleGenerateMonthlyClassSubmit()}
         onLookupIdInputChange={setLookupIdInput}
         onGenerateSubmit={handleGenerateSubmit}
         onParentLookupSubmit={handleParentLookupSubmit}
@@ -1456,24 +2074,73 @@ export default function BulletinsView({
           Chargement des évaluations et des notes…
         </p>
       )}
-      {canGenerate && generationDataLoadState === 'ready' && generateEvaluations.length > 0 && (
+      {canGenerate
+        && (generationDataLoadState === 'ready' || monthlySelectedEvaluationIds.length > 0)
+        && (generateEvaluations.length > 0 || monthlySelectedEvaluationIds.length > 0)
+        && (
         <section className="bg-white border border-slate-100 rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-700">Evaluations a prendre en compte</h3>
-              <p className="text-xs text-slate-500">La validation s applique a toute la classe selectionnee.</p>
+              <p className="text-xs text-slate-500">La validation classique et la sélection mensuelle sont indépendantes.</p>
             </div>
-            <label className="flex items-center gap-2 text-xs font-semibold text-indigo-700">
+            <div className="flex flex-wrap items-center justify-end gap-3">
+              <label className="text-xs text-slate-600">
+                Type d’évaluation
+                <select
+                  aria-label="Filtrer les évaluations par type"
+                  value={evaluationTypeFilter}
+                  onChange={(event) => setEvaluationTypeFilter(event.target.value as MonthlyEvaluationTypeFilter)}
+                  className="ml-2 rounded-lg border border-slate-200 px-2 py-1"
+                >
+                  <option value="all">Tous les types</option>
+                  <option value="evaluation_mensuelle">Évaluations mensuelles</option>
+                  <option value="devoir">Devoirs</option>
+                  <option value="interrogation">Interrogations</option>
+                  <option value="composition">Compositions</option>
+                </select>
+              </label>
+              <label className="flex items-center gap-2 text-xs font-semibold text-indigo-700">
               <input
                 ref={allEvaluationsCheckboxRef}
                 type="checkbox"
-                checked={selectedEvaluationCount === generateEvaluations.length}
+                checked={displayedEvaluations.length > 0 && selectedEvaluationCount === displayedEvaluations.length}
                 disabled={validationBusyId != null}
-                onChange={() => setEvaluationsValidation(generateEvaluations, selectedEvaluationCount !== generateEvaluations.length)}
+                onChange={() => setEvaluationsValidation(displayedEvaluations, selectedEvaluationCount !== displayedEvaluations.length)}
               />
               Toutes les evaluations
-            </label>
+              </label>
+            </div>
           </div>
+          {monthlySelectedEvaluationIds.length > 0 && (
+            <div className="rounded-xl border border-violet-100 bg-violet-50 p-3" aria-label="Évaluations sélectionnées pour le bulletin mensuel">
+              <p className="text-xs font-semibold text-violet-800">
+                Sélection mensuelle ({monthlySelectedEvaluationIds.length}) — visible même si un filtre masque une évaluation
+              </p>
+              <ul className="mt-2 flex flex-wrap gap-2">
+                {monthlySelectedEvaluationIds.map((id) => {
+                  const evaluation = evaluationsList.find((item) => item.id === id);
+                  return (
+                    <li key={id} className="inline-flex items-center gap-2 rounded-lg bg-white px-2 py-1 text-xs text-slate-700">
+                      <span>
+                        {evaluation
+                          ? `${evaluation.title || 'Évaluation sans titre'} · ${evaluation.date}`
+                          : `Évaluation ${id} indisponible`}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Retirer l’évaluation ${id} de la sélection mensuelle`}
+                        onClick={() => toggleMonthlyEvaluationSelection(id)}
+                        className="font-bold text-violet-700"
+                      >
+                        ×
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
           <div className="space-y-2">
             {evaluationGroups.map(({ subject, evaluations }) => {
               const selectedCount = evaluations.filter(isEvaluationValidated).length;
@@ -1518,26 +2185,40 @@ export default function BulletinsView({
                       <div className="flex flex-wrap gap-2 px-1">
                         {evaluations.map((evaluation) => {
                           const validated = isEvaluationValidated(evaluation);
+                          const monthlySelected = monthlySelectedIdSet.has(evaluation.id);
                           const missing = missingGradeCount(evaluation);
                           const gradeCount = gradesList.filter((grade) => grade.evaluationId === evaluation.id).length;
                           const classStudentCount = generateStudents.filter((student) => student.classId === evaluation.classId).length;
                           return (
-                            <label key={evaluation.id} className="flex min-w-[14rem] flex-1 cursor-pointer items-start gap-3 rounded-lg border border-slate-100 p-2">
-                              <input
-                                type="checkbox"
-                                checked={validated}
-                                disabled={validationBusyId != null}
-                                onChange={() => handleToggleEvaluation(evaluation)}
-                                className="mt-1"
-                              />
-                              <span className="min-w-0 text-sm text-slate-700">
-                                <span className="block font-semibold">{evaluation.title || 'Evaluation sans titre'}</span>
-                                <span className="block text-xs text-slate-500">{evaluation.date} · Coef. {evaluation.coefficient}</span>
-                                <span className={`block text-xs ${missing > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
-                                  {gradeCount}/{classStudentCount} notes{missing > 0 ? ` · ${missing} manquante(s)` : ''}
+                            <div key={evaluation.id} className="flex min-w-[14rem] flex-1 items-start gap-3 rounded-lg border border-slate-100 p-2">
+                              <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-3">
+                                <input
+                                  type="checkbox"
+                                  checked={validated}
+                                  disabled={validationBusyId != null}
+                                  onChange={() => handleToggleEvaluation(evaluation)}
+                                  aria-label={`Validation classique : ${evaluation.title || 'Évaluation sans titre'}`}
+                                  className="mt-1"
+                                />
+                                <span className="min-w-0 text-sm text-slate-700">
+                                  <span className="block font-semibold">{evaluation.title || 'Evaluation sans titre'}</span>
+                                  <span className="block text-xs text-slate-500">{evaluation.date} · Coef. {evaluation.coefficient}</span>
+                                  <span className={`block text-xs ${missing > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                                    {gradeCount}/{classStudentCount} notes{missing > 0 ? ` · ${missing} manquante(s)` : ''}
+                                  </span>
                                 </span>
-                              </span>
-                            </label>
+                              </label>
+                              <label className="flex shrink-0 cursor-pointer items-center gap-1 text-[11px] font-medium text-violet-700">
+                                <input
+                                  type="checkbox"
+                                  checked={monthlySelected}
+                                  disabled={!monthlySelectionContextKey}
+                                  onChange={() => toggleMonthlyEvaluationSelection(evaluation.id)}
+                                  aria-label={`Sélection mensuelle : ${evaluation.title || 'Évaluation sans titre'}`}
+                                />
+                                Mensuel
+                              </label>
+                            </div>
                           );
                         })}
                       </div>
@@ -1556,7 +2237,7 @@ export default function BulletinsView({
         </p>
       )}
 
-      {lastGeneratedClassSummary.length > 0 && (
+      {historyTypeFilter !== 'monthly' && lastGeneratedClassSummary.length > 0 && (
         <section className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 space-y-2">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-sm font-semibold text-emerald-800">
@@ -1595,26 +2276,56 @@ export default function BulletinsView({
           loading={listHook.loading}
           error={listHook.error}
           items={renderedItems}
-          total={total}
+          monthlyItems={monthlyHistoryItems}
+          monthlyLoading={monthlyHistoryLoading}
+          monthlyError={monthlyHistoryError}
+          monthlyTotal={monthlyHistoryTotal}
+          total={classicHistoryTotal}
           page={page}
-          totalPages={totalPages}
           selectedId={selectedId}
+          selectedMonthlyId={selectedMonthlyId}
+          canAccessMonthlyHistory={canAccessMonthlyHistory}
           visibleClasses={visibleClasses}
           visibleStudents={visibleStudents}
           termOptions={termOptions}
+          historyTypeFilter={historyTypeFilter}
+          historySchoolYearId={historySchoolYearId}
+          historyAcademicYearOptions={historyAcademicYearOptions}
+          historyPeriodMonth={historyPeriodMonth}
           filters={filters}
           onRefresh={() => {
             setLastGeneratedClassSummary([]);
             setLastGeneratedClassIds([]);
             listHook.refresh();
+            setMonthlyHistoryRefreshKey((current) => current + 1);
           }}
           onSelect={loadDetailAndMaybeCache}
+          onSelectMonthly={loadMonthlyDetail}
+          onHistoryTypeChange={(value) => {
+            setHistoryTypeFilter(value);
+            clearHistorySelection();
+            setPage(1);
+          }}
+          onHistorySchoolYearChange={(value) => {
+            setHistorySchoolYearId(value);
+            clearHistorySelection();
+            setPage(1);
+          }}
+          onHistoryPeriodMonthChange={(value) => {
+            setHistoryPeriodMonth(value);
+            clearHistorySelection();
+            setPage(1);
+          }}
           onPrevPage={() => setPage((prev) => Math.max(1, prev - 1))}
           onNextPage={() => setPage((prev) => Math.min(totalPages, prev + 1))}
           onResetFilters={() => {
             setLastGeneratedClassSummary([]);
             setLastGeneratedClassIds([]);
             setFilters({});
+            setHistoryTypeFilter('all');
+            setHistorySchoolYearId('');
+            setHistoryPeriodMonth('');
+            clearHistorySelection();
             setPage(1);
           }}
           onFilterClassChange={(value) => {
@@ -1655,14 +2366,20 @@ export default function BulletinsView({
 
         <BulletinDetailView
           detail={detailHook.detail}
+          monthlyDetail={monthlyDetail}
           loading={detailHook.loading}
+          monthlyLoading={monthlyDetailLoading}
           error={detailHook.error || pdfHook.error}
+          monthlyError={monthlyDetailError || pdfHook.monthlyError}
           selectedId={selectedId}
+          selectedMonthlyId={selectedMonthlyId}
           liveNotes={liveNotesForDetail}
           subjectBreakdown={subjectBreakdownForDetail}
           classTeacherName={classTeacherNameForDetail}
           pdfLoading={selectedId != null && pdfHook.isDownloading(selectedId)}
           onDownloadPdf={handleDownloadPdf}
+          monthlyPdfLoading={pdfHook.monthlyLoading}
+          onDownloadMonthlyPdf={handleDownloadMonthlyPdf}
         />
       </div>
     </div>

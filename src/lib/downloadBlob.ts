@@ -8,6 +8,14 @@ export async function assertOfficialPdfBlob(blob: Blob): Promise<void> {
   }
 }
 
+export async function assertPdfBlob(blob: Blob): Promise<void> {
+  const mediaType = blob.type.split(';', 1)[0].trim().toLowerCase();
+  const signature = await blob.slice(0, 5).text();
+  if (mediaType !== 'application/pdf' || signature !== '%PDF-') {
+    throw new Error('Le serveur n’a pas renvoyé un document PDF.');
+  }
+}
+
 export function downloadBlob(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');

@@ -3,65 +3,105 @@ import { calculateFinalSubjectAverage } from '../../lib/bulletinService';
 import { Download, Eye, LoaderCircle } from 'lucide-react';
 import { getTeacherDisplayName, type BulletinDetail as BulletinDetailType } from '../../types.ts';
 import { getGradeBadgeClass, getGradeBand } from '../../lib/gradeColor';
+import type { MonthlyBulletinDetail } from '../../lib/api.ts';
 
 interface BulletinDetailProps {
   detail: BulletinDetailType | null;
+  monthlyDetail: MonthlyBulletinDetail | null;
   loading: boolean;
+  monthlyLoading: boolean;
   error: string | null;
+  monthlyError: string | null;
   selectedId: number | null;
+  selectedMonthlyId: string | null;
   liveNotes: Array<{ id: string; subject: string; title: string; score: string; maxScore: number | null; date: string | null }>;
   subjectBreakdown?: Record<string, { interrogation: number | null; devoir: number | null; composition: number | null; average: number | null; classAverage: number | null }>;
   classTeacherName?: string | null;
   pdfLoading: boolean;
   onDownloadPdf: () => void;
+  monthlyPdfLoading?: boolean;
+  onDownloadMonthlyPdf: () => void;
 }
 
 const formatValue = (value: number | null): string => value == null ? '—' : value.toFixed(2);
 
 export default function BulletinDetail({
   detail,
+  monthlyDetail,
   loading,
+  monthlyLoading,
   error,
+  monthlyError,
   selectedId,
+  selectedMonthlyId,
   liveNotes,
   subjectBreakdown = {},
   classTeacherName,
   pdfLoading,
   onDownloadPdf,
+  monthlyPdfLoading = false,
+  onDownloadMonthlyPdf,
 }: BulletinDetailProps) {
+  const isMonthlySelected = selectedMonthlyId != null;
   return (
     <section className="bg-white border border-slate-100 rounded-2xl p-4 space-y-3 min-h-[420px]">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-semibold text-slate-800">Page detail bulletin</h3>
-        <button
-          type="button"
-          disabled={!selectedId || pdfLoading}
-          onClick={onDownloadPdf}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
-        >
-          {pdfLoading
-            ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            : <Download className="h-3.5 w-3.5" aria-hidden="true" />}
-          {pdfLoading ? 'Téléchargement en cours…' : 'Telecharger PDF'}
-        </button>
+        {isMonthlySelected ? (monthlyDetail && !monthlyLoading && !monthlyError ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={monthlyPdfLoading}
+              onClick={onDownloadMonthlyPdf}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {monthlyPdfLoading
+                ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                : <Download className="h-3.5 w-3.5" aria-hidden="true" />}
+              {monthlyPdfLoading ? 'Téléchargement en cours…' : 'Télécharger le PDF'}
+            </button>
+          </div>
+        ) : null) : (
+          <button
+            type="button"
+            disabled={!selectedId || pdfLoading}
+            onClick={onDownloadPdf}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
+          >
+            {pdfLoading
+              ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              : <Download className="h-3.5 w-3.5" aria-hidden="true" />}
+            {pdfLoading ? 'Téléchargement en cours…' : 'Télécharger le PDF'}
+          </button>
+        )}
       </div>
 
-      {loading && (
+      {(isMonthlySelected ? monthlyLoading : loading) && (
         <div className="text-sm text-slate-500 py-6 text-center">Chargement du detail...</div>
       )}
 
-      {!loading && error && (
-        <div className="text-sm text-rose-600 bg-rose-50 border border-rose-100 rounded-xl p-3">{error}</div>
+      {!(isMonthlySelected ? monthlyLoading : loading) && (isMonthlySelected ? monthlyError : error) && (
+        <div className="text-sm text-rose-600 bg-rose-50 border border-rose-100 rounded-xl p-3">
+          {isMonthlySelected ? monthlyError : error}
+        </div>
       )}
 
-      {!loading && !error && !detail && (
+      {isMonthlySelected
+        && !monthlyLoading
+        && !monthlyError
+        && monthlyDetail
+        && (
+          <MonthlyBulletinSnapshot detail={monthlyDetail} />
+        )}
+
+      {!isMonthlySelected && !loading && !error && !detail && (
         <div className="text-sm text-slate-500 bg-slate-50 border border-slate-100 rounded-xl p-6 text-center flex flex-col items-center gap-2">
           <Eye className="h-4.5 w-4.5 text-slate-400" />
           Selectionnez un bulletin pour afficher son detail.
         </div>
       )}
 
-      {!loading && !error && detail && (
+      {!isMonthlySelected && !loading && !error && detail && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
@@ -213,5 +253,94 @@ export default function BulletinDetail({
         </div>
       )}
     </section>
+  );
+}
+
+function MonthlyBulletinSnapshot({ detail }: { detail: MonthlyBulletinDetail }) {
+  const monthLabel = new Date(`${detail.periodMonth}T00:00:00Z`).toLocaleDateString('fr-FR', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+  const format = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
+    ? value.toFixed(2)
+    : '—';
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-violet-100 bg-violet-50 p-3">
+        <p className="text-xs font-semibold uppercase tracking-wide text-violet-700">Bulletin mensuel · {monthLabel}</p>
+        <p className="mt-1 text-sm font-semibold text-slate-800">{detail.studentName} · {detail.className}</p>
+        <p className="text-xs text-slate-600">{detail.schoolYearName} · {detail.termName}</p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 text-xs">
+        <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+          <p className="text-slate-500">Moyenne générale</p>
+          <p className="font-semibold text-slate-800">{format(detail.average)}</p>
+        </div>
+        <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+          <p className="text-slate-500">Rang</p>
+          <p className="font-semibold text-slate-800">{detail.rank ?? '—'}</p>
+        </div>
+        <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+          <p className="text-slate-500">Moyenne de classe</p>
+          <p className="font-semibold text-slate-800">{format(detail.classAverage)}</p>
+        </div>
+        <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+          <p className="text-slate-500">Absences / retards injustifiés</p>
+          <p className="font-semibold text-slate-800">
+            {detail.unjustifiedAbsencesCount} / {detail.unjustifiedLateArrivalMinutes} min
+          </p>
+        </div>
+      </div>
+
+      <div className="overflow-x-auto rounded-xl border border-slate-100">
+        <table className="w-full text-xs">
+          <thead className="bg-slate-50 text-slate-600">
+            <tr>
+              <th className="px-3 py-2 text-left">Matière</th>
+              <th className="px-3 py-2 text-right">Interrogation</th>
+              <th className="px-3 py-2 text-right">Devoir</th>
+              <th className="px-3 py-2 text-right">Évaluation mensuelle</th>
+              <th className="px-3 py-2 text-right">Moyenne</th>
+              <th className="px-3 py-2 text-right">Coef.</th>
+            </tr>
+          </thead>
+          <tbody>
+            {detail.subjectResultsSnapshot.map((result, index) => (
+              <tr key={`${String(result.subject ?? 'matiere')}-${index}`} className="border-t border-slate-100">
+                <td className="px-3 py-2">{typeof result.subject === 'string' ? result.subject : '—'}</td>
+                <td className="px-3 py-2 text-right">{format(result.interrogation)}</td>
+                <td className="px-3 py-2 text-right">{format(result.devoir)}</td>
+                <td className="px-3 py-2 text-right">{format(result.evaluationMensuelle)}</td>
+                <td className="px-3 py-2 text-right font-semibold">{format(result.average)}</td>
+                <td className="px-3 py-2 text-right">{format(result.coefficient)}</td>
+              </tr>
+            ))}
+            {detail.subjectResultsSnapshot.length === 0 && (
+              <tr><td colSpan={6} className="px-3 py-3 text-slate-500">Aucune matière enregistrée dans le snapshot.</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="overflow-x-auto rounded-xl border border-slate-100">
+        <div className="border-b border-slate-100 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">
+          Évaluations enregistrées
+        </div>
+        <ul className="divide-y divide-slate-100">
+          {detail.evaluationSelectionSnapshot.map((evaluation, index) => (
+            <li key={`${String(evaluation.evaluationId ?? index)}`} className="px-3 py-2 text-xs">
+              <span className="font-medium text-slate-800">{String(evaluation.title ?? 'Évaluation')}</span>
+              <span className="text-slate-500"> · {String(evaluation.subject ?? '—')} · {String(evaluation.date ?? '—')}</span>
+            </li>
+          ))}
+          {detail.evaluationSelectionSnapshot.length === 0 && (
+            <li className="px-3 py-3 text-xs text-slate-500">Aucune évaluation enregistrée dans le snapshot.</li>
+          )}
+        </ul>
+      </div>
+    </div>
   );
 }

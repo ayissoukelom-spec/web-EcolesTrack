@@ -489,6 +489,9 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}): Pro
     const error = new Error(errBody.error || `HTTP error! status: ${response.status}`);
     (error as any).status = response.status;
     if (typeof errBody.code === 'string') (error as any).code = errBody.code;
+    if (Number.isSafeInteger(errBody.generationId) && errBody.generationId > 0) {
+      (error as any).generationId = errBody.generationId;
+    }
     if (typeof errBody.schoolId === 'number') (error as any).schoolId = errBody.schoolId;
     if (Array.isArray(errBody.candidates)) (error as any).candidates = errBody.candidates;
     if (errBody.gpsDiagnostic
@@ -745,6 +748,83 @@ export async function generateBulletinClass(
       ...(idempotencyKey ? { idempotencyKey } : {}),
     }),
   });
+}
+
+export interface MonthlyBulletinListItem {
+  id: string;
+  schoolId: number;
+  studentId: number;
+  studentName: string;
+  classId: number;
+  className: string;
+  schoolYearId: number;
+  schoolYearName: string;
+  termId: number | null;
+  termName: string | null;
+  periodMonth: string;
+  average: number | null;
+  rank: number | null;
+  generatedAt: string;
+  createdAt: string;
+}
+
+export interface MonthlyBulletinDetail extends MonthlyBulletinListItem {
+  classHighestAverage: number | null;
+  classLowestAverage: number | null;
+  classAverage: number | null;
+  totalPoints: number;
+  totalCoefficients: number;
+  unjustifiedAbsencesCount: number;
+  unjustifiedLateArrivalMinutes: number;
+  appreciation: string | null;
+  evaluationSelectionSnapshot: Array<Record<string, unknown>>;
+  subjectResultsSnapshot: Array<Record<string, unknown>>;
+  calculationParametersSnapshot: Record<string, unknown>;
+  generationId: number | null;
+}
+
+export interface MonthlyBulletinGenerationInput {
+  termId: number;
+  month: number;
+  year: number;
+  selectedEvaluationIds: number[];
+  studentId?: number;
+  classId?: number;
+  generationId?: number;
+}
+
+export interface MonthlyBulletinGenerationResult {
+  generationId: number;
+  generationType: 'monthly';
+  status: 'completed' | 'incomplete' | 'failed';
+  expectedCount: number;
+  completedCount: number;
+  bulletins: Array<{ id: string; studentId: number }>;
+  failedBulletins: Array<{ studentId: number; message: string }>;
+}
+
+export async function generateMonthlyBulletin(
+  mode: 'individual' | 'class',
+  input: MonthlyBulletinGenerationInput,
+): Promise<MonthlyBulletinGenerationResult> {
+  const endpoint = mode === 'class'
+    ? '/api/bulletins/generate-monthly-class'
+    : '/api/bulletins/generate-monthly';
+  return apiFetch(endpoint, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function downloadMonthlyBulletinPdf(id: string): Promise<Blob> {
+  return apiFetchBlob(`/api/monthly-bulletins/${encodeURIComponent(id)}/pdf`);
+}
+
+export async function downloadMonthlyBulletinsPdfBatch(generationId: number): Promise<Blob> {
+  if (!Number.isSafeInteger(generationId) || generationId <= 0) {
+    throw new Error('Identifiant de génération mensuelle invalide.');
+  }
+  return apiFetchBlob(`/api/monthly-bulletins/pdf/batch?generationId=${generationId}`);
 }
 
 export async function downloadBulletinPdf(id: number): Promise<Blob> {

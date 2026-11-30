@@ -10,10 +10,12 @@ interface BulletinActionsProps {
   classesList: Class[];
   studentsList: Student[];
   termOptions: BulletinTermOption[];
+  monthOptions: Array<{ value: string; label: string }>;
   generateSchoolId: string;
   generateClassId: string;
   generateStudentId: string;
   generateTermId: string;
+  generateMonthId: string;
   lookupIdInput: string;
   isGenerateLoading: boolean;
   hasSelectedBulletinEvaluations: boolean;
@@ -23,6 +25,10 @@ interface BulletinActionsProps {
   generateClassStudentsCount: number;
   isResumingClassGeneration: boolean;
   compositionValidationMessage: string | null;
+  monthlySelectionMessage: string | null;
+  canGenerateMonthlyClass: boolean;
+  isResumingMonthlyIndividual: boolean;
+  isResumingMonthlyGeneration: boolean;
   studentsLoadState: 'loading' | 'ready' | 'error';
   studentLoadError: string | null;
   classesLoadState: 'loading' | 'ready' | 'error';
@@ -33,7 +39,10 @@ interface BulletinActionsProps {
   onGenerateClassChange: (value: string) => void;
   onGenerateStudentChange: (value: string) => void;
   onGenerateTermChange: (value: string) => void;
+  onGenerateMonthChange: (value: string) => void;
   onGenerateClassSubmit: () => void;
+  onGenerateMonthlySubmit: () => void;
+  onGenerateMonthlyClassSubmit: () => void;
   onLookupIdInputChange: (value: string) => void;
   onGenerateSubmit: (e: React.FormEvent) => void;
   onParentLookupSubmit: (e: React.FormEvent) => void;
@@ -47,10 +56,12 @@ export default function BulletinActions({
   classesList,
   studentsList,
   termOptions,
+  monthOptions,
   generateSchoolId,
   generateClassId,
   generateStudentId,
   generateTermId,
+  generateMonthId,
   lookupIdInput,
   isGenerateLoading,
   hasSelectedBulletinEvaluations,
@@ -60,6 +71,10 @@ export default function BulletinActions({
   generateClassStudentsCount,
   isResumingClassGeneration,
   compositionValidationMessage,
+  monthlySelectionMessage,
+  canGenerateMonthlyClass,
+  isResumingMonthlyIndividual,
+  isResumingMonthlyGeneration,
   studentsLoadState,
   studentLoadError,
   classesLoadState,
@@ -70,7 +85,10 @@ export default function BulletinActions({
   onGenerateClassChange,
   onGenerateStudentChange,
   onGenerateTermChange,
+  onGenerateMonthChange,
   onGenerateClassSubmit,
+  onGenerateMonthlySubmit,
+  onGenerateMonthlyClassSubmit,
   onLookupIdInputChange,
   onGenerateSubmit,
   onParentLookupSubmit,
@@ -85,7 +103,7 @@ export default function BulletinActions({
             Generation de bulletin (admin)
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-7 gap-3">
             <div>
               <label className="mb-1 block text-xs font-semibold uppercase tracking-wider text-slate-500">
                 Ecole
@@ -185,6 +203,23 @@ export default function BulletinActions({
               </select>
             </div>
 
+            <div>
+              <label className="mb-1 block text-xs font-semibold uppercase tracking-wider text-slate-500" htmlFor="bulletin-generation-month">
+                Mois
+              </label>
+              <select
+                id="bulletin-generation-month"
+                value={generateMonthId}
+                onChange={(e) => onGenerateMonthChange(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm bg-white"
+              >
+                <option value="">Tous les mois</option>
+                {monthOptions.map((month) => (
+                  <option key={month.value} value={month.value}>{month.label}</option>
+                ))}
+              </select>
+            </div>
+
             <button
               type="submit"
               disabled={isGenerateLoading || generationDataLoadState !== 'ready' || !hasSelectedBulletinEvaluations || !!compositionValidationMessage}
@@ -205,6 +240,32 @@ export default function BulletinActions({
                   ? 'Reprendre la génération incomplète'
                   : `Générer la classe (${generateClassStudentsCount})`}
             </button>
+
+            <button
+              type="button"
+              disabled={isGenerateLoading || generationDataLoadState !== 'ready' || !generateStudentId || !!monthlySelectionMessage}
+              onClick={onGenerateMonthlySubmit}
+              className="rounded-xl px-4 py-2 bg-violet-600 text-white font-semibold text-sm hover:bg-violet-700 disabled:opacity-60"
+            >
+              {isGenerateLoading
+                ? 'Génération mensuelle…'
+                : isResumingMonthlyIndividual
+                  ? 'Reprendre le bulletin mensuel'
+                  : 'Générer le bulletin mensuel'}
+            </button>
+
+            <button
+              type="button"
+              disabled={isGenerateLoading || generationDataLoadState !== 'ready' || !canGenerateMonthlyClass || !!monthlySelectionMessage}
+              onClick={onGenerateMonthlyClassSubmit}
+              className="rounded-xl px-4 py-2 border border-violet-200 text-violet-700 bg-violet-50 font-semibold text-sm hover:bg-violet-100 disabled:opacity-60"
+            >
+              {isGenerateLoading
+                ? 'Génération mensuelle…'
+                : isResumingMonthlyGeneration
+                  ? 'Reprendre la génération mensuelle'
+                  : 'Générer les bulletins mensuels'}
+            </button>
           </div>
 
           {generationDataLoadState === 'error' && (
@@ -213,6 +274,7 @@ export default function BulletinActions({
             </p>
           )}
           {compositionValidationMessage && <p role="alert" className="text-xs text-rose-600">{compositionValidationMessage}</p>}
+          {monthlySelectionMessage && <p role="status" className="text-xs text-violet-700">{monthlySelectionMessage}</p>}
           {generateError && <p className="text-xs text-rose-600">{generateError}</p>}
           {generateSuccess && <p className="text-xs text-emerald-600">{generateSuccess}</p>}
         </form>
