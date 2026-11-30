@@ -297,6 +297,40 @@ function mapOfficialIssuanceRow(row: {
   };
 }
 
+export interface OfficialBulletinSafeErrorDiagnostics {
+  readonly errorCode: string | null;
+  readonly exceptionCategory: string;
+  readonly sqlState: string | null;
+  readonly diagnosticId: string | null;
+  readonly systemError: {
+    readonly systemCode: string;
+    readonly syscall?: string;
+  } | null;
+  readonly storageError: {
+    readonly serviceErrorName?: string;
+    readonly serviceHttpStatus?: number;
+  } | null;
+  readonly cause: Record<string, string> | null;
+  readonly sqlContext: Array<{ function: string; line: number }>;
+}
+
+export function getSafeOfficialBulletinErrorDiagnostics(
+  error: unknown,
+): OfficialBulletinSafeErrorDiagnostics {
+  const sqlState = getSafeOfficialBulletinSqlState(error);
+  const diagnosticId = getSafeOfficialBulletinDiagnosticId(error, sqlState);
+  return {
+    errorCode: getSafeOfficialBulletinErrorCode(error),
+    exceptionCategory: getSafeOfficialBulletinErrorCategory(error),
+    sqlState,
+    diagnosticId,
+    systemError: getSafeOfficialBulletinSystemError(error),
+    storageError: getSafeOfficialBulletinStorageError(error),
+    cause: getSafeOfficialBulletinCause(error, sqlState, diagnosticId),
+    sqlContext: getSafeOfficialBulletinSqlContext(error),
+  };
+}
+
 export function createPostgresOfficialBulletinIssuanceRegistry():
   OfficialBulletinIssuanceRegistry {
   const executeRow = (result: unknown): unknown => {
@@ -707,6 +741,10 @@ export interface OfficialBulletinSecureIssuanceOrchestrator {
   ): Promise<OfficialBulletinSecureIssuanceResult>;
   issueAutomatically(
     input: OfficialBulletinSecureAutomaticIssuanceInput,
+    onDiagnosticStage?: (
+      stage: OfficialBulletinIssuanceDiagnosticStage,
+      substage?: string,
+    ) => void,
   ): Promise<OfficialBulletinSecureAutomaticIssuanceResult>;
 }
 
@@ -2650,7 +2688,7 @@ type OfficialBulletinRouteDiagnosticPhase =
   | 'preparation_abandon'
   | 'official_pdf_download';
 
-type OfficialBulletinIssuanceDiagnosticStage =
+export type OfficialBulletinIssuanceDiagnosticStage =
   | 'route_preconditions'
   | 'authorization'
   | 'source_bulletin_read'
@@ -2660,6 +2698,8 @@ type OfficialBulletinIssuanceDiagnosticStage =
   | 'preparation_recovery'
   | 'preparation_reservation_assertion'
   | 'preparation_reservation'
+  | 'automatic_operation_assertion'
+  | 'automatic_operation_reservation'
   | 'render_resource_archive'
   | 'snapshot_signature'
   | 'version_preparation'
@@ -2670,7 +2710,9 @@ type OfficialBulletinIssuanceDiagnosticStage =
   | 'pdf_archive'
   | 'finalization';
 
-type OfficialBulletinIssuanceDiagnosticSubstage =
+export type OfficialBulletinIssuanceDiagnosticSubstage =
+  | 'render_standard_font_preflight'
+  | 'render_descriptor_validation'
   | 'render_font_probe_create'
   | 'render_fontkit_register'
   | 'render_font_file_read'
@@ -2700,6 +2742,8 @@ type OfficialBulletinIssuanceDiagnosticSubstage =
   | 'render_bundle_deserialize';
 
 const OFFICIAL_BULLETIN_DIAGNOSTIC_SUBSTAGES: ReadonlySet<string> = new Set([
+    'render_standard_font_preflight',
+    'render_descriptor_validation',
     'render_font_probe_create',
     'render_fontkit_register',
     'render_font_file_read',
@@ -2796,6 +2840,16 @@ const OFFICIAL_BULLETIN_SYSTEM_ERROR_CODES = new Set([
   'ETXTBSY',
   'EINVAL',
   'ENAMETOOLONG',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
 ]);
 
 const OFFICIAL_BULLETIN_SYSTEM_SYSCALLS = new Set([
@@ -2811,6 +2865,9 @@ const OFFICIAL_BULLETIN_SYSTEM_SYSCALLS = new Set([
   'fsync',
   'copyfile',
   'unlink',
+  'connect',
+  'lookup',
+  'getaddrinfo',
 ]);
 
 function getSafeOfficialBulletinSystemError(error: unknown): {
@@ -2899,8 +2956,73 @@ const OFFICIAL_BULLETIN_SQL_DIAGNOSTICS = new Map<string, string>([
 const OFFICIAL_BULLETIN_RENDER_DIAGNOSTIC_CODES = new Map<string, string>([
   ['OFFICIAL_BULLETIN_RENDER_FONTKIT_UNAVAILABLE', 'render_fontkit_unavailable'],
   ['OFFICIAL_BULLETIN_RENDER_FONT_RESOURCES_UNAVAILABLE', 'render_font_resources_unavailable'],
+  ['OFFICIAL_BULLETIN_RENDER_FONT_DESCRIPTOR_INVALID', 'render_font_descriptor_invalid'],
+  ['OFFICIAL_BULLETIN_RENDER_STANDARD_FONTS_UNAVAILABLE', 'render_standard_fonts_unavailable'],
   ['OFFICIAL_BULLETIN_RENDER_LOGO_UNAVAILABLE', 'render_logo_unavailable'],
 ]);
+
+const OFFICIAL_BULLETIN_GENERIC_DIAGNOSTICS = new Map<string, string>([
+  ['The authorized bulletin version returned an invalid state.', 'version_state_invalid'],
+  ['Official bulletin reservation did not return a row.', 'issuance_reservation_row_missing'],
+  ['Official bulletin resume did not return a row.', 'issuance_resume_row_missing'],
+  ['The official bulletin registry returned an invalid result.', 'registry_result_invalid'],
+  ['The official bulletin registry did not return exactly one row.', 'registry_row_count_invalid'],
+  ['The official bulletin registry returned an invalid row.', 'registry_row_invalid'],
+  ['The official bulletin registry read returned an invalid row.', 'registry_read_row_invalid'],
+  ['The official bulletin registry returned an invalid verification token envelope.', 'registry_token_envelope_invalid'],
+  ['The official bulletin registry returned an invalid signed manifest.', 'registry_signed_manifest_invalid'],
+  ['The official bulletin preparation reservation is malformed.', 'preparation_reservation_result_invalid'],
+  ['The automatic official bulletin reservation returned an invalid row.', 'automatic_reservation_row_invalid'],
+  ['The automatic official bulletin reservation returned an invalid copy kind.', 'automatic_reservation_copy_kind_invalid'],
+  ['The official bulletin version preparation result is malformed.', 'version_preparation_result_invalid'],
+]);
+
+const OFFICIAL_BULLETIN_STORAGE_ERROR_NAMES = new Set([
+  'AccessDenied',
+  'BadRequest',
+  'InternalError',
+  'InvalidAccessKeyId',
+  'InvalidRequest',
+  'NoSuchBucket',
+  'NoSuchKey',
+  'NotFound',
+  'PermanentRedirect',
+  'RequestTimeout',
+  'ServiceUnavailable',
+  'SignatureDoesNotMatch',
+  'SlowDown',
+]);
+
+function getSafeOfficialBulletinStorageError(error: unknown): {
+  readonly serviceErrorName?: string;
+  readonly serviceHttpStatus?: number;
+} | null {
+  for (const candidate of getOfficialBulletinErrorChain(error)) {
+    const name = getSafeErrorProperty(candidate, 'name');
+    const code = getSafeErrorProperty(candidate, 'code');
+    const serviceErrorName = typeof name === 'string'
+      && OFFICIAL_BULLETIN_STORAGE_ERROR_NAMES.has(name)
+      ? name
+      : typeof code === 'string' && OFFICIAL_BULLETIN_STORAGE_ERROR_NAMES.has(code)
+        ? code
+        : undefined;
+    const metadata = getSafeErrorProperty(candidate, '$metadata');
+    const status = getSafeErrorProperty(metadata, 'httpStatusCode');
+    const serviceHttpStatus = typeof status === 'number'
+      && Number.isInteger(status)
+      && status >= 400
+      && status <= 599
+      ? status
+      : undefined;
+    if (serviceErrorName || serviceHttpStatus) {
+      return {
+        ...(serviceErrorName ? { serviceErrorName } : {}),
+        ...(serviceHttpStatus ? { serviceHttpStatus } : {}),
+      };
+    }
+  }
+  return null;
+}
 
 const OFFICIAL_BULLETIN_ASSERTION_V2_NUMERIC_FIELDS = new Set([
   'v', 'userId', 'contextVersion', 'issuedAt', 'expiresAt', 'aadVersion',
@@ -2939,6 +3061,20 @@ function getSafeOfficialBulletinDiagnosticId(
     if (typeof message !== 'string') continue;
     const exactDiagnostic = OFFICIAL_BULLETIN_SQL_DIAGNOSTICS.get(message);
     if (exactDiagnostic) return exactDiagnostic;
+    const genericDiagnostic = OFFICIAL_BULLETIN_GENERIC_DIAGNOSTICS.get(message);
+    if (genericDiagnostic) return genericDiagnostic;
+    if (/^The official bulletin registry returned an invalid [A-Za-z0-9 _-]+ timestamp\.$/.test(message)) {
+      return 'registry_timestamp_invalid';
+    }
+    if (/^The official bulletin registry returned an invalid [A-Za-z0-9 _-]+\.$/.test(message)) {
+      return 'registry_field_invalid';
+    }
+    if (/^The official bulletin registry returned invalid JSON for [A-Za-z0-9 _-]+\.$/.test(message)) {
+      return 'registry_json_invalid';
+    }
+    if (/^The official bulletin [A-Za-z0-9 _-]+ is not JSON serializable\.$/.test(message)) {
+      return 'registry_value_not_serializable';
+    }
 
     const numericField = /^Official bulletin v2 assertion numeric field ([A-Za-z][A-Za-z0-9]*) is (?:invalid|out of range)$/
       .exec(message)?.[1];
@@ -4046,6 +4182,7 @@ export function createOfficialBulletinIssuanceService(
         );
       }
 
+      setDiagnosticStage('assertion_identity');
       const assertionIdentity = resolveVerifiedAssertionIdentity({
         context: input.request.user?.accessContext,
         claims: input.request.user?.accessClaims,
@@ -5602,6 +5739,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
             'The recovered snapshot is invalid or outside the requested source identity.',
           );
         }
+        setDiagnosticStage('render_resource_archive', 'render_descriptor_validation');
         renderAssets = renderAssetsForSnapshot(snapshot, renderResources);
         verificationToken = verifyVersionAndRecoverQrToken(
           context.identity,
@@ -6922,7 +7060,18 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
     },
     async issueAutomatically(
       input: OfficialBulletinSecureAutomaticIssuanceInput,
+      onDiagnosticStage?: (
+        stage: OfficialBulletinIssuanceDiagnosticStage,
+        substage?: string,
+      ) => void,
     ): Promise<OfficialBulletinSecureAutomaticIssuanceResult> {
+      const setDiagnosticStage = (
+        stage: OfficialBulletinIssuanceDiagnosticStage,
+        substage?: string,
+      ): void => {
+        onDiagnosticStage?.(stage, substage);
+      };
+      setDiagnosticStage('authorization');
       assertAuthorizedOfficialBulletinAction({
         request: input.request,
         targetSchoolId: input.targetSchoolId,
@@ -6951,6 +7100,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         );
       }
 
+      setDiagnosticStage('assertion_identity');
       const assertionIdentity = resolveVerifiedAssertionIdentity({
         context: input.request.user?.accessContext,
         claims: input.request.user?.accessClaims,
@@ -6961,6 +7111,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         academicYearId: input.academicYearId,
         termId: input.termId,
       };
+      setDiagnosticStage('history_assertion');
       const historyAssertion = buildAssertionV2(
         getAssertionKeyring(),
         assertionIdentity,
@@ -6972,6 +7123,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           termId: identity.termId,
         },
       );
+      setDiagnosticStage('history_read');
       const historyValue = await dependencies.publicationRegistry.readHistory({
         ...identity,
         assertion: historyAssertion,
@@ -7063,6 +7215,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
       const loadVersionContext = async (
         versionId: number,
       ): Promise<OfficialBulletinVersionContext> => {
+        setDiagnosticStage('version_read');
         const assertion = buildAssertionV2(
           getAssertionKeyring(),
           assertionIdentity,
@@ -7217,6 +7370,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           targetSchoolId: identity.schoolId,
           action: 'issue',
         });
+        setDiagnosticStage('source_bulletin_read');
         const source = await dependencies.dataProvider.getById(
           { id: actor.userId, role: actor.role, schoolId: identity.schoolId },
           sourceBulletinId,
@@ -7363,6 +7517,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           getSigningKeyring(),
           getQrTokenCipher(),
         );
+        setDiagnosticStage('preparation_recovery');
         const recoveryAssertion = buildAssertionV2(
           getAssertionKeyring(),
           assertionIdentity,
@@ -7437,9 +7592,12 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
             'The render-resource archive has no persisted verification proof.',
           );
         }
+        setDiagnosticStage('render_resource_archive', 'render_recovery_read');
         const recoveredArchive = await dependencies.encryptedArchive.recoverAndVerify(metadata);
         assertEncryptedArchiveRecoveryMatches(metadata, recoveredArchive);
+        setDiagnosticStage('render_resource_archive', 'render_bundle_deserialize');
         const renderResources = deserializeRenderResourceBundle(recoveredArchive.plaintext);
+        setDiagnosticStage('render_resource_archive', 'render_descriptor_validation');
         renderAssetsForSnapshot(snapshot, renderResources);
 
         snapshotAttestationFields = {
@@ -7467,7 +7625,9 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         };
       }
 
+      setDiagnosticStage('render_resource_archive', 'render_standard_font_preflight');
       await preflightOfficialBulletinStandardFonts();
+      setDiagnosticStage('automatic_operation_assertion');
       const reservationAssertion = buildAssertionV2(
         getAssertionKeyring(),
         assertionIdentity,
@@ -7481,6 +7641,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           ...snapshotAttestationFields,
         },
       );
+      setDiagnosticStage('automatic_operation_reservation');
       const reservation = await dependencies.publicationRegistry.reserveAutomaticOperation({
         ...identity,
         idempotencyKey: input.idempotencyKey,
@@ -7514,7 +7675,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           ...(reservation.decision === 'already_completed'
             ? {}
             : { resume: { preparationId: reservation.preparationId } }),
-        });
+        }, onDiagnosticStage);
         return { ...result, decision: reservation.decision };
       }
 

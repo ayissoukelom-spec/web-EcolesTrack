@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db } from '../db/index.ts';
 import { registerBulletinGenerateRoute } from './bulletinSnapshotService.ts';
 import { registerBulletinPdfRoute } from './bulletinPdfApi.ts';
+import { getSafeOfficialBulletinErrorDiagnostics } from './officialBulletinIssuanceService.ts';
 
 vi.mock('./studentAccess', () => ({
   default: {
@@ -896,6 +897,85 @@ describe('registerBulletinGenerateRoute', () => {
       expect(generateHandler).toHaveBeenCalledTimes(13);
       expect(issueOfficialAutomatically).toHaveBeenCalledTimes(13);
     } finally {
+      restoreDb();
+    }
+  });
+
+  it('logs filtered automatic issuance diagnostics without exposing the original error message', async () => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([
+      [{ classId: 53, schoolId: 25 }],
+      [{ id: 53, academicYearId: 4, schoolId: 25 }],
+      [{ id: 2, academicYearId: 4, startDate: '2025-01-01', endDate: '2025-03-31' }],
+      [],
+    ]);
+    const verifyMiddleware = (req: any, _res: any, next: any) => {
+      req.user = { id: 1, uid: 'admin-1', role: 'super_admin', appRole: 'admin' };
+      next();
+    };
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const issueOfficialAutomatically = vi.fn(async (
+      _input: any,
+      onDiagnosticStage?: (stage: string, substage?: string) => void,
+    ) => {
+      onDiagnosticStage?.('render_resource_archive', 'render_nonce_reservation');
+      throw Object.assign(new Error('private assertion and snapshot payload'), {
+        code: 'ECONNRESET',
+        syscall: 'connect',
+      });
+    });
+
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: verifyMiddleware as any,
+        resolveAvailableTerm: resolveTestTerm,
+        generateHandler: async (studentId, termId) => ({
+          bulletinId: 1001,
+          studentId,
+          termId,
+        } as any),
+        readOfficialHistory: async ({ studentId }) => ({
+          identity: { id: studentId + 5000 },
+          issuances: [],
+          versions: [],
+        }),
+        issueOfficialAutomatically,
+        getOfficialBulletinErrorDiagnostics: getSafeOfficialBulletinErrorDiagnostics,
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          studentId: 10,
+          termId: 2,
+          idempotencyKey: '00000000-0000-4000-8000-000000000010',
+        }),
+      });
+      const log = JSON.parse(String(consoleError.mock.calls[0]?.[0]));
+
+      expect(response.status).toBe(409);
+      expect(log).toMatchObject({
+        event: 'official_bulletin_generation_error',
+        step: 'official_issuance',
+        stage: 'render_resource_archive',
+        substage: 'render_nonce_reservation',
+        diagnosticId: 'render_nonce_reservation_failed',
+        systemCode: 'ECONNRESET',
+        syscall: 'connect',
+      });
+      expect(JSON.stringify(log)).not.toContain('private assertion and snapshot payload');
+      expect(JSON.stringify(log)).not.toContain('00000000-0000-4000-8000-000000000010');
+      expect(issueOfficialAutomatically).toHaveBeenCalledTimes(1);
+    } finally {
+      consoleError.mockRestore();
       restoreDb();
     }
   });

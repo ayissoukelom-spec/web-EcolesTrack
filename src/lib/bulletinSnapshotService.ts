@@ -50,6 +50,7 @@ import {
   type AuditEventActor,
   type AuditEventInput,
 } from './auditEvents.ts';
+import type { OfficialBulletinSafeErrorDiagnostics } from './officialBulletinIssuanceService.ts';
 
 export interface BulletinLineSnapshotInput {
   subjectId: number | null;
@@ -1122,15 +1123,18 @@ interface RegisterBulletinGenerateRouteOptions {
     academicYearId: number;
     termId: number;
   }) => Promise<unknown | null>;
-  issueOfficialAutomatically?: (input: {
-    request: any;
-    targetSchoolId: number;
-    studentId: number;
-    academicYearId: number;
-    termId: number;
-    sourceBulletinId?: number;
-    idempotencyKey: string;
-  }) => Promise<{
+  issueOfficialAutomatically?: (
+    input: {
+      request: any;
+      targetSchoolId: number;
+      studentId: number;
+      academicYearId: number;
+      termId: number;
+      sourceBulletinId?: number;
+      idempotencyKey: string;
+    },
+    onDiagnosticStage?: (stage: string, substage?: string) => void,
+  ) => Promise<{
     decision: string;
     preparationId: string | null;
     officialBulletinId: number;
@@ -1143,6 +1147,9 @@ interface RegisterBulletinGenerateRouteOptions {
     };
     resumed: boolean;
   }>;
+  getOfficialBulletinErrorDiagnostics?: (
+    error: unknown,
+  ) => OfficialBulletinSafeErrorDiagnostics;
 }
 
 class StudentAuthorizationError extends Error {
@@ -1278,22 +1285,53 @@ export const registerBulletinGenerateRoute = (
         : 'La génération du bulletin officiel a échoué. Réessayez.';
     return { error: message, code, status };
   };
-  const logAutomaticGenerationError = (step: AutomaticGenerationStep, error: unknown) => {
+  const logAutomaticGenerationError = (
+    step: AutomaticGenerationStep,
+    error: unknown,
+    stage: string | null,
+    substage: string | null,
+  ) => {
     const record = asRecord(error);
-    const rawCode = typeof record?.postgresCode === 'string'
+    const diagnostics = options.getOfficialBulletinErrorDiagnostics?.(error);
+    const rawPostgresCode = typeof record?.postgresCode === 'string'
+      && /^[0-9A-Z]{5}$/.test(record.postgresCode)
       ? record.postgresCode
-      : typeof record?.code === 'string' && /^[0-9A-Z]{5}$/.test(record.code)
-        ? record.code
-        : null;
+      : null;
+    const rawCode = typeof record?.code === 'string'
+      && /^[0-9A-Z]{5}$/.test(record.code)
+      ? record.code
+      : null;
+    const rawBusinessCode = typeof record?.code === 'string'
+      && /^OFFICIAL_BULLETIN_[A-Z0-9_]{1,48}$/.test(record.code)
+      ? record.code
+      : null;
+    const safeStage = stage && /^[a-z][a-z0-9_]{0,63}$/.test(stage) ? stage : null;
+    const safeSubstage = substage && /^[a-z][a-z0-9_]{0,63}$/.test(substage)
+      ? substage
+      : null;
+    const diagnosticId = diagnostics?.diagnosticId
+      ?? (safeSubstage ? `${safeSubstage}_failed` : safeStage ? `${safeStage}_failed` : `${step}_failed`);
+    const safeExceptionType = error instanceof Error
+      && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(error.name)
+      ? error.name
+      : typeof error;
     console.error(JSON.stringify({
       event: 'official_bulletin_generation_error',
       step,
-      postgresCode: rawCode,
-      businessCode: typeof record?.code === 'string'
-        && record.code.startsWith('OFFICIAL_BULLETIN_')
-        ? record.code
+      ...(safeStage ? { stage: safeStage } : {}),
+      ...(safeSubstage ? { substage: safeSubstage } : {}),
+      postgresCode: diagnostics?.sqlState ?? rawPostgresCode ?? rawCode,
+      businessCode: diagnostics?.errorCode?.startsWith('OFFICIAL_BULLETIN_')
+        ? diagnostics.errorCode
+        : rawBusinessCode
+          ? rawBusinessCode
         : null,
-      exceptionType: error instanceof Error ? error.name : typeof error,
+      exceptionType: diagnostics?.exceptionCategory ?? safeExceptionType,
+      diagnosticId,
+      ...(diagnostics?.systemError ?? {}),
+      ...(diagnostics?.storageError ?? {}),
+      ...(diagnostics?.cause ? { cause: diagnostics.cause } : {}),
+      ...(diagnostics?.sqlContext.length ? { sqlContext: diagnostics.sqlContext } : {}),
     }));
   };
   const runAutomaticGeneration = async (input: {
@@ -1306,6 +1344,8 @@ export const registerBulletinGenerateRoute = (
     onDiagnosticStep: (step: AutomaticGenerationStep) => void;
   }) => {
     let diagnosticStep: AutomaticGenerationStep = 'request';
+    let diagnosticStage: string | null = null;
+    let diagnosticSubstage: string | null = null;
     const setDiagnosticStep = (step: AutomaticGenerationStep) => {
       diagnosticStep = step;
       input.onDiagnosticStep(step);
@@ -1422,6 +1462,9 @@ export const registerBulletinGenerateRoute = (
           termId: input.scope.termId,
           sourceBulletinId: sourceBulletinId ?? replaySourceBulletinId ?? undefined,
           idempotencyKey,
+        }, (stage, substage) => {
+          diagnosticStage = stage;
+          diagnosticSubstage = substage ?? null;
         });
         if (issued.issuance.state !== 'completed') {
           throw automaticGenerationError(
@@ -1455,7 +1498,12 @@ export const registerBulletinGenerateRoute = (
         });
       } catch (error) {
         const failure = automaticErrorBody(error);
-        logAutomaticGenerationError(diagnosticStep, error);
+        logAutomaticGenerationError(
+          diagnosticStep,
+          error,
+          diagnosticStage,
+          diagnosticSubstage,
+        );
         failed.push({ studentId, code: failure.code, message: failure.error });
       }
     }

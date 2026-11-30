@@ -183,6 +183,7 @@ describe('official bulletin issuance and rectification', () => {
       environment,
     });
 
+    const diagnosticStages: Array<[string, string | undefined]> = [];
     await expect(orchestrator.issueAutomatically({
       request: superAdminRequest(),
       targetSchoolId: 5,
@@ -191,8 +192,9 @@ describe('official bulletin issuance and rectification', () => {
       termId: 2,
       sourceBulletinId: 41,
       idempotencyKey: 'b6dbb8b2-9eb3-4ee2-86f0-c55151dd9f6b',
-    })).rejects.toThrow();
+    }, (stage, substage) => diagnosticStages.push([stage, substage]))).rejects.toThrow();
 
+    expect(diagnosticStages).toEqual([['authorization', undefined]]);
     expect(readHistory).not.toHaveBeenCalled();
     expect(reserveAutomaticOperation).not.toHaveBeenCalled();
   });

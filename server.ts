@@ -88,6 +88,7 @@ import {
   createPostgresOfficialBulletinPublicationRegistry,
   createOfficialBulletinRecoveryReader,
   createOfficialBulletinSecureIssuanceOrchestrator,
+  getSafeOfficialBulletinErrorDiagnostics,
   OfficialBulletinIssuanceServiceError,
   registerOfficialBulletinRectificationRoute,
   registerOfficialBulletinRevocationRoute,
@@ -3088,7 +3089,8 @@ export async function createApp() {
         request: input.request as AuthRequest,
       });
     },
-    issueOfficialAutomatically: (input) => {
+    getOfficialBulletinErrorDiagnostics: getSafeOfficialBulletinErrorDiagnostics,
+    issueOfficialAutomatically: (input, onDiagnosticStage) => {
       if (!officialBulletinOrchestrator) {
         throw new OfficialBulletinIssuanceServiceError(
           'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
@@ -3098,7 +3100,7 @@ export async function createApp() {
       return officialBulletinOrchestrator.issueAutomatically({
         ...input,
         request: input.request as AuthRequest,
-      });
+      }, onDiagnosticStage);
     },
   });
   registerBulletinReadRoutes(app, { resolveActor });
