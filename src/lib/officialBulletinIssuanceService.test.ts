@@ -4,6 +4,7 @@ import { PDFDocument } from 'pdf-lib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthRequest } from '../middleware/auth.ts';
 import {
+  createOfficialBulletinSecureIssuanceOrchestrator,
   createOfficialBulletinRectificationService,
   mergeOfficialBulletinPdfBatch,
   OfficialBulletinIssuanceServiceError,
@@ -133,6 +134,129 @@ function createFailingOfficialBulletinStatusApp(error: unknown) {
 }
 
 describe('official bulletin issuance and rectification', () => {
+  it('rejects invalid hosted signing configuration before reading or reserving an operation', async () => {
+    const readHistory = vi.fn(async () => null);
+    const reserveAutomaticOperation = vi.fn(async () => {
+      throw new Error('Reservation must not be reached.');
+    });
+    const environment = {
+      NODE_ENV: 'production',
+      APP_ENV: 'staging',
+      DEPLOYMENT_ENV: 'staging',
+      SQL_HOST: 'ecolestaging-db.internal',
+      SQL_DB_NAME: 'ecoletrack_staging_db',
+      SQL_USER: 'ecoletrack_web_runtime',
+      ECOLETRACK_RESTRICTED_DB_RUNTIME: 'true',
+      FILE_STORAGE_PROVIDER: 's3',
+      OFFICIAL_BULLETIN_ARCHIVE_STORAGE: 's3',
+      S3_BUCKET: 'ecoletrack-staging',
+      S3_REGION: 'auto',
+      S3_ENDPOINT: 'https://account.r2.cloudflarestorage.com',
+      S3_ACCESS_KEY_ID: 'test-access-key',
+      S3_SECRET_ACCESS_KEY: 'test-secret-key',
+      S3_FORCE_PATH_STYLE: 'true',
+      OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED: 'true',
+      OFFICIAL_BULLETIN_PUBLIC_VERIFICATION_ENABLED: 'true',
+      OFFICIAL_BULLETIN_VERIFICATION_ORIGIN: 'https://staging.example.test',
+      OFFICIAL_BULLETIN_ASSERTION_ACTIVE_KEY_ID: 'assertion',
+      OFFICIAL_BULLETIN_ASSERTION_KEYS_JSON: JSON.stringify({
+        assertion: 'A'.repeat(43),
+      }),
+      BULLETIN_SIGNING_KEY_ID: 'signing',
+      BULLETIN_SIGNING_PRIVATE_KEY_PEM: 'invalid signing key',
+      BULLETIN_TRUSTED_PUBLIC_KEYS_JSON: '{}',
+      BULLETIN_QR_ENCRYPTION_ACTIVE_KEY_ID: 'qr',
+      BULLETIN_QR_ENCRYPTION_KEYS_JSON: JSON.stringify({
+        qr: 'A'.repeat(43),
+      }),
+    };
+    const orchestrator = createOfficialBulletinSecureIssuanceOrchestrator({
+      issuanceRegistry: {} as never,
+      publicationRegistry: {
+        readHistory,
+        readPreparationRecovery: vi.fn(async () => null),
+        readIssuanceRecovery: vi.fn(async () => null),
+        reserveAutomaticOperation,
+      } as never,
+      encryptedArchive: {} as never,
+      dataProvider: { getById: vi.fn() } as never,
+      environment,
+    });
+
+    await expect(orchestrator.issueAutomatically({
+      request: superAdminRequest(),
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: 'b6dbb8b2-9eb3-4ee2-86f0-c55151dd9f6b',
+    })).rejects.toThrow();
+
+    expect(readHistory).not.toHaveBeenCalled();
+    expect(reserveAutomaticOperation).not.toHaveBeenCalled();
+  });
+
+  it('reports hosted automatic issuance as available only with its complete runtime configuration', async () => {
+    for (const [name, value] of Object.entries({
+      NODE_ENV: 'production',
+      APP_ENV: 'staging',
+      DEPLOYMENT_ENV: 'staging',
+      SQL_HOST: 'ecolestaging-db.internal',
+      SQL_DB_NAME: 'ecoletrack_staging_db',
+      SQL_USER: 'ecoletrack_web_runtime',
+      ECOLETRACK_RESTRICTED_DB_RUNTIME: 'true',
+      FILE_STORAGE_PROVIDER: 's3',
+      OFFICIAL_BULLETIN_ARCHIVE_STORAGE: 's3',
+      S3_BUCKET: 'ecoletrack-staging',
+      S3_REGION: 'auto',
+      S3_ENDPOINT: 'https://account.r2.cloudflarestorage.com',
+      S3_ACCESS_KEY_ID: 'test-access-key',
+      S3_SECRET_ACCESS_KEY: 'test-secret-key',
+      S3_FORCE_PATH_STYLE: 'true',
+      OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED: 'true',
+      OFFICIAL_BULLETIN_PUBLIC_VERIFICATION_ENABLED: 'true',
+      OFFICIAL_BULLETIN_VERIFICATION_ORIGIN: 'https://staging.example.test',
+    })) {
+      vi.stubEnv(name, value);
+    }
+
+    const app = express();
+    const verifyForTest: RequestHandler = (req, _res, next) => {
+      (req as AuthRequest).user = superAdminRequest().user;
+      next();
+    };
+    registerOfficialBulletinSecureIssuanceRoutes(
+      app,
+      {
+        orchestrator: {} as never,
+        recoveryReader: { readHistory: vi.fn(async () => null) } as never,
+        encryptedArchive: {} as never,
+      },
+      { verifyMiddleware: verifyForTest },
+    );
+
+    const availableResponse = await request(app)
+      .get('/api/official-bulletins/issuances/availability');
+    expect(availableResponse.body).toMatchObject({
+      canIssue: true,
+      automaticIssuanceEnabled: true,
+      verificationEnabled: true,
+      issueCode: null,
+      duplicateAvailable: true,
+    });
+
+    vi.stubEnv('OFFICIAL_BULLETIN_VERIFICATION_ORIGIN', 'http://staging.example.test');
+    const invalidConfigurationResponse = await request(app)
+      .get('/api/official-bulletins/issuances/availability');
+    expect(invalidConfigurationResponse.body).toMatchObject({
+      canIssue: false,
+      issueCode: 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
+      duplicateAvailable: false,
+      duplicateCode: 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
+    });
+  });
+
   it('logs safe correlated diagnostics for route failures only in local development', async () => {
     useLocalOfficialBulletinDiagnosticEnvironment();
     const secretMessage = 'PRIVATE_ERROR_MESSAGE_MUST_NOT_BE_LOGGED';

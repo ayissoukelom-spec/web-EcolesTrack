@@ -15,7 +15,142 @@ DECLARE
   v_verify_definition text;
   v_nonce_constraint text;
   v_operation text;
+  v_installer_is_superuser boolean;
 BEGIN
+  IF pg_catalog.current_setting('server_version_num')::integer < 160000 THEN
+    RAISE EXCEPTION '0164 requires PostgreSQL 16 or newer';
+  END IF;
+
+  SELECT role_row.rolsuper
+    INTO v_installer_is_superuser
+  FROM pg_catalog.pg_roles AS role_row
+  WHERE role_row.rolname = current_user;
+
+  IF NOT COALESCE(v_installer_is_superuser, false)
+     AND (
+       NOT pg_catalog.has_schema_privilege(current_user, 'public', 'CREATE')
+       OR NOT pg_catalog.pg_has_role(
+         current_user, 'ecoletrack_history_owner', 'USAGE'
+       )
+       OR NOT pg_catalog.pg_has_role(
+         current_user, 'ecoletrack_history_owner', 'SET'
+       )
+     )
+  THEN
+    RAISE EXCEPTION
+      '0164 requires CREATE on public and USAGE/SET membership in ecoletrack_history_owner, unless installed by a superuser';
+  END IF;
+
+  IF NOT COALESCE(v_installer_is_superuser, false)
+     AND NOT pg_catalog.has_schema_privilege(
+       'ecoletrack_history_owner', 'public', 'CREATE'
+     )
+     AND NOT pg_catalog.has_schema_privilege(
+       current_user, 'public', 'CREATE WITH GRANT OPTION'
+     )
+  THEN
+    RAISE EXCEPTION
+      '0164 installer cannot temporarily grant CREATE on public to ecoletrack_history_owner';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_default_acl AS default_acl
+    CROSS JOIN LATERAL pg_catalog.aclexplode(
+      CASE
+        WHEN pg_catalog.cardinality(default_acl.defaclacl) > 0
+          THEN default_acl.defaclacl
+      END
+    ) AS acl
+    WHERE default_acl.defaclrole IN (
+      current_user::pg_catalog.regrole,
+      'ecoletrack_history_owner'::pg_catalog.regrole
+    )
+      AND default_acl.defaclnamespace IN (
+        0, 'public'::pg_catalog.regnamespace
+      )
+      AND default_acl.defaclobjtype IN ('r', 'S', 'f')
+      AND (
+        acl.grantee = 0
+        OR EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_roles AS runtime_role
+          WHERE runtime_role.rolname IN (
+            'ecole_admin', 'ecoletrack_web_runtime',
+            'ecoletrack_mobile_runtime'
+          )
+            AND (
+              acl.grantee = runtime_role.oid
+              OR (
+                acl.grantee <> 0
+                AND pg_catalog.pg_has_role(
+                  runtime_role.oid, acl.grantee, 'MEMBER'
+                )
+              )
+            )
+        )
+      )
+  ) THEN
+    RAISE EXCEPTION
+      '0164 refuses runtime or PUBLIC grants in installer/history-owner default ACLs';
+  END IF;
+
+  IF (
+    EXISTS (
+      SELECT 1 FROM pg_catalog.pg_roles
+      WHERE rolname = 'ecoletrack_web_runtime'
+    )
+    <> EXISTS (
+      SELECT 1 FROM pg_catalog.pg_roles
+      WHERE rolname = 'ecoletrack_mobile_runtime'
+    )
+  ) THEN
+    RAISE EXCEPTION
+      'Create both dedicated runtime roles or neither; ecole_admin is the supported local fallback';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_roles AS runtime_role
+    WHERE runtime_role.rolname IN (
+      'ecoletrack_web_runtime', 'ecoletrack_mobile_runtime'
+    )
+      AND pg_catalog.has_schema_privilege(
+        runtime_role.oid, 'public', 'CREATE'
+      )
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_namespace AS schema_row
+    CROSS JOIN LATERAL pg_catalog.aclexplode(
+      COALESCE(
+        schema_row.nspacl,
+        pg_catalog.acldefault('n', schema_row.nspowner)
+      )
+    ) AS schema_acl
+    WHERE schema_row.nspname = 'public'
+      AND schema_acl.grantee = 0
+      AND schema_acl.privilege_type = 'CREATE'
+  ) THEN
+    RAISE EXCEPTION
+      'Dedicated runtimes and PUBLIC must not have CREATE on schema public';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_roles AS runtime_role
+    CROSS JOIN pg_catalog.pg_roles AS reachable_role
+    WHERE runtime_role.rolname IN (
+      'ecoletrack_web_runtime', 'ecoletrack_mobile_runtime'
+    )
+      AND runtime_role.oid <> reachable_role.oid
+      AND pg_catalog.pg_has_role(
+        runtime_role.oid, reachable_role.oid, 'MEMBER'
+      )
+  ) THEN
+    RAISE EXCEPTION
+      'Dedicated Web/Mobile runtime roles must not inherit or SET any other role';
+  END IF;
+
   IF pg_catalog.to_regrole('ecoletrack_history_owner') IS NULL THEN
     v_missing := pg_catalog.array_append(v_missing, 'role ecoletrack_history_owner');
   END IF;
@@ -211,8 +346,13 @@ BEGIN
   END IF;
 
   IF pg_catalog.to_regrole('ecoletrack_history_owner') IS NOT NULL
-     AND NOT pg_catalog.pg_has_role(
-       CURRENT_USER, 'ecoletrack_history_owner', 'MEMBER'
+     AND (
+       NOT pg_catalog.pg_has_role(
+         CURRENT_USER, 'ecoletrack_history_owner', 'USAGE'
+       )
+       OR NOT pg_catalog.pg_has_role(
+         CURRENT_USER, 'ecoletrack_history_owner', 'SET'
+       )
      )
      AND NOT EXISTS (
        SELECT 1
@@ -223,7 +363,7 @@ BEGIN
   THEN
     v_missing := pg_catalog.array_append(
       v_missing,
-      'the installer must be a superuser or a member of ecoletrack_history_owner'
+      'the installer must have USAGE and SET membership in ecoletrack_history_owner'
     );
   END IF;
 
@@ -862,6 +1002,12 @@ BEGIN
 
   IF v_temporary_create THEN
     EXECUTE 'REVOKE CREATE ON SCHEMA public FROM ecoletrack_history_owner';
+    IF pg_catalog.has_schema_privilege(
+      'ecoletrack_history_owner', 'public', 'CREATE'
+    ) THEN
+      RAISE EXCEPTION
+        '0164 recovery ownership block failed to restore the initial public CREATE privilege state';
+    END IF;
   END IF;
 END
 $ownership$;
@@ -886,7 +1032,12 @@ BEGIN
     FOR v_grantee IN
       SELECT DISTINCT role_row.rolname
       FROM pg_catalog.pg_proc AS function_row
-      CROSS JOIN LATERAL pg_catalog.aclexplode(function_row.proacl) AS acl_row
+      CROSS JOIN LATERAL pg_catalog.aclexplode(
+        CASE
+          WHEN pg_catalog.cardinality(function_row.proacl) > 0
+            THEN function_row.proacl
+        END
+      ) AS acl_row
       JOIN pg_catalog.pg_roles AS role_row
         ON role_row.oid = acl_row.grantee
       WHERE function_row.oid = v_function
@@ -2144,6 +2295,7 @@ REVOKE ALL ON FUNCTION public.complete_official_bulletin_issuance(
 
 DO $ownership_and_privileges$
 DECLARE
+  v_temporary_create boolean := false;
   v_web_role text;
   v_function regprocedure;
   v_function_name text;
@@ -2179,13 +2331,26 @@ BEGIN
     ELSE 'ecole_admin'
   END;
 
+  IF NOT pg_catalog.has_schema_privilege(
+    'ecoletrack_history_owner', 'public', 'CREATE'
+  ) THEN
+    EXECUTE 'GRANT CREATE ON SCHEMA public TO ecoletrack_history_owner';
+    v_temporary_create := true;
+  END IF;
+
   EXECUTE 'ALTER FUNCTION public.guard_official_bulletin_first_issuance_preparation_0165() OWNER TO ecoletrack_history_owner';
   EXECUTE 'ALTER FUNCTION public.read_authorized_official_bulletin_history_v3(integer, integer, integer, integer, text) OWNER TO ecoletrack_history_owner';
   EXECUTE 'ALTER FUNCTION public.complete_official_bulletin_issuance(integer, integer, text, text, text, text) OWNER TO ecoletrack_history_owner';
 
-  EXECUTE 'GRANT USAGE ON SCHEMA public TO ecoletrack_history_owner';
+  IF NOT pg_catalog.has_schema_privilege(
+    'ecoletrack_history_owner', 'public', 'USAGE'
+  ) THEN
+    EXECUTE 'GRANT USAGE ON SCHEMA public TO ecoletrack_history_owner';
+  END IF;
 
-  EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA public TO %I', v_web_role);
+  IF NOT pg_catalog.has_schema_privilege(v_web_role, 'public', 'USAGE') THEN
+    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA public TO %I', v_web_role);
+  END IF;
 
   FOREACH v_function_name IN ARRAY v_functions
   LOOP
@@ -2223,6 +2388,16 @@ BEGIN
       v_web_role
     );
   END LOOP;
+
+  IF v_temporary_create THEN
+    EXECUTE 'REVOKE CREATE ON SCHEMA public FROM ecoletrack_history_owner';
+    IF pg_catalog.has_schema_privilege(
+      'ecoletrack_history_owner', 'public', 'CREATE'
+    ) THEN
+      RAISE EXCEPTION
+        '0164 ownership block failed to restore the initial public CREATE privilege state';
+    END IF;
+  END IF;
 END
 $ownership_and_privileges$;
 
@@ -3412,10 +3587,17 @@ BEGIN
       '0168 security prerequisite failed: assertion, reservation and lifecycle functions must remain SECURITY DEFINER under the protected owner and search_path';
   END IF;
 
-  IF NOT pg_catalog.pg_has_role(
-    CURRENT_USER::pg_catalog.name,
-    'ecoletrack_history_owner'::pg_catalog.name,
-    'MEMBER'
+  IF (
+    NOT pg_catalog.pg_has_role(
+      CURRENT_USER::pg_catalog.name,
+      'ecoletrack_history_owner'::pg_catalog.name,
+      'USAGE'
+    )
+    OR NOT pg_catalog.pg_has_role(
+      CURRENT_USER::pg_catalog.name,
+      'ecoletrack_history_owner'::pg_catalog.name,
+      'SET'
+    )
   ) AND NOT EXISTS (
     SELECT 1
     FROM pg_catalog.pg_roles AS installer
@@ -3423,7 +3605,7 @@ BEGIN
       AND installer.rolsuper
   ) THEN
     RAISE EXCEPTION
-      'Installer must be a superuser or a member of ecoletrack_history_owner';
+      'Installer must have USAGE and SET membership in ecoletrack_history_owner';
   END IF;
 END
 $preflight$;
@@ -4802,8 +4984,16 @@ $revoke_0168$;
 
 DO $permissions$
 DECLARE
+  v_temporary_create boolean := false;
   v_web_role text;
 BEGIN
+  IF NOT pg_catalog.has_schema_privilege(
+    'ecoletrack_history_owner', 'public', 'CREATE'
+  ) THEN
+    EXECUTE 'GRANT CREATE ON SCHEMA public TO ecoletrack_history_owner';
+    v_temporary_create := true;
+  END IF;
+
   ALTER FUNCTION public.reserve_official_bulletin_issuance(integer, text, text)
     OWNER TO ecoletrack_history_owner;
   ALTER FUNCTION public.assert_official_bulletin_snapshot_attestation_v1(
@@ -4850,6 +5040,16 @@ BEGIN
     'GRANT EXECUTE ON FUNCTION public.reserve_official_bulletin_operation_v1(integer,integer,integer,integer,text,text,text) TO %I',
     v_web_role
   );
+
+  IF v_temporary_create THEN
+    EXECUTE 'REVOKE CREATE ON SCHEMA public FROM ecoletrack_history_owner';
+    IF pg_catalog.has_schema_privilege(
+      'ecoletrack_history_owner', 'public', 'CREATE'
+    ) THEN
+      RAISE EXCEPTION
+        '0164 final permissions block failed to restore the initial public CREATE privilege state';
+    END IF;
+  END IF;
 END
 $permissions$;
 
@@ -4862,6 +5062,340 @@ COMMENT ON FUNCTION public.complete_official_bulletin_issuance(
 ) IS
   'Completes only after verified plaintext and encrypted archive proofs; publishes initial versions and atomically finalizes rectifications. Completed retries are immutable; duplicates create no first-issuance event.';
 
+DO $official_bulletin_acl$
+DECLARE
+  v_role_name text;
+  v_role_oid oid;
+  v_relation record;
+  v_column_name name;
+  v_function record;
+  v_web_role text;
+  v_allowed_signature text;
+  v_allowed_function regprocedure;
+  v_allowed_functions text[] := ARRAY[
+    'public.reserve_official_bulletin_issuance(integer,text,text)',
+    'public.complete_official_bulletin_issuance(integer,integer,text,text,text,text)',
+    'public.fail_official_bulletin_issuance(integer,text)',
+    'public.commit_official_bulletin_archive(integer,integer,text,text,text,bigint,text)',
+    'public.record_official_bulletin_archive_proof(integer,integer,text,text,text,bigint,timestamptz,text,text,text)',
+    'public.mark_official_bulletin_issuance_blocked(integer,text,text)',
+    'public.resume_official_bulletin_issuance(integer,text,text)',
+    'public.rectify_official_bulletin(integer,integer,text,text)',
+    'public.revoke_official_bulletin(integer,text,text)',
+    'public.reserve_official_bulletin_preparation(integer,integer,integer,integer,text,text,text)',
+    'public.reserve_official_bulletin_encryption_nonce_v2(text,uuid,integer,text,text,text,text)',
+    'public.commit_official_bulletin_render_archive_v2(uuid,text,text,bigint,text,bigint,text,text,text,text)',
+    'public.prove_official_bulletin_render_archive_v2(uuid,text,bigint,text,text)',
+    'public.prepare_official_bulletin_version_v2(uuid,text,jsonb,integer,text,jsonb,text,text,text,jsonb,text)',
+    'public.commit_official_bulletin_archive_envelope_v2(integer,integer,text,text,bigint,text,text,bigint,text,text,text,text)',
+    'public.prove_official_bulletin_archive_envelope_v2(integer,integer,text,text,bigint,text,text)',
+    'public.close_official_bulletin_preparation_v2(uuid,text,text)',
+    'public.read_authorized_official_bulletin_version_v2(integer,text)',
+    'public.read_authorized_official_bulletin_preparation_recovery_v2(uuid,text)',
+    'public.read_authorized_official_bulletin_issuance_recovery_v2(integer,integer,text)',
+    'public.read_authorized_official_bulletin_history_v3(integer,integer,integer,integer,text)',
+    'public.read_public_official_bulletin_bundle(text)',
+    'public.reserve_official_bulletin_operation_v1(integer,integer,integer,integer,text,text,text)'
+  ];
+BEGIN
+  v_web_role := CASE
+    WHEN EXISTS (
+      SELECT 1 FROM pg_catalog.pg_roles
+      WHERE rolname = 'ecoletrack_web_runtime'
+    ) THEN 'ecoletrack_web_runtime'
+    ELSE 'ecole_admin'
+  END;
+
+  FOREACH v_role_name IN ARRAY ARRAY[
+    'PUBLIC', 'ecole_admin',
+    'ecoletrack_web_runtime', 'ecoletrack_mobile_runtime'
+  ]
+  LOOP
+    IF v_role_name = 'PUBLIC' THEN
+      v_role_oid := 0;
+    ELSE
+      SELECT role_row.oid
+        INTO v_role_oid
+      FROM pg_catalog.pg_roles AS role_row
+      WHERE role_row.rolname = v_role_name;
+      IF NOT FOUND THEN
+        CONTINUE;
+      END IF;
+    END IF;
+
+    FOR v_relation IN
+      SELECT relation_row.oid, relation_row.relname, relation_row.relkind,
+             relation_row.relowner, relation_row.relacl
+      FROM pg_catalog.pg_class AS relation_row
+      JOIN pg_catalog.pg_namespace AS schema_row
+        ON schema_row.oid = relation_row.relnamespace
+      WHERE schema_row.nspname = 'public'
+        AND relation_row.relname ILIKE '%official_bulletin%'
+        AND relation_row.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+    LOOP
+      IF v_relation.relkind = 'S' THEN
+        IF EXISTS (
+          SELECT 1
+          FROM pg_catalog.aclexplode(
+            COALESCE(
+              v_relation.relacl,
+              pg_catalog.acldefault('S', v_relation.relowner)
+            )
+          ) AS acl
+          WHERE acl.grantee = v_role_oid
+        ) THEN
+          IF v_role_name = 'PUBLIC' THEN
+            EXECUTE pg_catalog.format(
+              'REVOKE ALL PRIVILEGES ON SEQUENCE public.%I FROM PUBLIC',
+              v_relation.relname
+            );
+          ELSE
+            EXECUTE pg_catalog.format(
+              'REVOKE ALL PRIVILEGES ON SEQUENCE public.%I FROM %I',
+              v_relation.relname, v_role_name
+            );
+          END IF;
+        END IF;
+      ELSE
+        IF EXISTS (
+          SELECT 1
+          FROM pg_catalog.aclexplode(
+            COALESCE(
+              v_relation.relacl,
+              pg_catalog.acldefault('r', v_relation.relowner)
+            )
+          ) AS acl
+          WHERE acl.grantee = v_role_oid
+        ) THEN
+          IF v_role_name = 'PUBLIC' THEN
+            EXECUTE pg_catalog.format(
+              'REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC',
+              v_relation.relname
+            );
+          ELSE
+            EXECUTE pg_catalog.format(
+              'REVOKE ALL PRIVILEGES ON TABLE public.%I FROM %I',
+              v_relation.relname, v_role_name
+            );
+          END IF;
+        END IF;
+
+        FOR v_column_name IN
+          SELECT DISTINCT attribute_row.attname
+          FROM pg_catalog.pg_attribute AS attribute_row
+          CROSS JOIN LATERAL pg_catalog.aclexplode(
+            CASE
+              WHEN pg_catalog.cardinality(attribute_row.attacl) > 0
+                THEN attribute_row.attacl
+            END
+          ) AS acl
+          WHERE attribute_row.attrelid = v_relation.oid
+            AND attribute_row.attnum > 0
+            AND NOT attribute_row.attisdropped
+            AND acl.grantee = v_role_oid
+        LOOP
+          IF v_role_name = 'PUBLIC' THEN
+            EXECUTE pg_catalog.format(
+              'REVOKE ALL PRIVILEGES (%I) ON TABLE public.%I FROM PUBLIC',
+              v_column_name, v_relation.relname
+            );
+          ELSE
+            EXECUTE pg_catalog.format(
+              'REVOKE ALL PRIVILEGES (%I) ON TABLE public.%I FROM %I',
+              v_column_name, v_relation.relname, v_role_name
+            );
+          END IF;
+        END LOOP;
+      END IF;
+    END LOOP;
+
+    FOR v_function IN
+      SELECT procedure_row.oid, procedure_row.proowner,
+             procedure_row.proacl
+      FROM pg_catalog.pg_proc AS procedure_row
+      JOIN pg_catalog.pg_namespace AS schema_row
+        ON schema_row.oid = procedure_row.pronamespace
+      WHERE schema_row.nspname = 'public'
+        AND procedure_row.proname ILIKE '%official_bulletin%'
+    LOOP
+      IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.aclexplode(
+          COALESCE(
+            v_function.proacl,
+            pg_catalog.acldefault('f', v_function.proowner)
+          )
+        ) AS acl
+        WHERE acl.grantee = v_role_oid
+      ) THEN
+        IF v_role_name = 'PUBLIC' THEN
+          EXECUTE pg_catalog.format(
+            'REVOKE ALL PRIVILEGES ON FUNCTION %s FROM PUBLIC',
+            v_function.oid::pg_catalog.regprocedure
+          );
+        ELSE
+          EXECUTE pg_catalog.format(
+            'REVOKE ALL PRIVILEGES ON FUNCTION %s FROM %I',
+            v_function.oid::pg_catalog.regprocedure, v_role_name
+          );
+        END IF;
+      END IF;
+    END LOOP;
+  END LOOP;
+
+  FOREACH v_allowed_signature IN ARRAY v_allowed_functions
+  LOOP
+    v_allowed_function := pg_catalog.to_regprocedure(v_allowed_signature);
+    IF v_allowed_function IS NULL THEN
+      RAISE EXCEPTION
+        '0164 Web function allowlist entry is missing: %',
+        v_allowed_signature;
+    END IF;
+    EXECUTE pg_catalog.format(
+      'GRANT EXECUTE ON FUNCTION %s TO %I',
+      v_allowed_function, v_web_role
+    );
+  END LOOP;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class AS relation_row
+    JOIN pg_catalog.pg_namespace AS schema_row
+      ON schema_row.oid = relation_row.relnamespace
+    CROSS JOIN pg_catalog.pg_roles AS runtime_role
+    WHERE schema_row.nspname = 'public'
+      AND relation_row.relname ILIKE '%official_bulletin%'
+      AND relation_row.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND runtime_role.rolname IN (
+        'ecole_admin', 'ecoletrack_web_runtime', 'ecoletrack_mobile_runtime'
+      )
+      AND (
+        pg_catalog.has_table_privilege(runtime_role.oid, relation_row.oid, 'SELECT')
+        OR pg_catalog.has_table_privilege(runtime_role.oid, relation_row.oid, 'INSERT')
+        OR pg_catalog.has_table_privilege(runtime_role.oid, relation_row.oid, 'UPDATE')
+        OR pg_catalog.has_table_privilege(runtime_role.oid, relation_row.oid, 'DELETE')
+        OR pg_catalog.has_table_privilege(runtime_role.oid, relation_row.oid, 'TRUNCATE')
+        OR pg_catalog.has_table_privilege(runtime_role.oid, relation_row.oid, 'REFERENCES')
+        OR pg_catalog.has_table_privilege(runtime_role.oid, relation_row.oid, 'TRIGGER')
+        OR pg_catalog.has_any_column_privilege(runtime_role.oid, relation_row.oid, 'SELECT')
+        OR pg_catalog.has_any_column_privilege(runtime_role.oid, relation_row.oid, 'INSERT')
+        OR pg_catalog.has_any_column_privilege(runtime_role.oid, relation_row.oid, 'UPDATE')
+        OR pg_catalog.has_any_column_privilege(runtime_role.oid, relation_row.oid, 'REFERENCES')
+      )
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class AS sequence_row
+    JOIN pg_catalog.pg_namespace AS schema_row
+      ON schema_row.oid = sequence_row.relnamespace
+    CROSS JOIN pg_catalog.pg_roles AS runtime_role
+    WHERE schema_row.nspname = 'public'
+      AND sequence_row.relname ILIKE '%official_bulletin%'
+      AND sequence_row.relkind = 'S'
+      AND runtime_role.rolname IN (
+        'ecole_admin', 'ecoletrack_web_runtime', 'ecoletrack_mobile_runtime'
+      )
+      AND (
+        pg_catalog.has_sequence_privilege(runtime_role.oid, sequence_row.oid, 'USAGE')
+        OR pg_catalog.has_sequence_privilege(runtime_role.oid, sequence_row.oid, 'SELECT')
+        OR pg_catalog.has_sequence_privilege(runtime_role.oid, sequence_row.oid, 'UPDATE')
+      )
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_proc AS procedure_row
+    JOIN pg_catalog.pg_namespace AS schema_row
+      ON schema_row.oid = procedure_row.pronamespace
+    CROSS JOIN pg_catalog.pg_roles AS runtime_role
+    WHERE schema_row.nspname = 'public'
+      AND procedure_row.proname ILIKE '%official_bulletin%'
+      AND runtime_role.rolname IN (
+        'ecole_admin', 'ecoletrack_web_runtime', 'ecoletrack_mobile_runtime'
+      )
+      AND (
+        (
+          runtime_role.rolname <> v_web_role
+          AND pg_catalog.has_function_privilege(
+            runtime_role.oid, procedure_row.oid, 'EXECUTE'
+          )
+        )
+        OR (
+          runtime_role.rolname = v_web_role
+          AND pg_catalog.has_function_privilege(
+            runtime_role.oid, procedure_row.oid, 'EXECUTE'
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM pg_catalog.unnest(v_allowed_functions) AS allowed(signature)
+            WHERE pg_catalog.to_regprocedure(allowed.signature)
+              = procedure_row.oid
+          )
+        )
+      )
+  ) THEN
+    RAISE EXCEPTION
+      '0164 postcondition failed: runtime has direct object privileges or a non-allowlisted function grant';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_roles AS mobile_role
+    JOIN pg_catalog.pg_roles AS history_owner
+      ON history_owner.rolname = 'ecoletrack_history_owner'
+    WHERE mobile_role.rolname = 'ecoletrack_mobile_runtime'
+      AND pg_catalog.pg_has_role(
+        mobile_role.oid, history_owner.oid, 'MEMBER'
+      )
+  ) THEN
+    RAISE EXCEPTION
+      '0164 postcondition failed: mobile runtime inherits history owner privileges';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_roles AS runtime_role
+    WHERE runtime_role.rolname IN (
+      'ecoletrack_web_runtime', 'ecoletrack_mobile_runtime'
+    )
+      AND pg_catalog.has_schema_privilege(
+        runtime_role.oid, 'public', 'CREATE'
+      )
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_namespace AS schema_row
+    CROSS JOIN LATERAL pg_catalog.aclexplode(
+      COALESCE(
+        schema_row.nspacl,
+        pg_catalog.acldefault('n', schema_row.nspowner)
+      )
+    ) AS schema_acl
+    WHERE schema_row.nspname = 'public'
+      AND schema_acl.grantee = 0
+      AND schema_acl.privilege_type = 'CREATE'
+  ) THEN
+    RAISE EXCEPTION
+      '0164 postcondition failed: Web, Mobile or PUBLIC has CREATE on schema public';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_proc AS procedure_row
+    JOIN pg_catalog.pg_namespace AS schema_row
+      ON schema_row.oid = procedure_row.pronamespace
+    WHERE schema_row.nspname = 'public'
+      AND procedure_row.proname ILIKE '%official_bulletin%'
+      AND procedure_row.prosecdef
+      AND (
+        procedure_row.proowner <> 'ecoletrack_history_owner'::pg_catalog.regrole
+        OR NOT (
+          COALESCE(procedure_row.proconfig, ARRAY[]::text[])
+            @> ARRAY['search_path=pg_catalog']::text[]
+        )
+      )
+  ) THEN
+    RAISE EXCEPTION
+      '0164 postcondition failed: SECURITY DEFINER ownership or search_path is not protected';
+  END IF;
+END
+$official_bulletin_acl$;
 
 
 

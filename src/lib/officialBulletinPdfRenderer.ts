@@ -6,6 +6,8 @@ import {
 import {
   verifyOfficialBulletinSnapshotRenderAssetsV1,
 } from './officialBulletinSnapshotProducer.ts';
+import { resolveOfficialBulletinVerificationOrigin } from './officialBulletinVerificationOrigin.ts';
+export { resolveOfficialBulletinVerificationOrigin } from './officialBulletinVerificationOrigin.ts';
 import type {
   OfficialBulletinSnapshotRenderAssetsV1,
 } from './officialBulletinSnapshotProducer.ts';
@@ -92,27 +94,6 @@ export class OfficialBulletinPdfRendererError extends Error {
 
 function sha256(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
-}
-
-export function resolveOfficialBulletinVerificationOrigin(
-  environment: Record<string, string | undefined> = process.env,
-): string | null {
-  const raw = String(environment.OFFICIAL_BULLETIN_VERIFICATION_ORIGIN ?? '').trim();
-  if (!raw) return null;
-  try {
-    const url = new URL(raw);
-    if (
-      url.protocol !== 'https:'
-      || url.username
-      || url.password
-      || url.hash
-      || url.pathname !== '/'
-      || url.search
-    ) return null;
-    return url.origin;
-  } catch {
-    return null;
-  }
 }
 
 export function buildOfficialBulletinVerificationUrl(

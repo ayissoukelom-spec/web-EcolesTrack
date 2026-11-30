@@ -88,6 +88,9 @@ import type {
 import {
   getOfficialBulletinLocalIssuanceGateState,
 } from './officialBulletinLocalIssuanceGuard.ts';
+import {
+  getOfficialBulletinAutomaticIssuanceGateState,
+} from './officialBulletinAutomaticIssuanceGuard.ts';
 
 export const OFFICIAL_BULLETIN_REGISTRY_WRITES_ENABLED = false;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -711,7 +714,7 @@ export interface OfficialBulletinSecureIssuanceDependencies {
   readonly publicationRegistry: OfficialBulletinPublicationRegistry;
   readonly encryptedArchive: OfficialBulletinEncryptedArchiveService;
   readonly dataProvider: BulletinPdfDataProvider;
-  readonly environment?: OfficialBulletinKeyringEnvironment;
+  readonly environment?: OfficialBulletinIssuanceEnvironment;
   readonly keyring?: OfficialBulletinKeyring;
   readonly assertionKeyring?: OfficialBulletinAssertionKeyring;
   readonly qrTokenCipher?: OfficialBulletinQrTokenCipher;
@@ -720,6 +723,9 @@ export interface OfficialBulletinSecureIssuanceDependencies {
     onDiagnosticSubstage?: (substage: string) => void,
   ) => Promise<OfficialBulletinSnapshotRenderResourceInput>;
 }
+
+export type OfficialBulletinIssuanceEnvironment = OfficialBulletinKeyringEnvironment
+  & Readonly<Record<string, string | undefined>>;
 
 function firstDatabaseRow(result: unknown): Record<string, unknown> {
   if (!result || typeof result !== 'object' || !('rows' in result)) {
@@ -1606,7 +1612,7 @@ export interface OfficialBulletinIssuanceServiceDependencies {
   readonly publicationRegistry?: OfficialBulletinPublicationRegistry;
   readonly encryptedArchive?: OfficialBulletinEncryptedArchiveService;
   readonly dataProvider?: BulletinPdfDataProvider;
-  readonly environment?: OfficialBulletinKeyringEnvironment;
+  readonly environment?: OfficialBulletinIssuanceEnvironment;
   readonly trustRegistry?: OfficialBulletinTrustRegistry;
   readonly qrTokenCipher?: OfficialBulletinQrTokenCipher;
   readonly assertionKeyring?: OfficialBulletinAssertionKeyring;
@@ -1764,8 +1770,10 @@ function assertRegistryWritesEnabled(): void {
   }
 }
 
-function assertLocalOfficialBulletinIssuanceEnabled(): void {
-  const gateState = getOfficialBulletinLocalIssuanceGateState();
+function assertLocalOfficialBulletinIssuanceEnabled(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): void {
+  const gateState = getOfficialBulletinLocalIssuanceGateState(environment);
   if (gateState === 'authorization_required') {
     throw new OfficialBulletinIssuanceServiceError(
       'OFFICIAL_BULLETIN_REGISTRY_WRITES_DISABLED',
@@ -1778,6 +1786,34 @@ function assertLocalOfficialBulletinIssuanceEnabled(): void {
       'Local official bulletin issuance preconditions are not satisfied.',
     );
   }
+}
+
+function assertAutomaticOfficialBulletinIssuanceEnabled(
+  gateState: ReturnType<typeof getOfficialBulletinAutomaticIssuanceGateState>,
+): void {
+  if (gateState === 'enabled') return;
+  if (gateState === 'automatic_disabled') {
+    throw new OfficialBulletinIssuanceServiceError(
+      'OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_DISABLED',
+      'Automatic official bulletin issuance is disabled by the server configuration.',
+    );
+  }
+  if (gateState === 'local_authorization_required') {
+    throw new OfficialBulletinIssuanceServiceError(
+      'OFFICIAL_BULLETIN_REGISTRY_WRITES_DISABLED',
+      'Local official bulletin issuance requires its separate explicit authorization.',
+    );
+  }
+  if (gateState === 'local_preconditions_failed') {
+    throw new OfficialBulletinIssuanceServiceError(
+      'OFFICIAL_BULLETIN_LOCAL_ISSUANCE_NOT_ALLOWED',
+      'Local official bulletin issuance preconditions are not satisfied.',
+    );
+  }
+  throw new OfficialBulletinIssuanceServiceError(
+    'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
+    'Hosted automatic issuance requires the authorized runtime, S3 archive, keyrings and public verification configuration.',
+  );
 }
 
 type OfficialBulletinRectificationRegistry = Pick<
@@ -3288,23 +3324,38 @@ export function registerOfficialBulletinSecureIssuanceRoutes(
       const canRead = Boolean(dependencies.recoveryReader && dependencies.encryptedArchive);
       const canReadHistory = Boolean(dependencies.recoveryReader);
       const localGateState = getOfficialBulletinLocalIssuanceGateState();
+      const automaticIssuanceEnabled =
+        process.env.OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED === 'true';
+      const issuanceGateState = automaticIssuanceEnabled
+        ? getOfficialBulletinAutomaticIssuanceGateState(
+          process.env,
+          Boolean(dependencies.orchestrator && dependencies.recoveryReader && dependencies.encryptedArchive),
+        )
+        : localGateState === 'enabled'
+          ? 'enabled'
+          : localGateState === 'authorization_required'
+            ? 'local_authorization_required'
+            : 'local_preconditions_failed';
       const canIssue = Boolean(
-        localGateState === 'enabled'
+        issuanceGateState === 'enabled'
         && dependencies.orchestrator
         && canRead,
       );
-      const gateCode = localGateState === 'authorization_required'
+      const gateCode = issuanceGateState === 'local_authorization_required'
         ? 'OFFICIAL_BULLETIN_REGISTRY_WRITES_DISABLED'
-        : localGateState === 'preconditions_failed'
+        : issuanceGateState === 'local_preconditions_failed'
           ? 'OFFICIAL_BULLETIN_LOCAL_ISSUANCE_NOT_ALLOWED'
-          : null;
+          : issuanceGateState === 'hosted_configuration_required'
+            ? 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED'
+            : issuanceGateState === 'automatic_disabled'
+              ? 'OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_DISABLED'
+              : null;
       response.setHeader('Cache-Control', 'private, no-store');
       response.json({
         canRead,
         canReadHistory,
         canIssue,
-        automaticIssuanceEnabled:
-          process.env.OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED === 'true',
+        automaticIssuanceEnabled,
         verificationEnabled: process.env.OFFICIAL_BULLETIN_PUBLIC_VERIFICATION_ENABLED === 'true',
         issueCode: gateCode ?? (canIssue ? null : 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED'),
         duplicateAvailable: canIssue,
@@ -4583,6 +4634,32 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
     ?? loadOfficialBulletinQrTokenCipher(environment);
   const loadRenderResources = dependencies.renderResourceLoader
     ?? loadOfficialBulletinSnapshotRenderResources;
+  const automaticRuntimeServicesConfigured = (): boolean => Boolean(
+    dependencies.encryptedArchive
+    && dependencies.dataProvider?.getById
+    && dependencies.publicationRegistry.readHistory
+    && dependencies.publicationRegistry.readPreparationRecovery
+    && dependencies.publicationRegistry.readIssuanceRecovery
+    && dependencies.publicationRegistry.reserveAutomaticOperation,
+  );
+  const assertSecureIssuancePathEnabled = (): void => {
+    if (environment.OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED !== 'true') {
+      assertLocalOfficialBulletinIssuanceEnabled(environment);
+      return;
+    }
+
+    const gateState = getOfficialBulletinAutomaticIssuanceGateState(
+      environment,
+      automaticRuntimeServicesConfigured(),
+    );
+    assertAutomaticOfficialBulletinIssuanceEnabled(gateState);
+
+    if (getOfficialBulletinLocalIssuanceGateState(environment) !== 'enabled') {
+      getAssertionKeyring();
+      getSigningKeyring();
+      getQrTokenCipher();
+    }
+  };
 
   return {
     async issueFirst(
@@ -4604,7 +4681,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         targetSchoolId: input.targetSchoolId,
         action: 'issue',
       });
-      assertLocalOfficialBulletinIssuanceEnabled();
+      assertSecureIssuancePathEnabled();
       if (!input.recoverExisting) assertIdempotencyKey(input.idempotencyKey);
       if (
         !isPositiveSafeInteger(input.sourceBulletinId)
@@ -6126,7 +6203,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         targetSchoolId: input.targetSchoolId,
         action: 'issue',
       });
-      assertLocalOfficialBulletinIssuanceEnabled();
+      assertSecureIssuancePathEnabled();
       assertIdempotencyKey(input.idempotencyKey);
       if (
         !isPositiveSafeInteger(input.versionId)
@@ -6848,13 +6925,13 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         targetSchoolId: input.targetSchoolId,
         action: 'issue',
       });
-      if (process.env.OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED !== 'true') {
+      if (environment.OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED !== 'true') {
         throw new OfficialBulletinIssuanceServiceError(
           'OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_DISABLED',
           'Automatic official bulletin issuance is disabled by the server configuration.',
         );
       }
-      assertLocalOfficialBulletinIssuanceEnabled();
+      assertSecureIssuancePathEnabled();
       assertIdempotencyKey(input.idempotencyKey);
       if (
         !isPositiveSafeInteger(input.targetSchoolId)
