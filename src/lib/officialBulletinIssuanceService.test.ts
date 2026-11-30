@@ -13,13 +13,16 @@ import {
   registerOfficialBulletinSecureIssuanceRoutes,
   resolveCompletedOfficialBulletinStatus,
 } from './officialBulletinIssuanceService.ts';
+import type { BulletinPdfData } from './bulletinPdfApi.ts';
 import type {
   OfficialBulletinIssuanceRegistry,
+  OfficialBulletinPublicationRegistry,
   OfficialBulletinRectificationService,
   RectifyOfficialBulletinInput,
 } from './officialBulletinIssuanceService.ts';
 import type { OfficialBulletinArchiveIdentity } from './officialBulletinArchiveService.ts';
 import type { OfficialBulletinIssuanceRecord } from './officialBulletinFoundation.ts';
+import { createOfficialBulletinAcademicFingerprintV2 } from './officialBulletinSnapshotV1.ts';
 
 vi.mock('../db/index.ts', () => ({ db: {} }));
 
@@ -81,6 +84,176 @@ function superAdminRequest(): AuthRequest {
       },
     },
   } as unknown as AuthRequest;
+}
+
+function schoolAdminRequest(schoolId: number): AuthRequest {
+  const user = superAdminRequest().user!;
+  return {
+    user: {
+      ...user,
+      role: 'school_admin',
+      schoolId,
+      accessContext: {
+        kind: 'local',
+        identity: { userId: user.id },
+        active: { schoolId, role: 'school_admin' },
+        membershipId: 3,
+      } as never,
+    },
+  } as unknown as AuthRequest;
+}
+
+const automaticIdempotencyKey = 'b6dbb8b2-9eb3-4ee2-86f0-c55151dd9f6b';
+const reservedPreparationId = 'c6dbb8b2-9eb3-4ee2-86f0-c55151dd9f6b';
+const reservedVersionId = 901;
+
+function automaticIssuanceSource(): BulletinPdfData {
+  return {
+    id: 41,
+    schoolId: 5,
+    studentId: 12,
+    studentName: 'Test Student',
+    studentGender: null,
+    studentStatus: null,
+    classId: 6,
+    className: '6e A',
+    classStudentCount: 1,
+    schoolName: 'Test School',
+    school: { name: 'Test School', officialName: 'Test School' },
+    schoolYearId: 3,
+    schoolYearName: '2025-2026',
+    termId: 2,
+    termName: 'Trimestre 1',
+    average: 12,
+    totalPoints: 12,
+    totalCoefficients: 1,
+    rank: 1,
+    mention: null,
+    appreciation: null,
+    absences: 0,
+    retards: 0,
+    generatedAt: null,
+    lines: [],
+  };
+}
+
+function hostedAutomaticIssuanceEnvironment() {
+  return {
+    NODE_ENV: 'production',
+    APP_ENV: 'staging',
+    DEPLOYMENT_ENV: 'staging',
+    SQL_HOST: 'ecolestaging-db.internal',
+    SQL_DB_NAME: 'ecoletrack_staging_db',
+    SQL_USER: 'ecoletrack_web_runtime',
+    ECOLETRACK_RESTRICTED_DB_RUNTIME: 'true',
+    FILE_STORAGE_PROVIDER: 's3',
+    OFFICIAL_BULLETIN_ARCHIVE_STORAGE: 's3',
+    S3_BUCKET: 'ecoletrack-staging',
+    S3_REGION: 'auto',
+    S3_ENDPOINT: 'https://account.r2.cloudflarestorage.com',
+    S3_ACCESS_KEY_ID: 'test-access-key',
+    S3_SECRET_ACCESS_KEY: 'test-secret-key',
+    S3_FORCE_PATH_STYLE: 'true',
+    OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED: 'true',
+    OFFICIAL_BULLETIN_PUBLIC_VERIFICATION_ENABLED: 'true',
+    OFFICIAL_BULLETIN_VERIFICATION_ORIGIN: 'https://staging.example.test',
+  };
+}
+
+function automaticIssuanceHistory(
+  preparations: Array<Record<string, unknown>>,
+  versions: Array<Record<string, unknown>> = [],
+) {
+  return {
+    identity: {
+      school_id: 5,
+      student_id: 12,
+      academic_year_id: 3,
+      term_id: 2,
+    },
+    preparations,
+    issuances: [],
+    versions,
+    events: [],
+  };
+}
+
+function automaticPreparationRecord(
+  state: string,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    preparationId: reservedPreparationId,
+    preparationKey: automaticIdempotencyKey,
+    requestSha256: createOfficialBulletinAcademicFingerprintV2(automaticIssuanceSource()),
+    versionId: reservedVersionId,
+    state,
+    ...overrides,
+  };
+}
+
+function createAutomaticIssuanceHarness(input: {
+  readonly history: unknown;
+  readonly reservation?: unknown;
+  readonly request?: AuthRequest;
+}) {
+  const source = automaticIssuanceSource();
+  const digest = createOfficialBulletinAcademicFingerprintV2(source);
+  const readHistory = vi.fn(async () => input.history);
+  const readPreparationRecovery = vi.fn(async () => null);
+  const readIssuanceRecovery = vi.fn(async () => null);
+  const reserveAutomaticOperation = vi.fn(async (
+    _reservationInput: Parameters<
+      OfficialBulletinPublicationRegistry['reserveAutomaticOperation']
+    >[0],
+  ) => input.reservation ?? ({
+    decision: 'recovered_preparation',
+    preparationId: reservedPreparationId,
+    issuanceId: null,
+    officialBulletinId: 501,
+    officialNumber: 'ETB-000000501',
+    versionId: reservedVersionId,
+    versionNumber: 1,
+    copyKind: 'first',
+    copyNumber: 1,
+    operationState: 'reserved',
+    replayed: true,
+  }));
+  const reservePreparation = vi.fn();
+  const loadVersionContext = vi.fn(async () => {
+    throw new Error('Version context should not be read in this test.');
+  });
+  const dataProviderGetById = vi.fn(async () => source);
+  const orchestrator = createOfficialBulletinSecureIssuanceOrchestrator({
+    issuanceRegistry: { loadVersionContext } as never,
+    publicationRegistry: {
+      readHistory,
+      readPreparationRecovery,
+      readIssuanceRecovery,
+      reserveAutomaticOperation,
+      reservePreparation,
+    } as never,
+    encryptedArchive: {} as never,
+    dataProvider: { getById: dataProviderGetById } as never,
+    environment: hostedAutomaticIssuanceEnvironment(),
+    assertionKeyring: {
+      createV2: vi.fn(() => ({ encoded: 'test-assertion' })),
+    } as never,
+    keyring: {} as never,
+    qrTokenCipher: {} as never,
+  });
+
+  return {
+    digest,
+    source,
+    orchestrator,
+    readHistory,
+    reserveAutomaticOperation,
+    reservePreparation,
+    loadVersionContext,
+    dataProviderGetById,
+    request: input.request ?? superAdminRequest(),
+  };
 }
 
 function useLocalOfficialBulletinDiagnosticEnvironment(): void {
@@ -257,6 +430,303 @@ describe('official bulletin issuance and rectification', () => {
       duplicateAvailable: false,
       duplicateCode: 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
     });
+  });
+
+  it('resumes a reserved preparation without reading its not-yet-created version', async () => {
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([
+        automaticPreparationRecord('reserved'),
+      ]),
+    });
+    const resumeReached = new Error('Stop after verifying the resume handoff.');
+    const issueFirst = vi.spyOn(harness.orchestrator, 'issueFirst')
+      .mockRejectedValue(resumeReached);
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toBe(resumeReached);
+
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(harness.reserveAutomaticOperation).toHaveBeenCalledTimes(1);
+    expect(harness.reserveAutomaticOperation.mock.calls[0]?.[0]).toMatchObject({
+      idempotencyKey: automaticIdempotencyKey,
+      requestSha256: harness.digest,
+    });
+    expect(harness.reservePreparation).not.toHaveBeenCalled();
+    expect(issueFirst).toHaveBeenCalledTimes(1);
+    expect(issueFirst.mock.calls[0]?.[0]).toMatchObject({
+      sourceBulletinId: 41,
+      automaticRequestSha256: harness.digest,
+      idempotencyKey: automaticIdempotencyKey,
+      resume: { preparationId: reservedPreparationId },
+    });
+  });
+
+  it('refuses to resume when the source no longer matches the reserved academic fingerprint', async () => {
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([
+        automaticPreparationRecord('reserved', {
+          requestSha256: '0'.repeat(64),
+        }),
+      ]),
+    });
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toMatchObject({ code: 'OFFICIAL_BULLETIN_SOURCE_MISMATCH' });
+
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(harness.reserveAutomaticOperation).not.toHaveBeenCalled();
+    expect(harness.reservePreparation).not.toHaveBeenCalled();
+  });
+
+  it('refuses an incompatible idempotency key before reserving or reading a version', async () => {
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([
+        automaticPreparationRecord('reserved', {
+          preparationKey: 'b6dbb8b2-9eb3-4ee2-86f0-c55151dd9f6c',
+        }),
+      ]),
+    });
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toMatchObject({
+      code: 'OFFICIAL_BULLETIN_OPERATION_IN_PROGRESS',
+      status: 409,
+    });
+
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(harness.dataProviderGetById).not.toHaveBeenCalled();
+    expect(harness.reserveAutomaticOperation).not.toHaveBeenCalled();
+  });
+
+  it('rejects a school-admin context outside the requested school before reading history', async () => {
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([
+        automaticPreparationRecord('reserved'),
+      ]),
+      request: schoolAdminRequest(6),
+    });
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toMatchObject({ code: 'OFFICIAL_BULLETIN_ACTION_FORBIDDEN' });
+
+    expect(harness.readHistory).not.toHaveBeenCalled();
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(harness.reserveAutomaticOperation).not.toHaveBeenCalled();
+  });
+
+  it.each(['prepared', 'published', 'completed'])(
+    'still reads the materialized version for a %s preparation',
+    async (state) => {
+      const harness = createAutomaticIssuanceHarness({
+        history: automaticIssuanceHistory([
+          automaticPreparationRecord(state),
+        ]),
+      });
+
+      await expect(harness.orchestrator.issueAutomatically({
+        request: harness.request,
+        targetSchoolId: 5,
+        studentId: 12,
+        academicYearId: 3,
+        termId: 2,
+        sourceBulletinId: 41,
+        idempotencyKey: automaticIdempotencyKey,
+      })).rejects.toThrow('Version context should not be read in this test.');
+
+      expect(harness.loadVersionContext).toHaveBeenCalledWith(reservedVersionId, 'test-assertion');
+      expect(harness.reserveAutomaticOperation).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['reserved without an allocated version ID', 'reserved', { versionId: null }],
+    ['an unsupported state', 'preparing', {}],
+  ])('refuses an incoherent preparation state: %s', async (_label, state, overrides) => {
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([
+        automaticPreparationRecord(state, overrides),
+      ]),
+    });
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toMatchObject({ code: 'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT' });
+
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(harness.reserveAutomaticOperation).not.toHaveBeenCalled();
+  });
+
+  it('refuses a reserved preparation whose version is already present in history', async () => {
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory(
+        [automaticPreparationRecord('reserved')],
+        [{ id: reservedVersionId, version_number: 1 }],
+      ),
+    });
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toMatchObject({ code: 'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT' });
+
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(harness.reserveAutomaticOperation).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['preparation', { preparationId: 'd6dbb8b2-9eb3-4ee2-86f0-c55151dd9f6b' }],
+    ['version', { versionId: reservedVersionId + 1 }],
+  ])('refuses a recovered reservation whose %s ID changed', async (_label, changedId) => {
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([
+        automaticPreparationRecord('reserved'),
+      ]),
+      reservation: {
+        decision: 'recovered_preparation',
+        preparationId: reservedPreparationId,
+        issuanceId: null,
+        officialBulletinId: 501,
+        officialNumber: 'ETB-000000501',
+        versionId: reservedVersionId,
+        versionNumber: 1,
+        copyKind: 'first',
+        copyNumber: 1,
+        operationState: 'reserved',
+        replayed: true,
+        ...changedId,
+      },
+    });
+    const issueFirst = vi.spyOn(harness.orchestrator, 'issueFirst');
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toMatchObject({ code: 'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT' });
+
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(harness.reservePreparation).not.toHaveBeenCalled();
+    expect(issueFirst).not.toHaveBeenCalled();
+  });
+
+  it('keeps the normal first-issuance path when no preparation exists', async () => {
+    const newPreparationId = 'd6dbb8b2-9eb3-4ee2-86f0-c55151dd9f6b';
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([]),
+      reservation: {
+        decision: 'first_issuance_reserved',
+        preparationId: newPreparationId,
+        issuanceId: null,
+        officialBulletinId: 501,
+        officialNumber: 'ETB-000000501',
+        versionId: reservedVersionId,
+        versionNumber: 1,
+        copyKind: 'first',
+        copyNumber: 1,
+        operationState: 'reserved',
+        replayed: false,
+      },
+    });
+    const resumeReached = new Error('Stop after verifying the first-issuance handoff.');
+    const issueFirst = vi.spyOn(harness.orchestrator, 'issueFirst')
+      .mockRejectedValue(resumeReached);
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toBe(resumeReached);
+
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(issueFirst.mock.calls[0]?.[0]).toMatchObject({
+      sourceBulletinId: 41,
+      automaticRequestSha256: harness.digest,
+      idempotencyKey: automaticIdempotencyKey,
+      resume: { preparationId: newPreparationId },
+    });
+    expect(harness.reservePreparation).not.toHaveBeenCalled();
+  });
+
+  it('does not read a version for an abandoned preparation', async () => {
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([
+        automaticPreparationRecord('abandoned'),
+      ]),
+      reservation: {
+        decision: 'operation_abandoned',
+        preparationId: reservedPreparationId,
+        issuanceId: null,
+        officialBulletinId: 501,
+        officialNumber: 'ETB-000000501',
+        versionId: reservedVersionId,
+        versionNumber: 1,
+        copyKind: 'first',
+        copyNumber: 1,
+        operationState: 'abandoned',
+        replayed: true,
+      },
+    });
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toMatchObject({ code: 'OFFICIAL_BULLETIN_OPERATION_ABANDONED' });
+
+    expect(harness.loadVersionContext).not.toHaveBeenCalled();
+    expect(harness.dataProviderGetById).toHaveBeenCalledTimes(1);
+    expect(harness.reserveAutomaticOperation).toHaveBeenCalledTimes(1);
   });
 
   it('logs safe correlated diagnostics for route failures only in local development', async () => {

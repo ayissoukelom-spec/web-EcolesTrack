@@ -7245,6 +7245,10 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
       let legacyPreparationRequestSha256: string | undefined;
       let sourceBulletinId = input.sourceBulletinId;
       let trustedSourceData: BulletinPdfData | undefined;
+      let matchingReservedPreparation: {
+        readonly preparationId: string;
+        readonly versionId: number;
+      } | null = null;
 
       if (matchingPreparation) {
         requestSha256 = parseRegistryString(
@@ -7257,9 +7261,53 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
             'The persisted preparation request digest is invalid.',
           );
         }
+        const preparationState = parseRegistryString(
+          matchingPreparation.state,
+          'existing preparation state',
+        );
         const preparedVersionId = parsePositiveSafeInteger(matchingPreparation.versionId);
-        if (preparedVersionId !== undefined) {
+        const versionAlreadyMaterialized = preparedVersionId !== undefined
+          && versions.some(
+            (version) => parsePositiveSafeInteger(version.id) === preparedVersionId,
+          );
+        if (preparationState === 'reserved') {
+          if (preparedVersionId === undefined) {
+            throw new OfficialBulletinIssuanceServiceError(
+              'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT',
+              'A reserved preparation is missing its allocated version ID.',
+            );
+          }
+          if (versionAlreadyMaterialized) {
+            throw new OfficialBulletinIssuanceServiceError(
+              'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT',
+              'A reserved preparation already has a materialized official version.',
+            );
+          }
+          matchingReservedPreparation = {
+            preparationId: parseRegistryString(
+              matchingPreparation.preparationId,
+              'reserved preparation ID',
+            ),
+            versionId: preparedVersionId,
+          };
+        } else if (['prepared', 'published', 'completed'].includes(preparationState)) {
+          if (preparedVersionId === undefined) {
+            throw new OfficialBulletinIssuanceServiceError(
+              'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT',
+              'A materialized preparation is missing its version ID.',
+            );
+          }
           context = await loadVersionContext(preparedVersionId);
+        } else if (preparationState !== 'abandoned') {
+          throw new OfficialBulletinIssuanceServiceError(
+            'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT',
+            'The existing preparation has an unsupported state.',
+          );
+        } else if (versionAlreadyMaterialized) {
+          throw new OfficialBulletinIssuanceServiceError(
+            'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT',
+            'An abandoned preparation already has a materialized official version.',
+          );
         }
         if (sourceBulletinId === undefined && context?.version.sourceBulletinId !== null) {
           sourceBulletinId = context?.version.sourceBulletinId ?? undefined;
@@ -7648,6 +7696,36 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         requestSha256,
         assertion: reservationAssertion,
       });
+
+      if (
+        matchingReservedPreparation !== null
+        && [
+          'first_issuance_reserved',
+          'new_version_reserved',
+          'recovered_preparation',
+          'already_completed',
+          'duplicate_reserved',
+          'recovered_issuance',
+        ]
+          .includes(reservation.decision)
+      ) {
+        if (
+          !(
+            reservation.decision === 'recovered_preparation'
+            || (
+              reservation.decision === 'already_completed'
+              && reservation.copyKind === 'first'
+            )
+          )
+          || reservation.preparationId !== matchingReservedPreparation.preparationId
+          || reservation.versionId !== matchingReservedPreparation.versionId
+        ) {
+          throw new OfficialBulletinIssuanceServiceError(
+            'OFFICIAL_BULLETIN_REGISTRY_INCONSISTENT',
+            'The reservation did not recover the existing reserved preparation and version IDs.',
+          );
+        }
+      }
 
       if (
         reservation.decision === 'first_issuance_reserved'
