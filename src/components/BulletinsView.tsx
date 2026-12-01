@@ -33,6 +33,7 @@ import BulletinDetailView from './bulletins/BulletinDetail.tsx';
 import BulletinActions from './bulletins/BulletinActions.tsx';
 import {
   calculateClassAverage,
+  calculateSubjectBreakdownFromCalculationSnapshot,
   calculateTypeWeightedAverage,
   findSubjectsMissingValidComposition,
   formatMissingCompositionMessage,
@@ -43,6 +44,11 @@ import {
   resolveSubjectCoefficientFromMonthlyEvaluations,
   selectBulletinEvaluationsForMonth,
 } from '../lib/bulletinService.ts';
+import {
+  subjectRuleKey,
+  type InterrogationBySubject,
+  type InterrogationRule,
+} from '../lib/bulletinCalculation.ts';
 
 interface BulletinsViewProps {
   schoolsList: School[];
@@ -64,6 +70,70 @@ interface BulletinsViewProps {
 }
 
 const parentCacheKey = (uid: string) => `ecoletrack_parent_bulletin_ids_${uid}`;
+
+const isPositiveSubjectId = (value: number | null | undefined): value is number => (
+  Number.isSafeInteger(value) && Number(value) > 0
+);
+
+type InterrogationCandidateEvaluation = Pick<Evaluation, 'id' | 'subjectId'>;
+
+const createAllInterrogationRules = (evaluations: InterrogationCandidateEvaluation[]): InterrogationBySubject => {
+  const rules: InterrogationBySubject = {};
+  evaluations.forEach((evaluation) => {
+    if (isPositiveSubjectId(evaluation.subjectId)) {
+      rules[subjectRuleKey(evaluation.subjectId)] = { mode: 'all' };
+    }
+  });
+  return rules;
+};
+
+const getInterrogationCandidateCounts = (evaluations: InterrogationCandidateEvaluation[]): Map<number, number> => {
+  const evaluationIdsBySubject = new Map<number, Set<number>>();
+  evaluations.forEach((evaluation) => {
+    if (!isPositiveSubjectId(evaluation.subjectId)) return;
+    const ids = evaluationIdsBySubject.get(evaluation.subjectId) ?? new Set<number>();
+    ids.add(evaluation.id);
+    evaluationIdsBySubject.set(evaluation.subjectId, ids);
+  });
+  return new Map(Array.from(evaluationIdsBySubject, ([subjectId, ids]) => [subjectId, ids.size]));
+};
+
+const reconcileInterrogationRules = (
+  evaluations: InterrogationCandidateEvaluation[],
+  existingRules: InterrogationBySubject,
+): { rules: InterrogationBySubject; adjusted: boolean } => {
+  const rules: InterrogationBySubject = {};
+  const candidateCounts = getInterrogationCandidateCounts(evaluations);
+  let adjusted = false;
+  candidateCounts.forEach((count, subjectId) => {
+    const key = subjectRuleKey(subjectId);
+    const existing = existingRules[key];
+    if (existing?.mode === 'best_n' && existing.count >= count) {
+      rules[key] = { mode: 'all' };
+      adjusted = true;
+      return;
+    }
+    rules[key] = existing ?? { mode: 'all' };
+  });
+  if (Object.entries(existingRules).some(([key, rule]) => !(key in rules) && rule.mode === 'best_n')) adjusted = true;
+  return { rules, adjusted };
+};
+
+const getEffectiveInterrogationRules = (
+  evaluations: InterrogationCandidateEvaluation[],
+  configuredRules: InterrogationBySubject,
+): InterrogationBySubject => {
+  const effective: InterrogationBySubject = {};
+  const candidateCounts = getInterrogationCandidateCounts(evaluations);
+  candidateCounts.forEach((count, subjectId) => {
+    const key = subjectRuleKey(subjectId);
+    const rule = configuredRules[key];
+    effective[key] = rule?.mode === 'best_n' && rule.count < count
+      ? rule
+      : { mode: 'all' };
+  });
+  return effective;
+};
 
 interface OfficialBulletinAvailability {
   canReadHistory: boolean;
@@ -519,6 +589,16 @@ export default function BulletinsView({
   const [generateTermId, setGenerateTermId] = useState<string>('');
   const [generateMonthId, setGenerateMonthId] = useState<string>('');
   const [evaluationTypeFilter, setEvaluationTypeFilter] = useState<MonthlyEvaluationTypeFilter>('all');
+  const [interrogationRuleConfiguration, setInterrogationRuleConfiguration] = useState<'classic' | 'monthly'>('classic');
+  const [classicInterrogationRulesState, setClassicInterrogationRulesState] = useState<{
+    contextKey: string;
+    rules: InterrogationBySubject;
+  }>({ contextKey: '', rules: {} });
+  const [monthlyInterrogationRulesState, setMonthlyInterrogationRulesState] = useState<{
+    contextKey: string;
+    rules: InterrogationBySubject;
+  }>({ contextKey: '', rules: {} });
+  const [interrogationRulesNotice, setInterrogationRulesNotice] = useState<string | null>(null);
   const [monthlySelectionState, setMonthlySelectionState] = useState<{ contextKey: string; ids: number[] }>({
     contextKey: '',
     ids: [],
@@ -737,6 +817,10 @@ export default function BulletinsView({
   const monthlySelectionContextKey = monthlySchoolId && selectedGenerateClass && generateTermId
     ? `${monthlySchoolId}:${selectedGenerateClass.id}:${selectedGenerateClass.academicYearId}:${generateTermId}`
     : '';
+  const classicInterrogationContextKey = monthlySelectionContextKey;
+  const monthlyInterrogationContextKey = monthlySelectionContextKey && generateMonthId
+    ? `${monthlySelectionContextKey}:${generateMonthId.slice(0, 7)}`
+    : '';
   const monthlySelectedEvaluationIds = monthlySelectionState.contextKey === monthlySelectionContextKey
     ? monthlySelectionState.ids
     : [];
@@ -760,19 +844,162 @@ export default function BulletinsView({
     return true;
   }), [evaluationTypeFilter, generateEvaluations, generateMonthId]);
 
+  const classicInterrogationCandidates = useMemo(() => generateEvaluations.filter((evaluation) => (
+    normalizeEvaluationType(evaluation.type) === 'interrogation'
+    && (evaluationValidationOverrides[evaluation.id] ?? evaluation.countInBulletin !== false)
+    && isPositiveSubjectId(evaluation.subjectId)
+  )), [evaluationValidationOverrides, generateEvaluations]);
+
+  const monthlyInterrogationCandidates = useMemo(() => {
+    if (!monthlySelectionContextKey || !monthlySchoolId || !selectedGenerateClass || !generateTermId) return [];
+    const [yearText, monthText] = generateMonthId.split('-');
+    const year = Number(yearText);
+    const month = Number(monthText);
+    if (!Number.isSafeInteger(year) || year <= 0 || !Number.isSafeInteger(month) || month < 1 || month > 12) return [];
+    return selectBulletinEvaluationsForMonth(evaluationsList, {
+      year,
+      month,
+      schoolId: monthlySchoolId,
+      classId: selectedGenerateClass.id,
+      termId: Number(generateTermId),
+      selectedEvaluationIds: monthlySelectedEvaluationIds,
+    }).filter((evaluation) => (
+      normalizeEvaluationType(evaluation.type) === 'interrogation'
+      && isPositiveSubjectId(evaluation.subjectId)
+    ));
+  }, [
+    evaluationsList,
+    generateMonthId,
+    generateTermId,
+    monthlySchoolId,
+    monthlySelectedEvaluationIds,
+    monthlySelectionContextKey,
+    selectedGenerateClass,
+  ]);
+
+  useEffect(() => {
+    if (classicInterrogationRulesState.contextKey !== classicInterrogationContextKey) {
+      setClassicInterrogationRulesState({
+        contextKey: classicInterrogationContextKey,
+        rules: createAllInterrogationRules(classicInterrogationCandidates),
+      });
+      setInterrogationRulesNotice(null);
+      return;
+    }
+    const reconciled = reconcileInterrogationRules(classicInterrogationCandidates, classicInterrogationRulesState.rules);
+    if (JSON.stringify(reconciled.rules) !== JSON.stringify(classicInterrogationRulesState.rules)) {
+      setClassicInterrogationRulesState({
+        contextKey: classicInterrogationContextKey,
+        rules: reconciled.rules,
+      });
+    }
+    if (reconciled.adjusted) {
+      setInterrogationRulesNotice('Le nombre d’interrogations candidates a changé. Les règles devenues incompatibles ont été réinitialisées sur « Toutes les interrogations ».');
+    }
+  }, [classicInterrogationCandidates, classicInterrogationContextKey, classicInterrogationRulesState]);
+
+  useEffect(() => {
+    if (monthlyInterrogationRulesState.contextKey !== monthlyInterrogationContextKey) {
+      setMonthlyInterrogationRulesState({
+        contextKey: monthlyInterrogationContextKey,
+        rules: createAllInterrogationRules(monthlyInterrogationCandidates),
+      });
+      setInterrogationRulesNotice(null);
+      return;
+    }
+    const reconciled = reconcileInterrogationRules(monthlyInterrogationCandidates, monthlyInterrogationRulesState.rules);
+    if (JSON.stringify(reconciled.rules) !== JSON.stringify(monthlyInterrogationRulesState.rules)) {
+      setMonthlyInterrogationRulesState({
+        contextKey: monthlyInterrogationContextKey,
+        rules: reconciled.rules,
+      });
+    }
+    if (reconciled.adjusted) {
+      setInterrogationRulesNotice('Le nombre d’interrogations candidates a changé. Les règles devenues incompatibles ont été réinitialisées sur « Toutes les interrogations ».');
+    }
+  }, [monthlyInterrogationCandidates, monthlyInterrogationContextKey, monthlyInterrogationRulesState]);
+
+  const configuredClassicInterrogationRules = classicInterrogationRulesState.contextKey === classicInterrogationContextKey
+    ? classicInterrogationRulesState.rules
+    : createAllInterrogationRules(classicInterrogationCandidates);
+  const configuredMonthlyInterrogationRules = monthlyInterrogationRulesState.contextKey === monthlyInterrogationContextKey
+    ? monthlyInterrogationRulesState.rules
+    : createAllInterrogationRules(monthlyInterrogationCandidates);
+  const classicInterrogationRules = getEffectiveInterrogationRules(
+    classicInterrogationCandidates,
+    configuredClassicInterrogationRules,
+  );
+  const monthlyInterrogationRules = getEffectiveInterrogationRules(
+    monthlyInterrogationCandidates,
+    configuredMonthlyInterrogationRules,
+  );
+  const activeInterrogationCandidates = interrogationRuleConfiguration === 'classic'
+    ? classicInterrogationCandidates
+    : monthlyInterrogationCandidates;
+  const activeInterrogationRules = interrogationRuleConfiguration === 'classic'
+    ? classicInterrogationRules
+    : monthlyInterrogationRules;
+
   const evaluationGroups = useMemo(() => {
-    const groups = new Map<string, Evaluation[]>();
-    displayedEvaluations.forEach((evaluation) => {
+    const displayedIds = new Set(displayedEvaluations.map((evaluation) => evaluation.id));
+    const candidateCounts = getInterrogationCandidateCounts(activeInterrogationCandidates);
+    const groups = new Map<string, {
+      key: string;
+      subject: string;
+      evaluations: Evaluation[];
+      candidateCount: number;
+      subjectId: number | null;
+    }>();
+    generateEvaluations.forEach((evaluation) => {
       const subject = String(evaluation.subject || '').trim() || 'Matiere non renseignee';
-      const group = groups.get(subject) ?? [];
-      group.push(evaluation);
-      groups.set(subject, group);
+      const subjectId = isPositiveSubjectId(evaluation.subjectId) ? evaluation.subjectId : null;
+      const key = subjectId == null ? `legacy:${subject}` : `subject:${subjectId}`;
+      const group = groups.get(key) ?? {
+        key,
+        subject,
+        evaluations: [],
+        candidateCount: subjectId == null ? 0 : candidateCounts.get(subjectId) ?? 0,
+        subjectId,
+      };
+      if (displayedIds.has(evaluation.id)) group.evaluations.push(evaluation);
+      groups.set(key, group);
     });
-    return Array.from(groups.entries()).map(([subject, evaluations]) => ({ subject, evaluations }));
-  }, [displayedEvaluations]);
+    return Array.from(groups.values()).filter((group) => (
+      group.evaluations.length > 0 || group.candidateCount > 0
+    ));
+  }, [activeInterrogationCandidates, displayedEvaluations, generateEvaluations]);
 
   const isEvaluationValidated = (evaluation: Evaluation) =>
     evaluationValidationOverrides[evaluation.id] ?? evaluation.countInBulletin !== false;
+
+  const setInterrogationRuleForSubject = (subjectId: number, rule: InterrogationRule) => {
+    const key = subjectRuleKey(subjectId);
+    const rules = { ...activeInterrogationRules, [key]: rule };
+    if (interrogationRuleConfiguration === 'classic') {
+      setClassicInterrogationRulesState({
+        contextKey: classicInterrogationContextKey,
+        rules,
+      });
+    } else {
+      setMonthlyInterrogationRulesState({
+        contextKey: monthlyInterrogationContextKey,
+        rules,
+      });
+    }
+    setInterrogationRulesNotice(null);
+  };
+
+  const resetInterrogationRules = () => {
+    setClassicInterrogationRulesState({
+      contextKey: classicInterrogationContextKey,
+      rules: createAllInterrogationRules(classicInterrogationCandidates),
+    });
+    setMonthlyInterrogationRulesState({
+      contextKey: monthlyInterrogationContextKey,
+      rules: createAllInterrogationRules(monthlyInterrogationCandidates),
+    });
+    setInterrogationRulesNotice(null);
+  };
 
   const missingGradeCount = (evaluation: Evaluation) => {
     const classStudents = generateStudents.filter((student) => student.classId === evaluation.classId);
@@ -1294,6 +1521,9 @@ export default function BulletinsView({
     const detail = detailHook.detail;
     if (!detail) return {} as Record<string, { interrogation: number | null; devoir: number | null; composition: number | null; average: number | null; classAverage: number | null }>;
 
+    const snapshotBreakdown = calculateSubjectBreakdownFromCalculationSnapshot(detail.calculationSnapshot);
+    if (snapshotBreakdown) return snapshotBreakdown;
+
     const selectedTerm = termsFromApi.find((t) => t.id === detail.termId);
     const startDate = selectedTerm?.startDate ?? null;
     const endDate = selectedTerm?.endDate ?? null;
@@ -1469,7 +1699,7 @@ export default function BulletinsView({
       return;
     }
 
-    const created = await generateHook.run(studentId, termId);
+    const created = await generateHook.run(studentId, termId, classicInterrogationRules);
     setLastGeneratedClassSummary([]);
     setLastGeneratedClassIds([]);
     await listHook.refresh();
@@ -1548,7 +1778,7 @@ export default function BulletinsView({
         [generationScopeKey]: true,
       }));
     }
-    const generation = await generateHook.runClass(classId, termId);
+    const generation = await generateHook.runClass(classId, termId, classicInterrogationRules);
 
     setFilters((prev) => ({
       ...prev,
@@ -1698,6 +1928,7 @@ export default function BulletinsView({
       month,
       year,
       selectedEvaluationIds: [...monthlySelectedEvaluationIds].sort((a, b) => a - b),
+      interrogationBySubject: monthlyInterrogationRules,
     });
     if (!result) return;
     await finishMonthlyGeneration(classId, result, studentId);
@@ -1728,6 +1959,7 @@ export default function BulletinsView({
       month,
       year,
       selectedEvaluationIds: [...monthlySelectedEvaluationIds].sort((a, b) => a - b),
+      interrogationBySubject: monthlyInterrogationRules,
     });
     if (!result) return;
     await finishMonthlyGeneration(classId, result);
@@ -2030,11 +2262,15 @@ export default function BulletinsView({
           Boolean(generateStudentId)
           && generateHook.hasPendingMonthlyGeneration(
             monthlyGenerationScope('individual', Number(generateStudentId)),
+            monthlyInterrogationRules,
           )
         }
         isResumingMonthlyGeneration={
           Boolean(monthlyGenerationScope('class'))
-          && generateHook.hasPendingMonthlyGeneration(monthlyGenerationScope('class'))
+          && generateHook.hasPendingMonthlyGeneration(
+            monthlyGenerationScope('class'),
+            monthlyInterrogationRules,
+          )
         }
         studentsLoadState={studentsLoadState}
         studentLoadError={studentLoadError}
@@ -2100,6 +2336,25 @@ export default function BulletinsView({
                   <option value="composition">Compositions</option>
                 </select>
               </label>
+              <label className="text-xs text-slate-600">
+                Règles à configurer
+                <select
+                  aria-label="Règles d’interrogation pour"
+                  value={interrogationRuleConfiguration}
+                  onChange={(event) => setInterrogationRuleConfiguration(event.target.value as 'classic' | 'monthly')}
+                  className="ml-2 rounded-lg border border-slate-200 px-2 py-1"
+                >
+                  <option value="classic">Bulletin classique</option>
+                  <option value="monthly">Bulletin mensuel</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={resetInterrogationRules}
+                className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                Réinitialiser toutes les matières
+              </button>
               <label className="flex items-center gap-2 text-xs font-semibold text-indigo-700">
               <input
                 ref={allEvaluationsCheckboxRef}
@@ -2112,6 +2367,14 @@ export default function BulletinsView({
               </label>
             </div>
           </div>
+          <p className="text-xs text-slate-500">
+            Les meilleures notes sont déterminées automatiquement pour chaque élève. Les interrogations retenues peuvent donc être différentes d’un élève à l’autre.
+          </p>
+          {interrogationRulesNotice && (
+            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">
+              {interrogationRulesNotice}
+            </p>
+          )}
           {monthlySelectedEvaluationIds.length > 0 && (
             <div className="rounded-xl border border-violet-100 bg-violet-50 p-3" aria-label="Évaluations sélectionnées pour le bulletin mensuel">
               <p className="text-xs font-semibold text-violet-800">
@@ -2142,25 +2405,74 @@ export default function BulletinsView({
             </div>
           )}
           <div className="space-y-2">
-            {evaluationGroups.map(({ subject, evaluations }) => {
+            {evaluationGroups.map(({ key, subject, evaluations, candidateCount, subjectId }) => {
               const selectedCount = evaluations.filter(isEvaluationValidated).length;
-              const isOpen = openEvaluationSubjects[subject] ?? true;
+              const isOpen = openEvaluationSubjects[key] ?? true;
               const allSelected = selectedCount === evaluations.length;
+              const ruleKey = subjectId == null ? null : subjectRuleKey(subjectId);
+              const rule = ruleKey ? activeInterrogationRules[ruleKey] ?? { mode: 'all' as const } : null;
               return (
-                <div key={subject} className="rounded-xl border border-slate-200 overflow-hidden">
-                  <div className="flex items-center justify-between gap-3 bg-slate-50 px-3 py-2">
-                    <button
-                      type="button"
-                      onClick={() => setOpenEvaluationSubjects((previous) => ({ ...previous, [subject]: !isOpen }))}
-                      className="flex min-w-0 items-center gap-2 text-left text-sm font-semibold text-slate-700"
-                      aria-expanded={isOpen}
-                    >
-                      <ChevronDown className={`h-4 w-4 shrink-0 transition-transform ${isOpen ? '' : '-rotate-90'}`} />
-                      <span className="truncate">{subject}</span>
-                    </button>
-                    <span className="shrink-0 text-xs font-semibold text-slate-500">
-                      {selectedCount}/{evaluations.length} selectionnees
-                    </span>
+                <div key={key} className="rounded-xl border border-slate-200 overflow-hidden">
+                  <div className="flex flex-col gap-2 bg-slate-50 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex min-w-0 items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setOpenEvaluationSubjects((previous) => ({ ...previous, [key]: !isOpen }))}
+                        className="flex min-w-0 items-center gap-2 text-left text-sm font-semibold text-slate-700"
+                        aria-expanded={isOpen}
+                      >
+                        <ChevronDown className={`h-4 w-4 shrink-0 transition-transform ${isOpen ? '' : '-rotate-90'}`} />
+                        <span className="truncate">{subject}</span>
+                      </button>
+                      <span className="shrink-0 text-xs font-semibold text-slate-500 sm:hidden">
+                        {candidateCount > 0
+                          ? `${candidateCount} interrogation(s) candidate(s)`
+                          : `${selectedCount}/${evaluations.length} selectionnees`}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 sm:justify-end">
+                      {candidateCount > 0 && subjectId != null && rule && (
+                        candidateCount === 1 ? (
+                          <span className="text-xs text-slate-600">
+                            1 interrogation candidate — toutes les interrogations
+                          </span>
+                        ) : (
+                          <label className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+                            <span>Interrogations à retenir</span>
+                            <select
+                              aria-label={`Interrogations à retenir — ${subject}`}
+                              value={rule.mode === 'best_n' ? String(rule.count) : 'all'}
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                setInterrogationRuleForSubject(
+                                  subjectId,
+                                  value === 'all'
+                                    ? { mode: 'all' }
+                                    : { mode: 'best_n', count: Number(value) },
+                                );
+                              }}
+                              className="rounded-lg border border-slate-200 bg-white px-2 py-1"
+                            >
+                              <option value="all">Toutes les interrogations</option>
+                              {Array.from({ length: Math.max(0, candidateCount - 1) }, (_, index) => {
+                                const count = index + 1;
+                                return (
+                                  <option key={count} value={count}>
+                                    {count === 1 ? 'La meilleure interrogation' : `Les ${count} meilleures interrogations`}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                            <span className="text-slate-500">{candidateCount} candidates</span>
+                          </label>
+                        )
+                      )}
+                      {evaluations.length > 0 && (
+                        <span className="hidden shrink-0 text-xs font-semibold text-slate-500 sm:inline">
+                          {selectedCount}/{evaluations.length} selectionnees
+                        </span>
+                      )}
+                    </div>
                   </div>
                   {isOpen && (
                     <div className="p-2">

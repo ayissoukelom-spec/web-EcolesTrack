@@ -21,6 +21,7 @@ import {
   teachers,
 } from '../db/schema.ts';
 import { buildSubjectTeacherNameMap } from './bulletinSnapshotService';
+import type { BulletinCalculationSnapshot } from './bulletinCalculation';
 import {
   getCompleteBulletinAttendanceSnapshot,
   unjustifiedAbsenceCondition,
@@ -108,6 +109,7 @@ export interface BulletinDetailResponse {
   generatedAt: string | null;
   createdAt: string | null;
   updatedAt: string | null;
+  calculationSnapshot?: BulletinCalculationSnapshot | null;
   lines: BulletinLineResponse[];
 }
 
@@ -282,6 +284,7 @@ export const createDbBulletinReadService = (): BulletinReadService => ({
         rank: bulletins.rank,
         mention: bulletins.mention,
         appreciation: bulletins.appreciation,
+        calculationSnapshot: bulletins.calculationSnapshot,
         generatedAt: bulletins.generatedAt,
         createdAt: bulletins.createdAt,
         updatedAt: bulletins.updatedAt,
@@ -294,6 +297,11 @@ export const createDbBulletinReadService = (): BulletinReadService => ({
       .where(whereClause);
 
     if (!header) return null;
+    const calculationSnapshotAccess = [
+      'super_admin',
+      'school_admin',
+      'school_accountant',
+    ].includes(actor.role);
 
     const attendanceSnapshot = getCompleteBulletinAttendanceSnapshot({
       termStartDateSnapshot: header.termStartDateSnapshot,
@@ -378,6 +386,9 @@ export const createDbBulletinReadService = (): BulletinReadService => ({
       generatedAt: toIso(header.generatedAt),
       createdAt: toIso(header.createdAt),
       updatedAt: toIso(header.updatedAt),
+      ...(calculationSnapshotAccess && header.calculationSnapshot != null
+        ? { calculationSnapshot: header.calculationSnapshot }
+        : {}),
       lines: lines.map((line) => ({
         id: line.id,
         bulletinId: line.bulletinId,

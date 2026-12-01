@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   calculateAnnualBulletinResults,
   generateBulletinSnapshot,
@@ -11,7 +11,21 @@ import {
   type CreateBulletinInput,
   type SubjectTypeMetadata,
 } from './bulletinSnapshotService';
-import type { BulletinEvaluationLike, BulletinGradeLike } from './bulletinService';
+import {
+  calculateSubjectBreakdownFromCalculationSnapshot,
+  type BulletinEvaluationLike,
+  type BulletinGradeLike,
+} from './bulletinService';
+
+const { mockedDb } = vi.hoisted(() => ({
+  mockedDb: {
+    select: vi.fn(),
+    insert: vi.fn(),
+    transaction: vi.fn(),
+  },
+}));
+
+vi.mock('../db/index.ts', () => ({ db: mockedDb }));
 
 describe('calcul de la moyenne et du rang annuels', () => {
   it('calcule la moyenne et le rang annuels sur deux semestres, sans dépendre de orderIndex', () => {
@@ -137,7 +151,11 @@ const createFakePersistence = (initial: FakeState, failOnInsertLines = false): {
           return draft.students.filter((row) => row.classId === classId && row.schoolId === schoolId);
         },
         async getClassTermEvaluations(classId, termId, schoolId) {
-          return draft.evaluations.filter((row) => row.classId === classId && row.termId === termId && (row.schoolId == null || row.schoolId === schoolId));
+          return draft.evaluations.filter((row) => (
+            row.classId === classId
+            && (row.termId === termId || row.termId == null)
+            && (row.schoolId == null || row.schoolId === schoolId)
+          ));
         },
         async getGradesForStudents(studentIds, evaluationIds) {
           return draft.grades.filter((row) => studentIds.includes(row.studentId) && evaluationIds.includes(row.evaluationId));
@@ -368,6 +386,53 @@ describe('generateBulletinSnapshot', () => {
     expect(bulletin?.classHighestAverage).toBe(14);
     expect(bulletin?.classLowestAverage).toBe(8.75);
     expect(bulletin?.classAverage).toBeCloseTo((14 + 11.5 + 8.75) / 3, 10);
+  });
+
+  it('conserve les meilleures interrogations dans les bulletins, les snapshots et le détail affiché', async () => {
+    const { persistence, state } = createFakePersistence({
+      ...baseState,
+      evaluations: [
+        { id: 101, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'A', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-01' },
+        { id: 102, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'B', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-02' },
+        { id: 103, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'C', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-03' },
+        { id: 104, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'Composition', type: 'composition', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-04' },
+      ],
+      grades: [
+        { id: 101, evaluationId: 101, studentId: 1, score: '8' },
+        { id: 102, evaluationId: 102, studentId: 1, score: '14' },
+        { id: 103, evaluationId: 103, studentId: 1, score: '18' },
+        { id: 104, evaluationId: 104, studentId: 1, score: '16' },
+        { id: 105, evaluationId: 101, studentId: 2, score: '18' },
+        { id: 106, evaluationId: 102, studentId: 2, score: '5' },
+        { id: 107, evaluationId: 103, studentId: 2, score: '10' },
+        { id: 108, evaluationId: 104, studentId: 2, score: '14' },
+      ],
+    });
+    const rules = { 'subject:4': { mode: 'best_n' as const, count: 2 } };
+
+    await generateBulletinSnapshot(1, 7, persistence, undefined, undefined, rules);
+    await generateBulletinSnapshot(2, 7, persistence, undefined, undefined, rules);
+
+    const [alice, bob] = state.bulletins;
+    const [aliceLine, bobLine] = state.bulletinLines
+      .filter((line) => line.subjectName === 'Math')
+      .sort((a, b) => a.bulletinId - b.bulletinId);
+    expect([alice?.average, bob?.average]).toEqual([16, 14]);
+    expect([aliceLine?.interrogation, bobLine?.interrogation]).toEqual([16, 14]);
+    expect([aliceLine?.average, bobLine?.average]).toEqual([16, 14]);
+    expect([aliceLine?.rank, bobLine?.rank]).toEqual([1, 2]);
+    expect(alice?.calculationSnapshot).toMatchObject({
+      interrogationBySubject: rules,
+      candidateEvaluationIdsBySubject: { 'subject:4': [101, 102, 103] },
+      retainedEvaluationIdsBySubject: { 'subject:4': [102, 103] },
+    });
+    expect(bob?.calculationSnapshot).toMatchObject({
+      retainedEvaluationIdsBySubject: { 'subject:4': [101, 103] },
+    });
+    expect(calculateSubjectBreakdownFromCalculationSnapshot(alice?.calculationSnapshot)?.Math)
+      .toMatchObject({ interrogation: 16, classAverage: 16, average: 16 });
+    expect(calculateSubjectBreakdownFromCalculationSnapshot(bob?.calculationSnapshot)?.Math)
+      .toMatchObject({ interrogation: 14, classAverage: 14, average: 14 });
   });
 
   it('exclut les élèves et évaluations d une autre école pour une classe globale partagée', async () => {
@@ -983,5 +1048,114 @@ describe('generateBulletinSnapshot', () => {
     expect(mathLine?.average).toBeCloseTo(11.5, 2);
     expect(mathLine?.rank).toBe(1);
     expect(mathLine?.teacherComment).toBe('Passable');
+  });
+
+  it('utilise les deux meilleures interrogations dans les notes, les rangs et le snapshot individuel', async () => {
+    const { persistence, state } = createFakePersistence({
+      ...baseState,
+      evaluations: [
+        { id: 51, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'A', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-01' },
+        { id: 52, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'B', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-02' },
+        { id: 53, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'C', type: 'interrogation', coefficient: 1, maxScore: 40, countInBulletin: true, date: '2026-03-03' },
+        { id: 54, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'D', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-04' },
+        { id: 55, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'Composition', type: 'composition', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-05' },
+      ],
+      grades: [
+        { id: 51, evaluationId: 51, studentId: 1, score: '16' },
+        { id: 52, evaluationId: 52, studentId: 1, score: '8' },
+        { id: 53, evaluationId: 53, studentId: 1, score: '20' },
+        { id: 54, evaluationId: 54, studentId: 1, score: '18' },
+        { id: 55, evaluationId: 55, studentId: 1, score: '20' },
+        { id: 56, evaluationId: 51, studentId: 2, score: '9' },
+        { id: 57, evaluationId: 52, studentId: 2, score: '17' },
+        { id: 58, evaluationId: 53, studentId: 2, score: '24' },
+        { id: 59, evaluationId: 54, studentId: 2, score: '15' },
+        { id: 60, evaluationId: 55, studentId: 2, score: '10' },
+      ],
+    });
+    const rules = { 'subject:4': { mode: 'best_n' as const, count: 2 } };
+
+    await generateBulletinSnapshot(1, 7, persistence, undefined, undefined, rules);
+    await generateBulletinSnapshot(2, 7, persistence, undefined, undefined, rules);
+
+    const aliceLine = state.bulletinLines.find((line) => line.bulletinId === 1 && line.subjectName === 'Math');
+    const bobLine = state.bulletinLines.find((line) => line.bulletinId === 2 && line.subjectName === 'Math');
+    expect(aliceLine).toMatchObject({ interrogation: 17, average: 18.5, rank: 1 });
+    expect(bobLine).toMatchObject({ interrogation: 16, average: 13, rank: 2 });
+    expect(state.bulletins[0]?.calculationSnapshot).toMatchObject({
+      calculationVersion: 1,
+      interrogationBySubject: rules,
+      candidateEvaluationIdsBySubject: { 'subject:4': [51, 52, 53, 54] },
+      retainedEvaluationIdsBySubject: { 'subject:4': [51, 54] },
+    });
+    expect(state.bulletins[0]?.calculationSnapshot?.evaluations).toContainEqual(
+      expect.objectContaining({
+        evaluationId: 52,
+        originalScore: '8',
+        normalizedScore: 8,
+        countedInAverage: false,
+        excludedReason: 'not-selected-best-n',
+      }),
+    );
+  });
+
+  it('exclut les interrogations hors barème des moyennes et des rangs classiques', async () => {
+    const { persistence, state } = createFakePersistence({
+      ...baseState,
+      evaluations: [
+        { id: 81, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'Hors barème', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-01' },
+        { id: 82, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'Interrogation valide', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-02' },
+        { id: 83, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'Composition', type: 'composition', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-03' },
+      ],
+      grades: [
+        { id: 81, evaluationId: 81, studentId: 1, score: '21' },
+        { id: 82, evaluationId: 82, studentId: 1, score: '10' },
+        { id: 83, evaluationId: 83, studentId: 1, score: '20' },
+        { id: 84, evaluationId: 81, studentId: 2, score: '18' },
+        { id: 85, evaluationId: 82, studentId: 2, score: '15' },
+        { id: 86, evaluationId: 83, studentId: 2, score: '20' },
+      ],
+    });
+
+    await generateBulletinSnapshot(1, 7, persistence);
+    await generateBulletinSnapshot(2, 7, persistence);
+
+    const aliceLine = state.bulletinLines.find((line) => line.bulletinId === 1 && line.subjectName === 'Math');
+    const bobLine = state.bulletinLines.find((line) => line.bulletinId === 2 && line.subjectName === 'Math');
+    expect(aliceLine).toMatchObject({ interrogation: 10, average: 15, rank: 2 });
+    expect(bobLine).toMatchObject({ interrogation: 16.5, average: 18.25, rank: 1 });
+    expect(state.bulletins[0]?.calculationSnapshot?.evaluations).toContainEqual(
+      expect.objectContaining({
+        evaluationId: 81,
+        originalScore: '21',
+        rawScore: 21,
+        countedInAverage: false,
+        excludedReason: 'score-out-of-range',
+      }),
+    );
+  });
+
+  it('calcule le rang avec le terme explicite quand la première évaluation est sans terme', async () => {
+    const { persistence, state } = createFakePersistence({
+      ...baseState,
+      evaluations: [
+        { id: 61, classId: 10, schoolId: 1, teacherId: 1, termId: null, subjectId: 4, subject: 'Math', title: 'Interrogation sans terme', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-01' },
+        { id: 62, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'Interrogation du terme', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-02' },
+        { id: 63, classId: 10, schoolId: 1, teacherId: 1, termId: 7, subjectId: 4, subject: 'Math', title: 'Composition', type: 'composition', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-03-03' },
+      ],
+      grades: [
+        { id: 61, evaluationId: 61, studentId: 1, score: '0' },
+        { id: 62, evaluationId: 62, studentId: 1, score: '20' },
+        { id: 63, evaluationId: 63, studentId: 1, score: '20' },
+        { id: 64, evaluationId: 61, studentId: 2, score: '10' },
+        { id: 65, evaluationId: 62, studentId: 2, score: '10' },
+        { id: 66, evaluationId: 63, studentId: 2, score: '20' },
+      ],
+    });
+
+    await generateBulletinSnapshot(1, 7, persistence);
+
+    const mathLine = state.bulletinLines.find((line) => line.bulletinId === 1 && line.subjectName === 'Math');
+    expect(mathLine).toMatchObject({ interrogation: 10, average: 15, rank: 1 });
   });
 });

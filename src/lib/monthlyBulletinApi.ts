@@ -37,6 +37,12 @@ import {
   type BulletinMonthSelection,
   type BulletinStudentLike,
 } from './bulletinService';
+import {
+  InterrogationRuleValidationError,
+  resolveInterrogationBySubject,
+  subjectRuleKey,
+  type InterrogationBySubject,
+} from './bulletinCalculation';
 import { computeRank } from './bulletinSnapshotService';
 import { resolveSchoolTermForClass } from './educationStructure.ts';
 import {
@@ -54,6 +60,7 @@ export interface MonthlyEvaluationSnapshot extends Record<string, unknown> {
   classId: number;
   schoolId: number;
   termId: number;
+  subjectId?: number | null;
   subject: string;
   title: string;
   type: string | null;
@@ -75,7 +82,8 @@ export interface MonthlyGenerationParameters extends Record<string, unknown> {
   studentIds: number[];
   targetStudentId: number | null;
   sourceFingerprint: string;
-  calculationVersion: 1;
+  calculationVersion: 1 | 2;
+  interrogationBySubject?: InterrogationBySubject;
 }
 
 export interface MonthlySelectionSnapshot {
@@ -169,7 +177,7 @@ const stableStringify = (value: unknown): string => {
     }
     return entry;
   };
-  return JSON.stringify(normalize(value));
+  return JSON.stringify(normalize(value)) ?? 'null';
 };
 
 const isMonthlyEvaluationSnapshot = (value: unknown): value is MonthlyEvaluationSnapshot => (
@@ -178,6 +186,7 @@ const isMonthlyEvaluationSnapshot = (value: unknown): value is MonthlyEvaluation
   && isPositiveId(value.classId)
   && isPositiveId(value.schoolId)
   && isPositiveId(value.termId)
+  && (value.subjectId === undefined || value.subjectId === null || isPositiveId(value.subjectId))
   && typeof value.subject === 'string'
   && value.subject.trim().length > 0
   && typeof value.title === 'string'
@@ -203,6 +212,7 @@ export const fingerprintMonthlyInputs = (input: {
   evaluations: BulletinEvaluationLike[];
   grades: BulletinGradeLike[];
   attendance: MonthlyAttendanceSummary[];
+  interrogationBySubject?: InterrogationBySubject;
 }): string => {
   const canonical = {
     schoolId: input.schoolId,
@@ -243,6 +253,9 @@ export const fingerprintMonthlyInputs = (input: {
       }))
       .sort((a, b) => a.evaluationId - b.evaluationId || a.studentId - b.studentId || a.id - b.id),
     attendance: [...input.attendance].sort((a, b) => a.studentId - b.studentId),
+    ...(input.interrogationBySubject === undefined
+      ? {}
+      : { interrogationBySubject: input.interrogationBySubject }),
   };
   return createHash('sha256').update(stableStringify(canonical)).digest('hex');
 };
@@ -258,6 +271,8 @@ export const calculateMonthlyResults = (input: {
   grades: BulletinGradeLike[];
   attendance: MonthlyAttendanceSummary[];
   selection: BulletinMonthSelection;
+  interrogationBySubject?: InterrogationBySubject;
+  calculationVersion?: 1 | 2;
 }): MonthlyComputedResult[] => {
   if (input.students.length === 0) {
     throw new MonthlyBulletinRequestError('Aucun élève autorisé ne peut être généré.', 400);
@@ -271,6 +286,8 @@ export const calculateMonthlyResults = (input: {
       evaluations: input.evaluations,
       grades: input.grades.filter((grade) => grade.studentId === student.id),
       selection: input.selection,
+      interrogationBySubject: input.interrogationBySubject,
+      validateInterrogationScoreBounds: input.calculationVersion !== 1,
     });
     return {
       student,
@@ -291,6 +308,8 @@ export const calculateMonthlyResults = (input: {
 
   const baseResults = byStudent.map(({ student, calculation, monthlyBreakdown }) => {
     const subjectResults = Object.entries(monthlyBreakdown).map(([subject, result]) => {
+      const subjectEvaluations = calculation.snapshots.filter((snapshot) => snapshot.subject === subject);
+      const subjectId = subjectEvaluations.find((snapshot) => snapshot.subjectId != null)?.subjectId ?? null;
       const coefficient = resolveSubjectCoefficientFromMonthlyEvaluations(
         input.evaluations,
         subject,
@@ -315,7 +334,16 @@ export const calculateMonthlyResults = (input: {
         coefficient,
         points: result.average == null ? null : result.average * coefficient,
         rank: null as number | null,
-        evaluationResults: calculation.snapshots.filter((snapshot) => snapshot.subject === subject),
+        interrogationRule: subjectId == null
+          ? { mode: 'all' as const }
+          : input.interrogationBySubject?.[subjectRuleKey(subjectId)] ?? { mode: 'all' as const },
+        interrogationCandidateEvaluationIds: subjectEvaluations
+          .filter((snapshot) => snapshot.type === 'interrogation')
+          .map((snapshot) => snapshot.evaluationId),
+        retainedInterrogationEvaluationIds: subjectEvaluations
+          .filter((snapshot) => snapshot.type === 'interrogation' && snapshot.countedInAverage)
+          .map((snapshot) => snapshot.evaluationId),
+        evaluationResults: subjectEvaluations,
       };
     });
     const weighted = calculateWeightedSubjectAverage(
@@ -402,6 +430,7 @@ interface PreparedMonthlyGeneration {
   attendance: MonthlyAttendanceSummary[];
   sourceFingerprint: string;
   results: MonthlyComputedResult[];
+  interrogationBySubject: InterrogationBySubject;
   expectedStudentIds: number[];
   snapshot: MonthlySelectionSnapshot;
 }
@@ -471,11 +500,27 @@ const parseMonthlySelectionSnapshot = (value: unknown): MonthlySelectionSnapshot
     || new Set(studentIds).size !== studentIds.length
     || typeof calculationParameters.sourceFingerprint !== 'string'
     || !/^[0-9a-f]{64}$/.test(calculationParameters.sourceFingerprint)
-    || calculationParameters.calculationVersion !== 1
+    || (calculationParameters.calculationVersion !== 1 && calculationParameters.calculationVersion !== 2)
     || (generationMode === 'individual' && !isPositiveId(calculationParameters.targetStudentId))
     || (generationMode === 'class' && calculationParameters.targetStudentId !== null)
   ) {
     throw requestError('Les paramètres du snapshot de génération mensuelle sont invalides.', 409, 'MONTHLY_GENERATION_SNAPSHOT_INVALID');
+  }
+  if (calculationParameters.calculationVersion === 1 && calculationParameters.interrogationBySubject !== undefined) {
+    throw requestError('Le snapshot mensuel version 1 ne peut pas contenir de nouvelles règles.', 409, 'MONTHLY_GENERATION_SNAPSHOT_INVALID');
+  }
+  if (calculationParameters.calculationVersion === 2) {
+    try {
+      const candidates = (evaluationSelection as MonthlyEvaluationSnapshot[])
+        .filter((evaluation) => normalizeEvaluationType(evaluation.type) === 'interrogation')
+        .map((evaluation) => ({ id: evaluation.evaluationId, subjectId: evaluation.subjectId }));
+      const resolved = resolveInterrogationBySubject(calculationParameters.interrogationBySubject, candidates);
+      if (stableStringify(resolved) !== stableStringify(calculationParameters.interrogationBySubject)) {
+        throw new Error('Stored interrogation rules are not canonical.');
+      }
+    } catch {
+      throw requestError('Les règles d’interrogation du snapshot mensuel sont invalides.', 409, 'MONTHLY_GENERATION_SNAPSHOT_INVALID');
+    }
   }
   return {
     evaluationSelection: evaluationSelection as MonthlyEvaluationSnapshot[],
@@ -485,6 +530,7 @@ const parseMonthlySelectionSnapshot = (value: unknown): MonthlySelectionSnapshot
 
 const serializeEvaluationSelection = (
   evaluationsForMonth: BulletinEvaluationLike[],
+  includeSubjectId = true,
 ): MonthlyEvaluationSnapshot[] => evaluationsForMonth.map((evaluation) => {
   const date = normalizeEvaluationSchoolDate(evaluation.date);
   if (!date) throw requestError('Une date scolaire d’évaluation est invalide.');
@@ -493,6 +539,7 @@ const serializeEvaluationSelection = (
     classId: evaluation.classId,
     schoolId: Number(evaluation.schoolId),
     termId: Number(evaluation.termId),
+    ...(includeSubjectId ? { subjectId: evaluation.subjectId ?? null } : {}),
     subject: evaluation.subject,
     title: evaluation.title,
     type: evaluation.type ?? null,
@@ -681,6 +728,7 @@ const buildMonthlyCalculationParameters = (input: {
   studentIds: number[];
   targetStudentId: number | null;
   sourceFingerprint: string;
+  interrogationBySubject: InterrogationBySubject;
 }): MonthlyGenerationParameters => ({
   generationMode: input.generationMode,
   schoolId: input.schoolId,
@@ -694,7 +742,8 @@ const buildMonthlyCalculationParameters = (input: {
   studentIds: [...input.studentIds].sort((a, b) => a - b),
   targetStudentId: input.targetStudentId,
   sourceFingerprint: input.sourceFingerprint,
-  calculationVersion: 1,
+  calculationVersion: 2,
+  interrogationBySubject: input.interrogationBySubject,
 });
 
 const prepareMonthlyGeneration = async (
@@ -712,6 +761,7 @@ const prepareMonthlyGeneration = async (
     monthlySelectionSnapshot: unknown;
   },
 ): Promise<PreparedMonthlyGeneration> => {
+  const requestHasInterrogationRules = Object.prototype.hasOwnProperty.call(requestBody, 'interrogationBySubject');
   let storedSnapshot: MonthlySelectionSnapshot | null = null;
   let classId: number;
   let termId: number;
@@ -919,13 +969,54 @@ const prepareMonthlyGeneration = async (
   );
   if (storedSnapshot) {
     const storedEvaluationIds = extractSnapshotEvaluationIds(storedSnapshot);
-    const currentSelection = serializeEvaluationSelection(evaluationsForMonth);
+    const currentSelection = serializeEvaluationSelection(
+      evaluationsForMonth,
+      storedParameters?.calculationVersion !== 1,
+    );
     if (
       !isSameNumberArray(storedEvaluationIds, evaluationsForMonth.map((evaluation) => evaluation.id))
       || stableStringify(storedSnapshot.evaluationSelection) !== stableStringify(currentSelection)
     ) {
       throw requestError('La sélection des évaluations de la génération est incohérente.', 409, 'MONTHLY_GENERATION_SNAPSHOT_INVALID');
     }
+  }
+
+  const interrogationCandidates = evaluationsForMonth
+    .filter((evaluation) => normalizeEvaluationType(evaluation.type) === 'interrogation')
+    .map((evaluation) => ({ id: evaluation.id, subjectId: evaluation.subjectId }));
+  let interrogationBySubject: InterrogationBySubject;
+  try {
+    const defaultRules = resolveInterrogationBySubject(undefined, interrogationCandidates);
+    if (storedParameters) {
+      const storedRules = storedParameters.calculationVersion === 1
+        ? defaultRules
+        : resolveInterrogationBySubject(storedParameters.interrogationBySubject, interrogationCandidates);
+      if (requestHasInterrogationRules) {
+        const requestedRules = resolveInterrogationBySubject(
+          requestBody.interrogationBySubject,
+          interrogationCandidates,
+        );
+        if (stableStringify(requestedRules) !== stableStringify(storedRules)) {
+          throw requestError(
+            'Les règles d’interrogation diffèrent de celles figées au début de la génération.',
+            409,
+            'MONTHLY_GENERATION_RULES_CHANGED',
+          );
+        }
+      }
+      interrogationBySubject = storedRules;
+    } else {
+      interrogationBySubject = resolveInterrogationBySubject(
+        requestBody.interrogationBySubject,
+        interrogationCandidates,
+      );
+    }
+  } catch (error) {
+    if (error instanceof MonthlyBulletinRequestError) throw error;
+    if (error instanceof InterrogationRuleValidationError) {
+      throw requestError(error.message, 400, 'INVALID_INTERROGATION_RULES');
+    }
+    throw error;
   }
 
   const gradesForMonth = await db.select({
@@ -957,6 +1048,7 @@ const prepareMonthlyGeneration = async (
     evaluations: evaluationsForMonth,
     grades: gradesForMonth,
     attendance,
+    ...(storedParameters?.calculationVersion === 1 ? {} : { interrogationBySubject }),
   });
   if (storedParameters && storedParameters.sourceFingerprint !== sourceFingerprint) {
     throw requestError(
@@ -981,6 +1073,7 @@ const prepareMonthlyGeneration = async (
     studentIds,
     targetStudentId,
     sourceFingerprint,
+    interrogationBySubject,
   });
   const evaluationSelection = storedSnapshot?.evaluationSelection
     ?? serializeEvaluationSelection(evaluationsForMonth);
@@ -1002,6 +1095,8 @@ const prepareMonthlyGeneration = async (
     grades: gradesForMonth,
     attendance,
     selection,
+    interrogationBySubject,
+    calculationVersion: calculationParameters.calculationVersion,
   });
 
   return {
@@ -1024,6 +1119,7 @@ const prepareMonthlyGeneration = async (
     attendance,
     sourceFingerprint,
     results,
+    interrogationBySubject,
     expectedStudentIds,
     snapshot: selectionSnapshot,
   };

@@ -53,6 +53,7 @@ import {
 } from './bulletinSnapshotService';
 import {
   calculateClassAverage,
+  calculateSubjectBreakdownFromCalculationSnapshot,
   calculateFinalSubjectAverage,
   calculateTypeWeightedAverage,
   getBulletinCalculationType,
@@ -1135,6 +1136,7 @@ const loadAuthorizedBulletinHeader = async (actor: BulletinPdfActor, bulletinId:
       rank: bulletins.rank,
       mention: bulletins.mention,
       appreciation: bulletins.appreciation,
+      calculationSnapshot: bulletins.calculationSnapshot,
       generatedAt: bulletins.generatedAt,
       studentSchoolId: students.schoolId,
       parentUserId: parents.userId,
@@ -1332,7 +1334,15 @@ export const createDbBulletinPdfDataProvider = (): BulletinPdfDataProvider => ({
       };
     });
 
-    const breakdownBySubject = await computeSubjectBreakdown(header.studentId, header.classId, header.termId, header.studentSchoolId, termStartDate ?? null, termEndDate ?? null);
+    const snapshotBreakdown = calculateSubjectBreakdownFromCalculationSnapshot(header.calculationSnapshot);
+    const breakdownBySubject = snapshotBreakdown
+      ? new Map(Object.entries(snapshotBreakdown).map(([subject, breakdown]) => [subject, {
+        interrogation: breakdown.interrogation,
+        devoir: breakdown.devoir,
+        composition: breakdown.composition,
+        classAverage: breakdown.classAverage,
+      }]))
+      : await computeSubjectBreakdown(header.studentId, header.classId, header.termId, header.studentSchoolId, termStartDate ?? null, termEndDate ?? null);
     resolvedLines = resolvedLines.map((line) => {
       const subjectBreakdown = breakdownBySubject.get(line.subjectName) ?? null;
       const classAverage = subjectBreakdown?.classAverage ?? null;

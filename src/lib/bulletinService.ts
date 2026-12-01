@@ -1,6 +1,14 @@
 // Test-time stub for bulletin service to avoid loading heavy/optional runtime
 // dependencies when running unit/E2E tests. This file is intentionally minimal
 // and should not change application semantics in production.
+import {
+  selectBestInterrogationEvaluationIds,
+  subjectRuleKey,
+  type InterrogationBySubject,
+  type InterrogationRule,
+} from './bulletinCalculation';
+import { validateGradeScore } from './gradeValidation';
+
 export async function generateBulletinSnapshot(..._args: any[]) {
   return null;
 }
@@ -48,16 +56,20 @@ export interface BulletinGradeLike {
 
 export interface BulletinEvaluationSnapshot {
   evaluationId: number;
+  subjectId?: number | null;
   title: string;
   subject: string;
   type?: BulletinEvaluationType | null;
+  date?: string | null;
   coefficient: number;
   maxScore: number;
+  originalScore?: string | null;
   rawScore: number | null;
   normalizedScore: number | null;
   weightedScore: number | null;
   countedInAverage: boolean;
-  excludedReason?: 'excluded-from-bulletin' | 'missing-grade' | 'invalid-score' | 'invalid-max-score';
+  excludedReason?: 'excluded-from-bulletin' | 'missing-grade' | 'invalid-score' | 'invalid-max-score' | 'score-out-of-range' | 'not-selected-best-n';
+  interrogationRule?: InterrogationRule;
 }
 
 export interface BulletinTypeAverageSummary {
@@ -86,15 +98,18 @@ interface BulletinAverageInputBase {
   student: BulletinStudentLike;
   evaluations: BulletinEvaluationLike[];
   grades: BulletinGradeLike[];
+  validateInterrogationScoreBounds?: boolean;
 }
 
 export interface BulletinAverageInput extends BulletinAverageInputBase {
   mode?: 'classic';
+  interrogationBySubject?: InterrogationBySubject;
 }
 
 export interface BulletinMonthlyAverageInput extends BulletinAverageInputBase {
   mode: 'monthly';
   selection: BulletinMonthSelection;
+  interrogationBySubject?: InterrogationBySubject;
 }
 
 export const normalizeEvaluationType = (value?: string | null): BulletinEvaluationType | null => {
@@ -344,6 +359,66 @@ export const calculateSubjectBreakdown = (
   return result;
 };
 
+const isRecord = (value: unknown): value is Record<string, unknown> => (
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+);
+
+export const calculateSubjectBreakdownFromCalculationSnapshot = (
+  value: unknown,
+): Record<string, { interrogation: number | null; devoir: number | null; composition: number | null; average: number | null; classAverage: number | null }> | null => {
+  if (!isRecord(value)) return null;
+  const evaluations = value.evaluations;
+  if (!Array.isArray(evaluations)) return null;
+
+  const snapshots: BulletinEvaluationSnapshot[] = [];
+  for (const entry of evaluations) {
+    if (!isRecord(entry)) continue;
+    const trace = entry;
+    if (
+      typeof trace.evaluationId !== 'number'
+      || !Number.isSafeInteger(trace.evaluationId)
+      || typeof trace.subject !== 'string'
+      || typeof trace.coefficient !== 'number'
+      || !Number.isFinite(trace.coefficient)
+      || typeof trace.countedInAverage !== 'boolean'
+    ) continue;
+
+    const type = typeof trace.type === 'string' ? normalizeEvaluationType(trace.type) : null;
+    const normalizedScore = typeof trace.normalizedScore === 'number' && Number.isFinite(trace.normalizedScore)
+      ? trace.normalizedScore
+      : null;
+    const rawScore = typeof trace.rawScore === 'number' && Number.isFinite(trace.rawScore)
+      ? trace.rawScore
+      : null;
+    const weightedScore = typeof trace.weightedScore === 'number' && Number.isFinite(trace.weightedScore)
+      ? trace.weightedScore
+      : null;
+    const maxScore = typeof trace.maxScore === 'number' && Number.isFinite(trace.maxScore)
+      ? trace.maxScore
+      : 0;
+
+    snapshots.push({
+      evaluationId: trace.evaluationId,
+      subjectId: typeof trace.subjectId === 'number' && Number.isSafeInteger(trace.subjectId)
+        ? trace.subjectId
+        : null,
+      subject: trace.subject,
+      title: typeof trace.title === 'string' ? trace.title : '',
+      type,
+      date: typeof trace.date === 'string' ? trace.date : null,
+      coefficient: trace.coefficient,
+      maxScore,
+      originalScore: typeof trace.originalScore === 'string' ? trace.originalScore : null,
+      rawScore,
+      normalizedScore,
+      weightedScore,
+      countedInAverage: trace.countedInAverage,
+    });
+  }
+
+  return calculateSubjectBreakdown(snapshots);
+};
+
 export const summarizeTypeAveragesBySubject = (subjectSnapshots: BulletinEvaluationSnapshot[]): BulletinTypeAverageSummary => {
   const grouped: Record<BulletinCalculationType, Array<{ coefficient: number; normalizedScore: number | null }>> = {
     interrogation: [],
@@ -377,6 +452,7 @@ export const summarizeMonthlyTypeAveragesBySubject = (
   };
 
   for (const snapshot of subjectSnapshots) {
+    if (!snapshot.countedInAverage || snapshot.normalizedScore == null) continue;
     const type = normalizeEvaluationType(snapshot.type ?? (snapshot as any).evaluationType ?? null);
     if (!type || type === 'composition') continue;
     grouped[type].push({
@@ -499,8 +575,6 @@ export const calculateStudentTermAverage = (
   }
 
   const snapshots: BulletinEvaluationSnapshot[] = [];
-  let totalWeightedScore = 0;
-  let totalCoefficient = 0;
 
   for (const evaluation of selectedEvaluations) {
     const coefficient = resolveCoefficient(evaluation);
@@ -510,11 +584,14 @@ export const calculateStudentTermAverage = (
     if (!latestGrade) {
       snapshots.push({
         evaluationId: evaluation.id,
+        subjectId: evaluation.subjectId ?? null,
         title: evaluation.title,
         subject: evaluation.subject,
         type,
+        date: evaluation.date ?? null,
         coefficient,
         maxScore: evaluation.maxScore,
+        originalScore: null,
         rawScore: null,
         normalizedScore: null,
         weightedScore: null,
@@ -528,11 +605,14 @@ export const calculateStudentTermAverage = (
     if (rawScore == null) {
       snapshots.push({
         evaluationId: evaluation.id,
+        subjectId: evaluation.subjectId ?? null,
         title: evaluation.title,
         subject: evaluation.subject,
         type,
+        date: evaluation.date ?? null,
         coefficient,
         maxScore: evaluation.maxScore,
+        originalScore: latestGrade.score,
         rawScore: null,
         normalizedScore: null,
         weightedScore: null,
@@ -543,39 +623,83 @@ export const calculateStudentTermAverage = (
     }
 
     const normalizedScore = normalizeScore(rawScore, evaluation.maxScore);
-    if (normalizedScore == null || coefficient <= 0) {
+    const interrogationScoreOutOfRange = input.validateInterrogationScoreBounds === true
+      && type === 'interrogation'
+      && !validateGradeScore(rawScore, evaluation.maxScore).isValid;
+    if (normalizedScore == null || coefficient <= 0 || interrogationScoreOutOfRange) {
       snapshots.push({
         evaluationId: evaluation.id,
+        subjectId: evaluation.subjectId ?? null,
         title: evaluation.title,
         subject: evaluation.subject,
         type,
+        date: evaluation.date ?? null,
         coefficient,
         maxScore: evaluation.maxScore,
+        originalScore: latestGrade.score,
         rawScore,
         normalizedScore,
         weightedScore: null,
         countedInAverage: false,
-        excludedReason: coefficient <= 0 ? 'invalid-score' : 'invalid-max-score',
+        excludedReason: interrogationScoreOutOfRange
+          ? 'score-out-of-range'
+          : coefficient <= 0 ? 'invalid-score' : 'invalid-max-score',
       });
       continue;
     }
 
-    const weightedScore = normalizedScore * coefficient;
-    totalCoefficient += coefficient;
-    totalWeightedScore += weightedScore;
-
     snapshots.push({
       evaluationId: evaluation.id,
+      subjectId: evaluation.subjectId ?? null,
       title: evaluation.title,
       subject: evaluation.subject,
       type,
+      date: evaluation.date ?? null,
       coefficient,
       maxScore: evaluation.maxScore,
+      originalScore: latestGrade.score,
       rawScore,
       normalizedScore,
-      weightedScore,
+      weightedScore: normalizedScore * coefficient,
       countedInAverage: true,
     });
+  }
+
+  const interrogationCandidates = snapshots
+    .filter((snapshot) => (
+      snapshot.type === 'interrogation'
+      && snapshot.countedInAverage
+      && snapshot.normalizedScore != null
+      && snapshot.subjectId != null
+    ))
+    .map((snapshot) => ({
+      evaluationId: snapshot.evaluationId,
+      subjectId: snapshot.subjectId as number,
+      normalizedScore: snapshot.normalizedScore as number,
+      coefficient: snapshot.coefficient,
+      date: snapshot.date,
+    }));
+  const selectedInterrogationIds = selectBestInterrogationEvaluationIds(
+    interrogationCandidates,
+    input.interrogationBySubject ?? {},
+  );
+  let totalWeightedScore = 0;
+  let totalCoefficient = 0;
+  for (const snapshot of snapshots) {
+    if (snapshot.type === 'interrogation' && snapshot.countedInAverage) {
+      if (snapshot.subjectId != null && !selectedInterrogationIds.has(snapshot.evaluationId)) {
+        snapshot.countedInAverage = false;
+        snapshot.weightedScore = null;
+        snapshot.excludedReason = 'not-selected-best-n';
+      }
+      if (snapshot.subjectId != null) {
+        snapshot.interrogationRule = input.interrogationBySubject?.[subjectRuleKey(snapshot.subjectId)]
+          ?? { mode: 'all' };
+      }
+    }
+    if (!snapshot.countedInAverage || snapshot.normalizedScore == null) continue;
+    totalWeightedScore += snapshot.normalizedScore * snapshot.coefficient;
+    totalCoefficient += snapshot.coefficient;
   }
 
   const average = totalCoefficient > 0 ? totalWeightedScore / totalCoefficient : null;

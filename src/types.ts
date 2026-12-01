@@ -466,6 +466,7 @@ export interface BulletinDetail extends BulletinListItem {
   totalCoefficients: number;
   absences: number;
   retards: number;
+  calculationSnapshot?: Record<string, unknown> | null;
   lines: BulletinLine[];
 }
 

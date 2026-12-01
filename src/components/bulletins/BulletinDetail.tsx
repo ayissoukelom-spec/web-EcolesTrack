@@ -25,6 +25,113 @@ interface BulletinDetailProps {
 
 const formatValue = (value: number | null): string => value == null ? '—' : value.toFixed(2);
 
+const isRecord = (value: unknown): value is Record<string, unknown> => (
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+);
+
+const recordArray = (value: unknown): Array<Record<string, unknown>> => (
+  Array.isArray(value) ? value.filter(isRecord) : []
+);
+
+const idSet = (value: unknown): Set<number> => (
+  Array.isArray(value)
+    ? new Set(value.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))
+    : new Set()
+);
+
+const idsFromMap = (value: unknown): Set<number> => {
+  if (!isRecord(value)) return new Set();
+  return new Set(Object.values(value).flatMap((ids) => (
+    Array.isArray(ids)
+      ? ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
+      : []
+  )));
+};
+
+const isInterrogationTrace = (trace: Record<string, unknown>): boolean => (
+  String(trace.type ?? trace.evaluationType ?? '').toLowerCase() === 'interrogation'
+);
+
+function InterrogationTraceDetails({
+  traces,
+  candidateIds,
+  retainedIds,
+  unavailableMessage,
+}: {
+  traces: Array<Record<string, unknown>>;
+  candidateIds: Set<number>;
+  retainedIds: Set<number>;
+  unavailableMessage: string;
+}) {
+  const interrogations = traces.filter(isInterrogationTrace);
+  return (
+    <details className="rounded-xl border border-slate-200 bg-white">
+      <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-slate-700">
+        Traçabilité des interrogations
+      </summary>
+      <div className="space-y-2 border-t border-slate-100 p-3">
+        <p className="text-xs text-slate-500">
+          Les notes, barèmes et coefficients sont affichés tels qu’ils figurent dans le snapshot.
+        </p>
+        {interrogations.length === 0 ? (
+          <p className="text-xs text-slate-500">{unavailableMessage}</p>
+        ) : (
+          <ul className="divide-y divide-slate-100">
+            {interrogations.map((trace, index) => {
+              const evaluationId = Number(trace.evaluationId);
+              const candidate = candidateIds.has(evaluationId);
+              const hasTraceStatus = Object.prototype.hasOwnProperty.call(trace, 'countedInAverage')
+                || Object.prototype.hasOwnProperty.call(trace, 'excludedReason')
+                || Object.prototype.hasOwnProperty.call(trace, 'rawScore');
+              const reason = typeof trace.excludedReason === 'string' ? trace.excludedReason : '';
+              const rawScore = trace.rawScore;
+              const status = !hasTraceStatus
+                ? 'Trace non disponible'
+                : reason === 'missing-grade'
+                  ? 'Absente'
+                  : ['invalid-score', 'invalid-max-score', 'score-out-of-range'].includes(reason)
+                    ? 'Invalide'
+                    : reason === 'not-selected-best-n'
+                      ? 'Non retenue'
+                      : retainedIds.has(evaluationId) || trace.countedInAverage === true
+                        ? 'Retenue'
+                        : rawScore == null && trace.originalScore == null
+                          ? 'Absente'
+                          : 'Non retenue';
+              const originalScore = trace.originalScore ?? rawScore;
+              const maxScore = typeof trace.maxScore === 'number' && Number.isFinite(trace.maxScore)
+                ? trace.maxScore
+                : null;
+              const coefficient = typeof trace.coefficient === 'number' && Number.isFinite(trace.coefficient)
+                ? trace.coefficient
+                : null;
+              const title = typeof trace.title === 'string' ? trace.title : `Interrogation ${evaluationId || index + 1}`;
+              const subject = typeof trace.subject === 'string' ? trace.subject : '—';
+              return (
+                <li key={`${evaluationId || 'trace'}-${index}`} className="py-2 text-xs">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                    <span className="font-medium text-slate-800">{title} · {subject}</span>
+                    <span className="text-slate-600">
+                      {candidate ? 'Candidate' : trace.subjectId == null ? 'Matière sans identifiant' : 'Hors candidates best-N'}
+                      {' · '}{status}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-slate-500">
+                    <span>Note originale : {originalScore == null ? '—' : String(originalScore)}</span>
+                    <span>Barème : {maxScore == null ? '—' : maxScore}</span>
+                    <span>Coefficient : {coefficient == null ? '—' : coefficient}</span>
+                    {reason && <span>Motif : {reason}</span>}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </details>
+  );
+}
+
 export default function BulletinDetail({
   detail,
   monthlyDetail,
@@ -103,6 +210,18 @@ export default function BulletinDetail({
 
       {!isMonthlySelected && !loading && !error && detail && (
         <div className="space-y-4">
+          {isRecord(detail.calculationSnapshot) ? (
+            <InterrogationTraceDetails
+              traces={recordArray(detail.calculationSnapshot.evaluations)}
+              candidateIds={idsFromMap(detail.calculationSnapshot.candidateEvaluationIdsBySubject)}
+              retainedIds={idsFromMap(detail.calculationSnapshot.retainedEvaluationIdsBySubject)}
+              unavailableMessage="Aucune trace d’interrogation n’est présente dans ce snapshot."
+            />
+          ) : (
+            <p className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-xs text-slate-500">
+              La traçabilité du calcul n’est pas disponible pour ce bulletin historique.
+            </p>
+          )}
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
               <p className="text-slate-500">Eleve</p>
@@ -265,6 +384,19 @@ function MonthlyBulletinSnapshot({ detail }: { detail: MonthlyBulletinDetail }) 
   const format = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
     ? value.toFixed(2)
     : '—';
+  const monthlyTraces = detail.subjectResultsSnapshot.flatMap((result) => (
+    recordArray(result.evaluationResults)
+  ));
+  const monthlyCandidateIds = new Set<number>([
+    ...detail.subjectResultsSnapshot.flatMap((result) => Array.from(idSet(result.interrogationCandidateEvaluationIds))),
+    ...detail.evaluationSelectionSnapshot
+      .filter(isInterrogationTrace)
+      .map((evaluation) => Number(evaluation.evaluationId))
+      .filter((id) => Number.isSafeInteger(id) && id > 0),
+  ]);
+  const monthlyRetainedIds = new Set<number>(detail.subjectResultsSnapshot.flatMap((result) => (
+    Array.from(idSet(result.retainedInterrogationEvaluationIds))
+  )));
 
   return (
     <div className="space-y-4">
@@ -341,6 +473,13 @@ function MonthlyBulletinSnapshot({ detail }: { detail: MonthlyBulletinDetail }) 
           )}
         </ul>
       </div>
+
+      <InterrogationTraceDetails
+        traces={monthlyTraces}
+        candidateIds={monthlyCandidateIds}
+        retainedIds={monthlyRetainedIds}
+        unavailableMessage="Le snapshot ne contient pas de trace détaillée des notes d’interrogation."
+      />
     </div>
   );
 }

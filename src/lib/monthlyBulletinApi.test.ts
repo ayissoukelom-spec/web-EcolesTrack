@@ -419,6 +419,123 @@ describe('monthlyBulletinApi', () => {
     ]);
   });
 
+  it('uses each student’s best-N interrogations for monthly averages, ranks and saved traces', () => {
+    const evaluations: BulletinEvaluationLike[] = [
+      { id: 11, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'A', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-10' },
+      { id: 12, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'B', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-11' },
+      { id: 13, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'C', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-12' },
+      { id: 14, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'Mensuelle', type: 'evaluation_mensuelle', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-13' },
+    ];
+    const grades: BulletinGradeLike[] = [
+      { id: 11, evaluationId: 11, studentId: 1, score: '8' },
+      { id: 12, evaluationId: 12, studentId: 1, score: '14' },
+      { id: 13, evaluationId: 13, studentId: 1, score: '18' },
+      { id: 14, evaluationId: 14, studentId: 1, score: '16' },
+      { id: 15, evaluationId: 11, studentId: 2, score: '18' },
+      { id: 16, evaluationId: 12, studentId: 2, score: '5' },
+      { id: 17, evaluationId: 13, studentId: 2, score: '10' },
+      { id: 18, evaluationId: 14, studentId: 2, score: '14' },
+    ];
+
+    const results = calculateMonthlyResults({
+      students: classStudents,
+      evaluations,
+      grades,
+      attendance: [],
+      selection: {
+        month: 6,
+        year: 2026,
+        schoolId: 1,
+        classId: 10,
+        termId: 7,
+        selectedEvaluationIds: [11, 12, 13, 14],
+      },
+      interrogationBySubject: { 'subject:4': { mode: 'best_n', count: 2 } },
+    });
+
+    expect(results.map((result) => ({ average: result.average, rank: result.rank }))).toEqual([
+      { average: 16, rank: 1 },
+      { average: 14, rank: 2 },
+    ]);
+    expect(results.map((result) => result.subjectResults[0])).toEqual([
+      expect.objectContaining({
+        interrogation: 16,
+        average: 16,
+        interrogationCandidateEvaluationIds: [11, 12, 13],
+        retainedInterrogationEvaluationIds: [12, 13],
+      }),
+      expect.objectContaining({
+        interrogation: 14,
+        average: 14,
+        interrogationCandidateEvaluationIds: [11, 12, 13],
+        retainedInterrogationEvaluationIds: [11, 13],
+      }),
+    ]);
+  });
+
+  it('keeps the historical monthly version 1 score rules while version 2 excludes out-of-range interrogations', () => {
+    const input = {
+      students: [classStudents[0]!],
+      evaluations: [
+        {
+          id: 1,
+          classId: 10,
+          schoolId: 1,
+          termId: 7,
+          subjectId: 4,
+          subject: 'Math',
+          title: 'Mensuelle',
+          type: 'evaluation_mensuelle',
+          coefficient: 1,
+          maxScore: 20,
+          countInBulletin: false,
+          date: '2026-06-10',
+        },
+        {
+          id: 2,
+          classId: 10,
+          schoolId: 1,
+          termId: 7,
+          subjectId: 4,
+          subject: 'Math',
+          title: 'Interrogation',
+          type: 'interrogation',
+          coefficient: 1,
+          maxScore: 20,
+          countInBulletin: false,
+          date: '2026-06-11',
+        },
+      ],
+      grades: [
+        { id: 1, evaluationId: 1, studentId: 1, score: '10' },
+        { id: 2, evaluationId: 2, studentId: 1, score: '21' },
+      ],
+      attendance: [],
+      selection: {
+        month: 6,
+        year: 2026,
+        schoolId: 1,
+        classId: 10,
+        termId: 7,
+        selectedEvaluationIds: [1, 2],
+      },
+    };
+
+    const historical = calculateMonthlyResults({ ...input, calculationVersion: 1 })[0]!;
+    const current = calculateMonthlyResults({ ...input, calculationVersion: 2 })[0]!;
+
+    expect(historical.evaluationResults.find((evaluation) => evaluation.evaluationId === 2)).toMatchObject({
+      rawScore: 21,
+      countedInAverage: true,
+    });
+    expect(current.evaluationResults.find((evaluation) => evaluation.evaluationId === 2)).toMatchObject({
+      rawScore: 21,
+      originalScore: '21',
+      countedInAverage: false,
+      excludedReason: 'score-out-of-range',
+    });
+  });
+
   it('fingerprints monthly inputs without depending on array ordering', () => {
     const base = {
       schoolId: 1,
@@ -520,6 +637,54 @@ describe('monthlyBulletinApi', () => {
     expect(monthlyEvaluations.map((evaluation) => evaluation.countInBulletin)).toEqual([false, false, true]);
   });
 
+  it('saves monthly best-N averages and per-student retained interrogation traces', async () => {
+    fixture.evaluationRows = [
+      { id: 11, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'A', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-10' },
+      { id: 12, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'B', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-11' },
+      { id: 13, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'C', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-12' },
+      { id: 14, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'Mensuelle', type: 'evaluation_mensuelle', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-13' },
+    ];
+    fixture.gradeRows = [
+      { id: 11, evaluationId: 11, studentId: 1, score: '8' },
+      { id: 12, evaluationId: 12, studentId: 1, score: '14' },
+      { id: 13, evaluationId: 13, studentId: 1, score: '18' },
+      { id: 14, evaluationId: 14, studentId: 1, score: '16' },
+      { id: 15, evaluationId: 11, studentId: 2, score: '18' },
+      { id: 16, evaluationId: 12, studentId: 2, score: '5' },
+      { id: 17, evaluationId: 13, studentId: 2, score: '10' },
+      { id: 18, evaluationId: 14, studentId: 2, score: '14' },
+    ];
+    const baseUrl = await createMonthlyApiServer({ id: 5, role: 'school_admin', schoolId: 1 });
+    const response = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        classId: 10,
+        termId: 7,
+        month: 6,
+        year: 2026,
+        selectedEvaluationIds: [11, 12, 13, 14],
+        interrogationBySubject: { 'subject:4': { mode: 'best_n', count: 2 } },
+      }),
+    });
+
+    expect(response.status).toBe(201);
+    expect(fixture.monthlyWrites.map((row) => row.studentId)).toEqual([1, 2]);
+    expect(fixture.monthlyWrites.map((row) => row.average)).toEqual(['16.0000', '14.0000']);
+    expect(fixture.monthlyWrites[0]?.subjectResultsSnapshot[0]).toMatchObject({
+      interrogation: 16,
+      average: 16,
+      interrogationCandidateEvaluationIds: [11, 12, 13],
+      retainedInterrogationEvaluationIds: [12, 13],
+    });
+    expect(fixture.monthlyWrites[1]?.subjectResultsSnapshot[0]).toMatchObject({
+      interrogation: 14,
+      average: 14,
+      interrogationCandidateEvaluationIds: [11, 12, 13],
+      retainedInterrogationEvaluationIds: [11, 13],
+    });
+  });
+
   it('reuses the initial snapshot and resumes without duplicating saved results', async () => {
     const baseUrl = await createMonthlyApiServer({ id: 5, role: 'school_admin', schoolId: 1 });
     const initialResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
@@ -586,6 +751,125 @@ describe('monthlyBulletinApi', () => {
     expect(resumeResponse.status).toBe(409);
     expect(fixture.generation?.monthlySelectionSnapshot).toEqual(initialSnapshot);
     expect(fixture.monthlyWrites).toHaveLength(initialWriteCount);
+  });
+
+  it('resumes a monthly version 1 generation without rewriting its historical snapshot', async () => {
+    const baseUrl = await createMonthlyApiServer({ id: 5, role: 'school_admin', schoolId: 1 });
+    const initialResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        classId: 10,
+        termId: 7,
+        month: 6,
+        year: 2026,
+        selectedEvaluationIds: [1, 2, 3],
+      }),
+    });
+    expect(initialResponse.status).toBe(201);
+    const parameters = fixture.generation?.monthlySelectionSnapshot.calculationParameters;
+    expect(parameters).toBeDefined();
+    const historicalParameters = { ...parameters, calculationVersion: 1 };
+    delete historicalParameters.interrogationBySubject;
+    historicalParameters.sourceFingerprint = fingerprintMonthlyInputs({
+      schoolId: 1,
+      classId: 10,
+      schoolYearId: 3,
+      termId: 7,
+      periodMonth: '2026-06-01',
+      periodStartDate: '2026-06-01',
+      periodEndDate: '2026-06-30',
+      studentIds: [1, 2],
+      evaluations: monthlyEvaluations,
+      grades: defaultGradeRows,
+      attendance: [1, 2].map((studentId) => ({
+        studentId,
+        unjustifiedAbsencesCount: 0,
+        unjustifiedLateArrivalMinutes: 0,
+      })),
+    });
+    fixture.generation!.monthlySelectionSnapshot.calculationParameters = historicalParameters;
+    fixture.generation!.monthlySelectionSnapshot.evaluationSelection = (
+      fixture.generation!.monthlySelectionSnapshot.evaluationSelection.map(
+        ({ subjectId: _subjectId, ...evaluation }: Record<string, any>) => evaluation,
+      )
+    );
+    for (const row of fixture.monthlyRows) {
+      row.calculationParametersSnapshot = historicalParameters;
+    }
+    const storedGenerationSnapshot = JSON.parse(JSON.stringify(fixture.generation!.monthlySelectionSnapshot));
+    const storedBulletins = JSON.parse(JSON.stringify(fixture.monthlyRows));
+    const initialWrites = fixture.monthlyWrites.length;
+    const initialInserts = fixture.insertTables.length;
+
+    const resumeResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ generationId: 700 }),
+    });
+
+    expect(resumeResponse.status).toBe(200);
+    expect(fixture.generation?.monthlySelectionSnapshot).toEqual(storedGenerationSnapshot);
+    expect(fixture.monthlyRows).toEqual(storedBulletins);
+    expect(fixture.monthlyWrites).toHaveLength(initialWrites);
+    expect(fixture.insertTables).toHaveLength(initialInserts);
+    expect((await resumeResponse.json()).completedCount).toBe(2);
+
+    const rulesResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        generationId: 700,
+        interrogationBySubject: { 'subject:4': { mode: 'best_n', count: 1 } },
+      }),
+    });
+    expect(rulesResponse.status).toBe(409);
+    expect(await rulesResponse.json()).toMatchObject({ code: 'MONTHLY_GENERATION_RULES_CHANGED' });
+    expect(fixture.generation?.monthlySelectionSnapshot).toEqual(storedGenerationSnapshot);
+  });
+
+  it('rejects version 2 resumes when either the rules or source grades change', async () => {
+    const baseUrl = await createMonthlyApiServer({ id: 5, role: 'school_admin', schoolId: 1 });
+    const initialResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        classId: 10,
+        termId: 7,
+        month: 6,
+        year: 2026,
+        selectedEvaluationIds: [1, 2, 3],
+      }),
+    });
+    expect(initialResponse.status).toBe(201);
+    const storedSnapshot = JSON.parse(JSON.stringify(fixture.generation?.monthlySelectionSnapshot));
+    const initialWrites = fixture.monthlyWrites.length;
+
+    const rulesResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        generationId: 700,
+        interrogationBySubject: { 'subject:4': { mode: 'best_n', count: 1 } },
+      }),
+    });
+    expect(rulesResponse.status).toBe(409);
+    expect(await rulesResponse.json()).toMatchObject({ code: 'MONTHLY_GENERATION_RULES_CHANGED' });
+    expect(fixture.generation?.monthlySelectionSnapshot).toEqual(storedSnapshot);
+    expect(fixture.monthlyWrites).toHaveLength(initialWrites);
+
+    fixture.gradeRows = defaultGradeRows.map((grade) => (
+      grade.id === 1 ? { ...grade, score: '31' } : grade
+    ));
+    const sourceResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ generationId: 700 }),
+    });
+    expect(sourceResponse.status).toBe(409);
+    expect(await sourceResponse.json()).toMatchObject({ code: 'MONTHLY_GENERATION_SOURCE_CHANGED' });
+    expect(fixture.generation?.monthlySelectionSnapshot).toEqual(storedSnapshot);
+    expect(fixture.monthlyWrites).toHaveLength(initialWrites);
   });
 
   it('reads stored history without recalculating and scopes detail to the actor school', async () => {

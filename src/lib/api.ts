@@ -1,6 +1,7 @@
 import type { BulletinDetail, BulletinListFilters, BulletinListResponse } from '../types.ts';
 import type { ExamResultStatus, ExamType } from './examDecision.ts';
 import type { ExamMention } from './examMention.ts';
+import type { InterrogationBySubject } from './bulletinCalculation.ts';
 
 export interface ClassExamConfiguration {
   id: number;
@@ -712,6 +713,7 @@ export async function generateBulletin(
   studentId: number,
   termId: number,
   idempotencyKey?: string,
+  interrogationBySubject?: InterrogationBySubject,
 ): Promise<{ id?: number; officialIssuance?: OfficialBulletinGenerationResult }> {
   return apiFetch('/api/bulletins/generate', {
     method: 'POST',
@@ -719,6 +721,7 @@ export async function generateBulletin(
       studentId,
       termId,
       ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(interrogationBySubject ? { interrogationBySubject } : {}),
     }),
   });
 }
@@ -727,6 +730,7 @@ export async function generateBulletinClass(
   classId: number,
   termId: number,
   idempotencyKey?: string,
+  interrogationBySubject?: InterrogationBySubject,
 ): Promise<{
   generationId: number;
   status: 'completed' | 'incomplete' | 'failed';
@@ -746,6 +750,7 @@ export async function generateBulletinClass(
       classId,
       termId,
       ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(interrogationBySubject ? { interrogationBySubject } : {}),
     }),
   });
 }
@@ -788,6 +793,7 @@ export interface MonthlyBulletinGenerationInput {
   month: number;
   year: number;
   selectedEvaluationIds: number[];
+  interrogationBySubject?: InterrogationBySubject;
   studentId?: number;
   classId?: number;
   generationId?: number;

@@ -4,6 +4,17 @@ import { db } from '../db/index.ts';
 import { registerClassSubjectPivotRoute } from './classSubjectPivotApi';
 import type { BulletinEvaluationLike, BulletinGradeLike } from './bulletinService';
 
+const { mockedDb } = vi.hoisted(() => ({
+  mockedDb: {
+    select: vi.fn(),
+    insert: vi.fn(),
+    update: vi.fn(),
+    delete: vi.fn(),
+  },
+}));
+
+vi.mock('../db/index.ts', () => ({ db: mockedDb }));
+
 vi.mock('../middleware/auth.ts', () => ({
   verifyToken: (_req: any, _res: any, next: any) => next(),
   requireRole: () => (_req: any, _res: any, next: any) => next(),

@@ -129,7 +129,103 @@ describe('bulletinService', () => {
 
     expect(result.average).toBe(14);
     expect(result.totalCoefficient).toBe(2);
-    expect(result.snapshots.filter((snapshot) => snapshot.countedInAverage).length).toBe(2);
+    expect(result.snapshots.filter((snapshot) => snapshot.countedInAverage)).toHaveLength(2);
+  });
+
+  it('retient les deux meilleures interrogations individuellement pour chaque élève', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'A', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-10' },
+      { id: 2, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'B', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-11' },
+      { id: 3, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'C', type: 'interrogation', coefficient: 1, maxScore: 40, countInBulletin: true, date: '2026-06-12' },
+      { id: 4, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'D', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-13' },
+    ];
+    const grades: Grade[] = [
+      { id: 1, evaluationId: 1, studentId: 1, score: '16' },
+      { id: 2, evaluationId: 2, studentId: 1, score: '8' },
+      { id: 3, evaluationId: 3, studentId: 1, score: '20' },
+      { id: 4, evaluationId: 4, studentId: 1, score: '18' },
+      { id: 5, evaluationId: 1, studentId: 2, score: '9' },
+      { id: 6, evaluationId: 2, studentId: 2, score: '17' },
+      { id: 7, evaluationId: 3, studentId: 2, score: '24' },
+      { id: 8, evaluationId: 4, studentId: 2, score: '15' },
+      { id: 9, evaluationId: 1, studentId: 3, score: '7' },
+      { id: 10, evaluationId: 2, studentId: 3, score: '10' },
+      { id: 11, evaluationId: 3, studentId: 3, score: '36' },
+      { id: 12, evaluationId: 4, studentId: 3, score: '16' },
+    ];
+    const rule = { 'subject:4': { mode: 'best_n' as const, count: 2 } };
+
+    const results = [1, 2, 3].map((studentId) => calculateStudentTermAverage({
+      term,
+      student: { ...student, id: studentId },
+      evaluations,
+      grades,
+      interrogationBySubject: rule,
+    }));
+
+    expect(results.map((result) => result.average)).toEqual([17, 16, 17]);
+    expect(results.map((result) => result.snapshots
+      .filter((snapshot) => snapshot.countedInAverage)
+      .map((snapshot) => snapshot.evaluationId))).toEqual([
+      [1, 4],
+      [2, 4],
+      [3, 4],
+    ]);
+  });
+
+  it('garde les zéros valides et retient les notes disponibles si leur nombre est inférieur à N', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'Zéro', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-10' },
+      { id: 2, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'Absence', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-11' },
+    ];
+    const result = calculateStudentTermAverage({
+      term,
+      student,
+      evaluations,
+      grades: [{ id: 1, evaluationId: 1, studentId: 1, score: '0' }],
+      interrogationBySubject: { 'subject:4': { mode: 'best_n', count: 2 } },
+    });
+
+    expect(result.average).toBe(0);
+    expect(result.snapshots).toMatchObject([
+      { evaluationId: 1, countedInAverage: true, normalizedScore: 0 },
+      { evaluationId: 2, countedInAverage: false, excludedReason: 'missing-grade' },
+    ]);
+    expect(result.totalCoefficient).toBe(1);
+    expect(result.snapshots.filter((snapshot) => snapshot.countedInAverage).length).toBe(1);
+  });
+
+  it('exclut les interrogations hors barème sans modifier leur trace originale', () => {
+    const evaluations: Evaluation[] = [
+      { id: 1, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'Négative', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-10' },
+      { id: 2, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'Au-dessus', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-11' },
+      { id: 3, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'Maximum', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-12' },
+      { id: 4, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'Zéro', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-13' },
+      { id: 5, classId: 10, teacherId: 2, termId: 7, subjectId: 4, subject: 'Math', title: 'Devoir', type: 'devoir', coefficient: 1, maxScore: 20, countInBulletin: true, date: '2026-06-14' },
+    ];
+    const grades: Grade[] = [
+      { id: 1, evaluationId: 1, studentId: 1, score: '-1' },
+      { id: 2, evaluationId: 2, studentId: 1, score: '21' },
+      { id: 3, evaluationId: 3, studentId: 1, score: '20' },
+      { id: 4, evaluationId: 4, studentId: 1, score: '0' },
+      { id: 5, evaluationId: 5, studentId: 1, score: '21' },
+    ];
+    const result = calculateStudentTermAverage({
+      term,
+      student,
+      evaluations,
+      grades,
+      interrogationBySubject: { 'subject:4': { mode: 'best_n', count: 2 } },
+      validateInterrogationScoreBounds: true,
+    });
+
+    expect(result.snapshots).toMatchObject([
+      { evaluationId: 1, rawScore: -1, originalScore: '-1', countedInAverage: false, excludedReason: 'score-out-of-range' },
+      { evaluationId: 2, rawScore: 21, originalScore: '21', countedInAverage: false, excludedReason: 'score-out-of-range' },
+      { evaluationId: 3, rawScore: 20, countedInAverage: true },
+      { evaluationId: 4, rawScore: 0, countedInAverage: true },
+      { evaluationId: 5, rawScore: 21, countedInAverage: true },
+    ]);
   });
 
   it('applique plusieurs coefficients', () => {

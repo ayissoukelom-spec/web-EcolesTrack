@@ -6,13 +6,15 @@ import {
   apiFetch,
   fetchBulletinDetail,
 } from '../lib/api.ts';
-import type { BulletinDetail, BulletinListItem } from '../types.ts';
+import type { BulletinDetail, BulletinListItem, Evaluation } from '../types.ts';
 
 const mockRole = vi.hoisted(() => ({ value: 'super_admin' }));
 const mockResetBulletinDetail = vi.hoisted(() => vi.fn());
 const mockBulletinItems = vi.hoisted(() => ({ value: [] as BulletinListItem[] }));
 const mockRunOfficialMany = vi.hoisted(() => vi.fn());
 const mockRunMonthly = vi.hoisted(() => vi.fn());
+const mockRunClassic = vi.hoisted(() => vi.fn());
+const mockRunClass = vi.hoisted(() => vi.fn());
 const mockRunMonthlyPdf = vi.hoisted(() => vi.fn());
 const mockRunMonthlyPdfBatch = vi.hoisted(() => vi.fn());
 const mockHasPendingMonthlyGeneration = vi.hoisted(() => vi.fn(() => false));
@@ -61,9 +63,9 @@ vi.mock('../hooks/useGenerateBulletin.ts', () => ({
     success: null,
     setError: vi.fn(),
     setSuccess: vi.fn(),
-    run: vi.fn(),
+    run: mockRunClassic,
     runMany: vi.fn(),
-    runClass: vi.fn(),
+    runClass: mockRunClass,
     runMonthly: mockRunMonthly,
     hasPendingMonthlyGeneration: mockHasPendingMonthlyGeneration,
   }),
@@ -103,6 +105,8 @@ describe('BulletinsView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockRunMonthly.mockReset();
+    mockRunClassic.mockReset();
+    mockRunClass.mockReset();
     mockRunMonthlyPdf.mockReset();
     mockRunMonthlyPdfBatch.mockReset();
     mockHasPendingMonthlyGeneration.mockReset().mockReturnValue(false);
@@ -137,6 +141,7 @@ describe('BulletinsView', () => {
       subject: 'Mathématiques',
       title: 'Évaluation mensuelle',
       type: 'evaluation_mensuelle',
+      subjectId: 12,
       coefficient: 2,
       maxScore: 20,
       countInBulletin: false,
@@ -151,10 +156,41 @@ describe('BulletinsView', () => {
       subject: 'Mathématiques',
       title: 'Devoir de juin',
       type: 'devoir',
+      subjectId: 12,
       coefficient: 1,
       maxScore: 20,
       countInBulletin: true,
       date: '2026-06-12',
+    },
+    {
+      id: 503,
+      classId: 10,
+      schoolId: 1,
+      teacherId: 2,
+      termId: 7,
+      subjectId: 12,
+      subject: 'Mathématiques',
+      title: 'Interrogation 1',
+      type: 'interrogation',
+      coefficient: 1,
+      maxScore: 20,
+      countInBulletin: true,
+      date: '2026-06-15',
+    },
+    {
+      id: 504,
+      classId: 10,
+      schoolId: 1,
+      teacherId: 2,
+      termId: 7,
+      subjectId: 12,
+      subject: 'Mathématiques',
+      title: 'Interrogation 2',
+      type: 'interrogation',
+      coefficient: 1,
+      maxScore: 20,
+      countInBulletin: true,
+      date: '2026-06-20',
     },
   ];
 
@@ -186,6 +222,134 @@ describe('BulletinsView', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: 'Sélection mensuelle : Devoir de juin' }));
   };
 
+  const classicInterrogationEvaluations: Evaluation[] = [
+    ...[1, 2, 3, 4].map((id) => ({
+      id,
+      classId: 10,
+      schoolId: 1,
+      teacherId: 2,
+      termId: 7,
+      subjectId: 12,
+      subject: 'Mathématiques',
+      title: `Interrogation ${id}`,
+      type: 'interrogation',
+      coefficient: 1,
+      maxScore: 20,
+      countInBulletin: true,
+      date: `2026-02-${String(id).padStart(2, '0')}`,
+    })),
+    ...[1, 2].map((id) => ({
+      id: id + 20,
+      classId: 10,
+      schoolId: 1,
+      teacherId: 2,
+      termId: 7,
+      subjectId: 22,
+      subject: 'Biologie',
+      title: `Interrogation Biologie ${id}`,
+      type: 'interrogation',
+      coefficient: 1,
+      maxScore: 20,
+      countInBulletin: true,
+      date: `2026-03-0${id}`,
+    })),
+    {
+      id: 5,
+      classId: 10,
+      schoolId: 1,
+      teacherId: 2,
+      termId: 7,
+      subjectId: 18,
+      subject: 'Physique',
+      title: 'Interrogation unique',
+      type: 'interrogation',
+      coefficient: 1,
+      maxScore: 20,
+      countInBulletin: true,
+      date: '2026-02-05',
+    },
+    {
+      id: 6,
+      classId: 10,
+      schoolId: 1,
+      teacherId: 2,
+      termId: 7,
+      subject: 'Histoire',
+      title: 'Interrogation sans identifiant de matière',
+      type: 'interrogation',
+      coefficient: 1,
+      maxScore: 20,
+      countInBulletin: true,
+      date: '2026-02-06',
+    },
+    ...[
+      { id: 7, subjectId: 12, subject: 'Mathématiques' },
+      { id: 8, subjectId: 18, subject: 'Physique' },
+      { id: 9, subjectId: undefined, subject: 'Histoire' },
+      { id: 10, subjectId: 22, subject: 'Biologie' },
+      { id: 11, subjectId: 31, subject: 'Chimie' },
+    ].map(({ id, subjectId, subject }) => ({
+      id,
+      classId: 10,
+      schoolId: 1,
+      teacherId: 2,
+      termId: 7,
+      subjectId,
+      subject,
+      title: `Composition ${subject}`,
+      type: 'composition',
+      coefficient: 2,
+      maxScore: 20,
+      countInBulletin: true,
+      date: '2026-06-30',
+    })),
+  ];
+
+  const renderClassicRuleConfiguration = (classIds = [10], automaticIssuance = false) => {
+    vi.mocked(apiFetch).mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/bulletins/generation-mode') return { automaticIssuanceEnabled: automaticIssuance } as any;
+      if (endpoint === '/api/official-bulletins/issuances/availability') {
+        return { canReadHistory: true, canIssue: true, issueCode: null } as any;
+      }
+      if (endpoint === '/api/school-terms') return [{ id: 7, name: 'Trimestre 1', startDate: '2026-01-01', endDate: '2026-12-31' }] as any;
+      if (endpoint.startsWith('/api/school-terms?')) return [{ id: 7 }] as any;
+      if (endpoint === '/api/classes?schoolId=1') {
+        return classIds.map((id) => ({ id, schoolId: 1, academicYearId: 1, name: `Classe ${id}` })) as any;
+      }
+      if (endpoint.startsWith('/api/monthly-bulletins?')) return { page: 1, pageSize: 20, total: 0, items: [] } as any;
+      return [] as any;
+    });
+    return render(
+      <BulletinsView
+        schoolsList={[{ id: 1, name: 'École A' }]}
+        classesList={classIds.map((id) => ({
+          id,
+          schoolId: 1,
+          academicYearId: 1,
+          yearName: '2026',
+          name: `Classe ${id}`,
+        }))}
+        studentsList={[{ id: 30, schoolId: 1, classId: classIds[0], className: `Classe ${classIds[0]}`, firstName: 'Alice', lastName: 'Dupont' }]}
+        evaluationsList={[
+          ...classicInterrogationEvaluations,
+          ...classIds.filter((id) => id !== 10).flatMap((classId) => (
+            classicInterrogationEvaluations
+              .filter((evaluation) => evaluation.subjectId === 12)
+              .map((evaluation) => ({ ...evaluation, id: evaluation.id + classId * 100, classId }))
+          )),
+        ]}
+        gradesList={[]}
+      />,
+    );
+  };
+
+  const selectClassicContext = async (classId = 10) => {
+    fireEvent.change(screen.getAllByRole('combobox')[0], { target: { value: '1' } });
+    await waitFor(() => expect(screen.getAllByRole('combobox')[1]).toHaveTextContent(`Classe ${classId}`));
+    fireEvent.change(screen.getAllByRole('combobox')[1], { target: { value: String(classId) } });
+    await waitFor(() => expect(screen.getAllByRole('combobox')[3]).toHaveValue('7'));
+  };
+
   it('keeps monthly evaluation selection independent of countInBulletin and visible across month/type filters', async () => {
     renderMonthlyGeneration();
     await selectMonthlyGenerationContext();
@@ -204,6 +368,137 @@ describe('BulletinsView', () => {
     expect(screen.getByLabelText('Évaluations sélectionnées pour le bulletin mensuel')).toHaveTextContent('Devoir de juin');
     expect(screen.getByRole('button', { name: 'Générer le bulletin mensuel' })).toBeDisabled();
     expect(screen.getByRole('status')).toHaveTextContent('Aucune évaluation n’a été retirée automatiquement');
+  });
+
+  it('defaults to all and offers only best-N choices below each subject candidate count', async () => {
+    renderClassicRuleConfiguration();
+    await selectClassicContext();
+
+    const mathsRule = screen.getByLabelText('Interrogations à retenir — Mathématiques');
+    expect(mathsRule).toHaveValue('all');
+    expect(within(mathsRule).getAllByRole('option').map((option) => (option as HTMLOptionElement).value))
+      .toEqual(['all', '1', '2', '3']);
+    expect(screen.getByText('4 candidates')).toBeInTheDocument();
+    expect(within(screen.getByLabelText('Interrogations à retenir — Biologie'))
+      .getAllByRole('option').map((option) => (option as HTMLOptionElement).value))
+      .toEqual(['all', '1']);
+    expect(screen.getByText(/1 interrogation candidate/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('Interrogations à retenir — Physique')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Interrogations à retenir — Histoire')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Interrogations à retenir — Chimie')).not.toBeInTheDocument();
+  });
+
+  it('keeps per-subject rules when display filters change and resets them when class context changes', async () => {
+    renderClassicRuleConfiguration([10, 11]);
+    await selectClassicContext();
+
+    const mathsRule = screen.getByLabelText('Interrogations à retenir — Mathématiques');
+    fireEvent.change(mathsRule, { target: { value: '2' } });
+    fireEvent.change(screen.getByLabelText('Filtrer les évaluations par type'), {
+      target: { value: 'evaluation_mensuelle' },
+    });
+    expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('2');
+
+    fireEvent.change(screen.getAllByRole('combobox')[1], { target: { value: '11' } });
+    await waitFor(() => expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('all'));
+    fireEvent.change(screen.getAllByRole('combobox')[1], { target: { value: '10' } });
+    await waitFor(() => expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('all'));
+  });
+
+  it('resets and explains a best-N rule when the candidate count decreases', async () => {
+    renderClassicRuleConfiguration();
+    await selectClassicContext();
+    fireEvent.change(screen.getByLabelText('Interrogations à retenir — Mathématiques'), {
+      target: { value: '3' },
+    });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Validation classique : Interrogation 1' }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('all');
+      expect(screen.getByText(/règles devenues incompatibles/)).toBeInTheDocument();
+    });
+  });
+
+  it('sends independent classical rules to individual and official collective generation', async () => {
+    mockRunClassic.mockResolvedValue(null);
+    mockRunClass.mockResolvedValue({
+      generationId: 9,
+      status: 'completed',
+      expectedCount: 1,
+      completedCount: 1,
+      bulletinIds: [701],
+      bulletins: [{ id: 701, studentId: 30 }],
+    });
+    renderClassicRuleConfiguration([10], true);
+    await selectClassicContext();
+    fireEvent.change(screen.getByLabelText('Interrogations à retenir — Mathématiques'), {
+      target: { value: '1' },
+    });
+    expect(screen.getByLabelText('Interrogations à retenir — Biologie')).toHaveValue('all');
+    fireEvent.change(screen.getAllByRole('combobox')[2], { target: { value: '30' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Générer le bulletin' }));
+    await waitFor(() => expect(mockRunClassic).toHaveBeenCalledWith(
+      30,
+      7,
+      expect.objectContaining({
+        'subject:12': { mode: 'best_n', count: 1 },
+        'subject:22': { mode: 'all' },
+      }),
+    ));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Générer la classe (1)' }));
+    await waitFor(() => expect(mockRunClass).toHaveBeenCalledWith(
+      10,
+      7,
+      expect.objectContaining({
+        'subject:12': { mode: 'best_n', count: 1 },
+        'subject:22': { mode: 'all' },
+      }),
+    ));
+    fireEvent.click(screen.getByRole('button', { name: 'Réinitialiser toutes les matières' }));
+    expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('all');
+  });
+
+  it('counts only explicitly selected monthly interrogations and passes their rules to both monthly modes', async () => {
+    mockRunMonthly.mockResolvedValue(null);
+    renderMonthlyGeneration();
+    await selectMonthlyGenerationContext();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Sélection mensuelle : Interrogation 1' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Sélection mensuelle : Interrogation 2' }));
+    fireEvent.change(screen.getByLabelText('Règles d’interrogation pour'), { target: { value: 'monthly' } });
+
+    const monthlyRule = await screen.findByLabelText('Interrogations à retenir — Mathématiques');
+    expect(monthlyRule).toHaveValue('all');
+    expect(within(monthlyRule).getAllByRole('option').map((option) => (option as HTMLOptionElement).value))
+      .toEqual(['all', '1']);
+    fireEvent.change(monthlyRule, { target: { value: '1' } });
+    fireEvent.change(screen.getByLabelText('Mois'), { target: { value: '2026-07-01' } });
+    fireEvent.change(screen.getByLabelText('Mois'), { target: { value: '2026-06-01' } });
+    await waitFor(() => expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('all'));
+    fireEvent.change(screen.getByLabelText('Interrogations à retenir — Mathématiques'), {
+      target: { value: '1' },
+    });
+    fireEvent.change(screen.getByLabelText('Règles d’interrogation pour'), { target: { value: 'classic' } });
+    expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('all');
+    fireEvent.change(screen.getByLabelText('Règles d’interrogation pour'), { target: { value: 'monthly' } });
+    expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('1');
+    fireEvent.change(screen.getAllByRole('combobox')[2], { target: { value: '30' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Générer les bulletins mensuels' }));
+    await waitFor(() => expect(mockRunMonthly).toHaveBeenCalledWith(
+      'class',
+      expect.any(String),
+      expect.objectContaining({ interrogationBySubject: { 'subject:12': { mode: 'best_n', count: 1 } } }),
+    ));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Générer le bulletin mensuel' }));
+    await waitFor(() => expect(mockRunMonthly).toHaveBeenCalledWith(
+      'individual',
+      expect.any(String),
+      expect.objectContaining({ interrogationBySubject: { 'subject:12': { mode: 'best_n', count: 1 } } }),
+    ));
   });
 
   it('generates individually, refreshes history, selects the returned bulletin, and downloads it', async () => {
@@ -292,6 +587,7 @@ describe('BulletinsView', () => {
         month: 6,
         year: 2026,
         selectedEvaluationIds: [501, 502],
+        interrogationBySubject: {},
       },
     ));
     expect(await screen.findByText('Évaluations enregistrées')).toBeInTheDocument();
@@ -422,6 +718,7 @@ describe('BulletinsView', () => {
         month: 6,
         year: 2026,
         selectedEvaluationIds: [501, 502],
+        interrogationBySubject: {},
       },
     ));
     expect(await screen.findByText('Évaluations enregistrées')).toBeInTheDocument();

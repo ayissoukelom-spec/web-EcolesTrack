@@ -10,6 +10,10 @@ import type {
   OfficialBulletinQrTokenEnvelope,
   OfficialBulletinStatusEventType,
 } from '../lib/officialBulletinFoundation.ts';
+import type {
+  BulletinCalculationSnapshot,
+  BulletinGenerationCalculationSnapshot,
+} from '../lib/bulletinCalculation.ts';
 import type { VerifiedAccessContext } from '../server/verifiedAccessContext.ts';
 
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
@@ -972,6 +976,7 @@ export const bulletinGenerations = pgTable('bulletin_generations', {
       evaluationSelection: Array<Record<string, unknown>>;
       calculationParameters: Record<string, unknown>;
     }>(),
+  calculationSnapshot: jsonb('calculation_snapshot').$type<BulletinGenerationCalculationSnapshot>(),
   generationType: text('generation_type').notNull(),
   expectedCount: integer('expected_count').notNull(),
   completedCount: integer('completed_count').notNull().default(0),
@@ -1018,6 +1023,13 @@ export const bulletinGenerations = pgTable('bulletin_generations', {
       ), false)
     )`,
   ),
+  calculationSnapshotObjectCheck: check(
+    'bulletin_generations_calculation_snapshot_object_check',
+    sql`(
+      ${table.calculationSnapshot} IS NULL
+      OR jsonb_typeof(${table.calculationSnapshot}) = 'object'
+    )`,
+  ),
   monthlyLookupIdx: index('bulletin_generations_monthly_lookup_idx')
     .on(table.classId, table.schoolYearId, table.termId, table.periodMonth, table.status)
     .where(sql`${table.generationType} = 'monthly'`),
@@ -1037,6 +1049,7 @@ export const bulletins = pgTable('bulletins', {
   unjustifiedAbsencesCount: integer('unjustified_absences_count'),
   unjustifiedLateArrivalMinutes: integer('unjustified_late_arrival_minutes'),
   generationId: integer('generation_id').references(() => bulletinGenerations.id, { onDelete: 'set null' }),
+  calculationSnapshot: jsonb('calculation_snapshot').$type<BulletinCalculationSnapshot>(),
   schoolScopeVersion: integer('school_scope_version').default(0).notNull(),
   average: text('average'),
   classHighestAverage: text('class_highest_average'),
@@ -1073,6 +1086,13 @@ export const bulletins = pgTable('bulletins', {
         AND ${table.unjustifiedAbsencesCount} >= 0
         AND ${table.unjustifiedLateArrivalMinutes} >= 0
       )
+    )`,
+  ),
+  calculationSnapshotObjectCheck: check(
+    'bulletins_calculation_snapshot_object_check',
+    sql`(
+      ${table.calculationSnapshot} IS NULL
+      OR jsonb_typeof(${table.calculationSnapshot}) = 'object'
     )`,
   ),
 }));

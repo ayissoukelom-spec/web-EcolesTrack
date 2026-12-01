@@ -26,6 +26,8 @@ import {
   calculateFinalSubjectAverage,
   calculateTypeWeightedAverage,
   calculateWeightedSubjectAverage,
+  normalizeEvaluationType,
+  summarizeTypeAveragesBySubject,
   findSubjectsMissingValidComposition,
   getBulletinCalculationType,
   formatMissingCompositionMessage,
@@ -34,6 +36,14 @@ import {
   type BulletinGradeLike,
   type BulletinStudentLike,
 } from './bulletinService';
+import {
+  resolveInterrogationBySubject,
+  subjectRuleKey,
+  InterrogationRuleValidationError,
+  type BulletinCalculationSnapshot,
+  type BulletinGenerationCalculationSnapshot,
+  type InterrogationBySubject,
+} from './bulletinCalculation';
 import { getGradeAppreciation } from './gradeColor';
 import { resolveSchoolTermForClass } from './educationStructure.ts';
 import { assertSchoolActiveInTransaction, SchoolSuspendedError } from './schoolSuspension.ts';
@@ -127,6 +137,8 @@ export interface CreateBulletinInput {
   unjustifiedAbsencesCount: number;
   unjustifiedLateArrivalMinutes: number;
   generationId?: number | null;
+  officialOperationKey?: string;
+  calculationSnapshot?: BulletinCalculationSnapshot | null;
   schoolScopeVersion?: number;
   average: number | null;
   classHighestAverage?: number | null;
@@ -605,6 +617,8 @@ const computeSubjectLines = (
   subjectIdsByName: Map<string, number> = new Map(),
   subjectMetadataByName: Map<string, { id: number; name: string }> = new Map(),
   subjectMetadataById: Map<number, { id: number; name: string }> = new Map(),
+  interrogationBySubject: InterrogationBySubject = {},
+  validateInterrogationScoreBounds = false,
 ): BulletinLineSnapshotInput[] => {
   const bySubject = new Map<string, {
     coefficient: number;
@@ -681,7 +695,16 @@ const computeSubjectLines = (
     const teacherName = resolveSubjectTeacherName(agg.teacherIds, teacherNameMap);
 
     // Calculate subject rank
-    const rank = computeSubjectRank(legacySubjectName, targetStudentId, classStudents, termEvaluations, allGrades);
+    const rank = computeSubjectRank(
+      legacySubjectName,
+      targetStudentId,
+      classStudents,
+      termId,
+      termEvaluations,
+      allGrades,
+      interrogationBySubject,
+      validateInterrogationScoreBounds,
+    );
 
     return {
       subjectId: subjectId,
@@ -704,14 +727,6 @@ const computeSubjectLines = (
   });
 };
 
-const parseNumericScore = (score: string | number | null | undefined): number | null => {
-  if (score == null) return null;
-  const normalized = String(score).trim().replace(',', '.');
-  if (!normalized) return null;
-  const parsed = Number(normalized);
-  return Number.isFinite(parsed) ? parsed : null;
-};
-
 /**
  * Calculates the rank of a student within their subject and class for the term.
  * Uses the same average calculation as the bulletin line.
@@ -730,75 +745,36 @@ const computeSubjectRank = (
   subjectName: string,
   targetStudentId: number,
   classStudents: BulletinStudentLike[],
+  termId: number,
   termEvaluations: BulletinEvaluationLike[],
   allGrades: BulletinGradeLike[],
+  interrogationBySubject: InterrogationBySubject = {},
+  validateInterrogationScoreBounds = false,
 ): number | null => {
-  // Filter evaluations for this subject only
   const subjectEvaluations = termEvaluations.filter((e) => e.subject === subjectName);
   if (subjectEvaluations.length === 0) return null;
 
-  // Calculate average for each student in the subject
-  const studentAverages: Array<{ studentId: number; average: number | null }> = [];
-
-  for (const classStudent of classStudents) {
-    // Collect grades for this student in this subject
-    const studentSubjectGrades = allGrades.filter(
-      (grade) => grade.studentId === classStudent.id &&
-                 subjectEvaluations.some((e) => e.id === grade.evaluationId)
-    );
-
-    const entriesByType: Record<'interrogation' | 'devoir' | 'composition', Array<{ coefficient: number; score: number }>> = {
-      interrogation: [],
-      devoir: [],
-      composition: [],
+  const studentAverages = classStudents.map((classStudent) => {
+    const calculation = calculateStudentTermAverage({
+      term: { id: termId },
+      student: classStudent,
+      evaluations: termEvaluations,
+      grades: allGrades.filter((grade) => grade.studentId === classStudent.id),
+      interrogationBySubject,
+      validateInterrogationScoreBounds,
+    });
+    const subjectSnapshots = calculation.snapshots.filter((snapshot) => (
+      snapshot.subject === subjectName && snapshot.countedInAverage
+    ));
+    const typeAverages = summarizeTypeAveragesBySubject(subjectSnapshots);
+    const classAverage = calculateClassAverage(typeAverages.interrogation, typeAverages.devoir);
+    return {
+      studentId: classStudent.id,
+      average: calculateFinalSubjectAverage(classAverage, typeAverages.composition),
     };
+  });
 
-    for (const evaluation of subjectEvaluations) {
-      const grade = studentSubjectGrades.find((g) => g.evaluationId === evaluation.id);
-      if (!grade) continue;
-
-      const rawScore = parseNumericScore(grade.score);
-      if (rawScore == null) continue;
-
-      // Normalize to /20 scale
-      const normalized = (rawScore / (evaluation.maxScore || 20)) * 20;
-      const coefficient = Number(evaluation.coefficient || 0);
-      const type = getBulletinCalculationType(evaluation.type);
-      if (!Number.isFinite(coefficient) || coefficient <= 0) continue;
-      if (type) {
-        entriesByType[type].push({ coefficient, score: normalized });
-      }
-    }
-
-    const classAverage = calculateClassAverage(
-      calculateTypeWeightedAverage(entriesByType.interrogation.map((entry) => ({ coefficient: entry.coefficient, normalizedScore: entry.score }))),
-      calculateTypeWeightedAverage(entriesByType.devoir.map((entry) => ({ coefficient: entry.coefficient, normalizedScore: entry.score }))),
-    );
-    const average = calculateFinalSubjectAverage(
-      classAverage,
-      calculateTypeWeightedAverage(entriesByType.composition.map((entry) => ({ coefficient: entry.coefficient, normalizedScore: entry.score }))),
-    );
-    studentAverages.push({ studentId: classStudent.id, average });
-  }
-
-  // Filter students with valid averages
-  const validAverages = studentAverages.filter((entry) => entry.average != null);
-  if (validAverages.length === 0) return null;
-
-  // Sort by average descending
-  validAverages.sort((a, b) => (b.average as number) - (a.average as number));
-
-  // Find the target student and compute rank (accounting for ties)
-  let currentRank = 1;
-  for (let i = 0; i < validAverages.length; i++) {
-    if (validAverages[i].studentId === targetStudentId) {
-      return currentRank;
-    }
-    // Next rank increments by 1 for each new student
-    currentRank = i + 2;
-  }
-
-  return null;
+  return computeRank(targetStudentId, studentAverages);
 };
 
 export const computeRank = (
@@ -828,6 +804,8 @@ export interface OfficialStudentAverageInput {
   subjectIdsByName?: Map<string, number>;
   subjectMetadataByName?: Map<string, { id: number; name: string }>;
   subjectMetadataById?: Map<number, { id: number; name: string }>;
+  interrogationBySubject?: InterrogationBySubject;
+  validateInterrogationScoreBounds?: boolean;
 }
 
 export const calculateOfficialStudentAverage = ({
@@ -841,12 +819,16 @@ export const calculateOfficialStudentAverage = ({
   subjectIdsByName = new Map(),
   subjectMetadataByName = new Map(),
   subjectMetadataById = new Map(),
+  interrogationBySubject = {},
+  validateInterrogationScoreBounds = false,
 }: OfficialStudentAverageInput) => {
   const calculation = calculateStudentTermAverage({
     term: { id: termId },
     student,
     evaluations: termEvaluations,
     grades: allGrades.filter((grade) => grade.studentId === student.id),
+    interrogationBySubject,
+    validateInterrogationScoreBounds,
   });
   const lines = computeSubjectLines(
     calculation.selectedEvaluations,
@@ -862,6 +844,8 @@ export const calculateOfficialStudentAverage = ({
     subjectIdsByName,
     subjectMetadataByName,
     subjectMetadataById,
+    interrogationBySubject,
+    validateInterrogationScoreBounds,
   );
 
   return {
@@ -884,6 +868,7 @@ export const calculateOfficialClassResults = (
   termId: number,
   termEvaluations: BulletinEvaluationLike[],
   allGrades: BulletinGradeLike[],
+  interrogationBySubject: InterrogationBySubject = {},
 ): OfficialClassResult[] => {
   const collator = new Intl.Collator('fr', { sensitivity: 'base' });
   const results: OfficialClassResult[] = classStudents.map((student) => {
@@ -893,6 +878,7 @@ export const calculateOfficialClassResults = (
       termId,
       termEvaluations,
       allGrades,
+      interrogationBySubject,
     });
     const average = subjectAverage.average;
     return {
@@ -982,12 +968,14 @@ export const createDbBulletinSnapshotPersistence = (): BulletinSnapshotPersisten
           return tx.select({
             id: evaluations.id,
             classId: evaluations.classId,
+            schoolId: evaluations.schoolId,
             teacherId: evaluations.teacherId,
             termId: evaluations.termId,
             subjectId: evaluations.subjectId,
             subject: evaluations.subject,
             title: evaluations.title,
             type: evaluations.type,
+            date: evaluations.date,
             coefficient: evaluations.coefficient,
             maxScore: evaluations.maxScore,
             countInBulletin: evaluations.countInBulletin,
@@ -1055,12 +1043,59 @@ export const createDbBulletinSnapshotPersistence = (): BulletinSnapshotPersisten
           return result;
         },
         async insertBulletin(payload) {
+          if (payload.officialOperationKey && payload.generationId != null) {
+            const sourceLockKey = [
+              'official-bulletin-source-v1',
+              payload.officialOperationKey,
+              payload.studentId,
+            ].join(':');
+            await tx.execute(sql`
+              SELECT pg_advisory_xact_lock(hashtextextended(${sourceLockKey}, 0))
+            `);
+            const [existing] = await tx.select({
+              id: bulletins.id,
+              studentId: bulletins.studentId,
+              classId: bulletins.classId,
+              schoolYearId: bulletins.schoolYearId,
+              termId: bulletins.termId,
+              generationId: bulletins.generationId,
+              calculationSnapshot: bulletins.calculationSnapshot,
+            }).from(bulletins).where(and(
+              eq(bulletins.generationId, payload.generationId),
+              eq(bulletins.studentId, payload.studentId),
+            )).for('update');
+            if (existing) {
+              const existingSnapshot = existing.calculationSnapshot;
+              if (
+                existing.classId !== payload.classId
+                || existing.schoolYearId !== payload.schoolYearId
+                || existing.termId !== payload.termId
+                || existing.generationId !== payload.generationId
+                || !existingSnapshot
+                || existingSnapshot.calculationVersion !== 1
+                || existingSnapshot.generationId !== payload.generationId
+                || existingSnapshot.sourceFingerprint !== payload.calculationSnapshot?.sourceFingerprint
+                || stableStringify(existingSnapshot.interrogationBySubject)
+                  !== stableStringify(payload.calculationSnapshot?.interrogationBySubject)
+              ) {
+                throw Object.assign(
+                  new Error('The existing bulletin source does not match the idempotent generation.'),
+                  { code: 'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT' },
+                );
+              }
+              throw Object.assign(
+                new Error('The bulletin source was already created for this idempotent generation.'),
+                { code: 'OFFICIAL_BULLETIN_SOURCE_ALREADY_EXISTS', bulletinId: existing.id },
+              );
+            }
+          }
           const [inserted] = await tx.insert(bulletins).values({
             studentId: payload.studentId,
             classId: payload.classId,
             schoolYearId: payload.schoolYearId,
             termId: payload.termId,
             generationId: payload.generationId ?? null,
+            calculationSnapshot: payload.calculationSnapshot ?? null,
             schoolScopeVersion: payload.schoolScopeVersion ?? 0,
             termStartDateSnapshot: payload.termStartDateSnapshot,
             termEndDateSnapshot: payload.termEndDateSnapshot,
@@ -1114,6 +1149,8 @@ interface RegisterBulletinGenerateRouteOptions {
     persistence?: BulletinSnapshotPersistence,
     generationId?: number | null,
     auditActor?: AuditEventActor,
+    interrogationBySubject?: InterrogationBySubject,
+    generationSnapshot?: BulletinGenerationCalculationSnapshot,
   ) => Promise<BulletinSnapshotResult>;
   resolveAvailableTerm?: typeof resolveSchoolTermForClass;
   readOfficialHistory?: (input: {
@@ -1166,12 +1203,186 @@ const requireBulletinSuperAdmin: express.RequestHandler = (req: any, res, next) 
   return next();
 };
 
+const stableStringify = (value: unknown): string => {
+  const normalize = (entry: unknown): unknown => {
+    if (Array.isArray(entry)) return entry.map(normalize);
+    if (entry !== null && typeof entry === 'object') {
+      const record = entry as Record<string, unknown>;
+      return Object.fromEntries(
+        Object.keys(record).sort().map((key) => [key, normalize(record[key])]),
+      );
+    }
+    return entry;
+  };
+  return JSON.stringify(normalize(value)) ?? 'null';
+};
+
+const hashCalculationSource = (value: unknown): string => (
+  createHash('sha256').update(stableStringify(value)).digest('hex')
+);
+
+const classicEvaluationSource = (evaluation: BulletinEvaluationLike) => ({
+  id: evaluation.id,
+  classId: evaluation.classId,
+  schoolId: evaluation.schoolId ?? null,
+  termId: evaluation.termId ?? null,
+  subjectId: evaluation.subjectId ?? null,
+  subject: evaluation.subject,
+  title: evaluation.title,
+  type: normalizeEvaluationType(evaluation.type),
+  coefficient: Number(evaluation.coefficient),
+  maxScore: Number(evaluation.maxScore),
+  countInBulletin: evaluation.countInBulletin ?? null,
+  date: evaluation.date == null ? null : String(evaluation.date).slice(0, 10),
+});
+
+const classicGradeSource = (grade: BulletinGradeLike) => ({
+  id: grade.id,
+  evaluationId: grade.evaluationId,
+  studentId: grade.studentId,
+  score: grade.score,
+});
+
+const createClassicSchoolSourceFingerprint = (input: {
+  classId: number;
+  schoolYearId: number;
+  termId: number;
+  schoolId: number;
+  students: BulletinStudentLike[];
+  evaluations: BulletinEvaluationLike[];
+  grades: BulletinGradeLike[];
+  interrogationBySubject: InterrogationBySubject;
+}): string => hashCalculationSource({
+  calculationVersion: 1,
+  classId: input.classId,
+  schoolYearId: input.schoolYearId,
+  termId: input.termId,
+  schoolId: input.schoolId,
+  studentIds: input.students.map((student) => student.id).sort((a, b) => a - b),
+  evaluations: input.evaluations.map(classicEvaluationSource).sort((a, b) => a.id - b.id),
+  grades: input.grades.map(classicGradeSource)
+    .sort((a, b) => a.evaluationId - b.evaluationId || a.studentId - b.studentId || a.id - b.id),
+  interrogationBySubject: input.interrogationBySubject,
+});
+
+const prepareClassicGenerationSnapshot = async (input: {
+  classId: number;
+  schoolYearId: number;
+  termId: number;
+  generationType: 'class' | 'individual';
+  schoolIds: number[];
+  studentIds: number[];
+  cohortStudents: BulletinStudentLike[];
+  evaluations: BulletinEvaluationLike[];
+  sourceGrades?: BulletinGradeLike[];
+  requestedInterrogationBySubject?: unknown;
+}): Promise<{
+  snapshot: BulletinGenerationCalculationSnapshot;
+  interrogationBySubject: InterrogationBySubject;
+}> => {
+  const evaluationIds = Array.from(new Set(input.evaluations.map((evaluation) => evaluation.id)));
+  const cohortIds = Array.from(new Set(input.cohortStudents.map((student) => student.id)));
+  const gradeRows = input.sourceGrades ?? (cohortIds.length > 0 && evaluationIds.length > 0
+    ? await db.select({
+      id: grades.id,
+      evaluationId: grades.evaluationId,
+      studentId: grades.studentId,
+      score: grades.score,
+    }).from(grades).where(and(
+      inArray(grades.studentId, cohortIds),
+      inArray(grades.evaluationId, evaluationIds),
+    ))
+    : []);
+  const interrogationCandidates = input.evaluations
+    .filter((evaluation) => (
+      normalizeEvaluationType(evaluation.type) === 'interrogation'
+      && evaluation.countInBulletin !== false
+    ))
+    .map((evaluation) => ({ id: evaluation.id, subjectId: evaluation.subjectId }));
+  const interrogationBySubject = resolveInterrogationBySubject(
+    input.requestedInterrogationBySubject,
+    interrogationCandidates,
+  );
+  const schoolIds = Array.from(new Set(input.schoolIds)).sort((a, b) => a - b);
+  const schoolSourceFingerprints: Record<string, string> = {};
+
+  for (const schoolId of schoolIds) {
+    const schoolStudents = input.cohortStudents.filter((student) => student.schoolId === schoolId);
+    const schoolEvaluations = input.evaluations.filter((evaluation) => (
+      evaluation.schoolId == null || evaluation.schoolId === schoolId
+    ));
+    const schoolEvaluationIds = new Set(schoolEvaluations.map((evaluation) => evaluation.id));
+    const schoolStudentIds = new Set(schoolStudents.map((student) => student.id));
+    schoolSourceFingerprints[String(schoolId)] = createClassicSchoolSourceFingerprint({
+      classId: input.classId,
+      schoolYearId: input.schoolYearId,
+      termId: input.termId,
+      schoolId,
+      students: schoolStudents,
+      evaluations: schoolEvaluations,
+      grades: gradeRows.filter((grade) => (
+        schoolStudentIds.has(grade.studentId) && schoolEvaluationIds.has(grade.evaluationId)
+      )),
+      interrogationBySubject,
+    });
+  }
+
+  const studentIds = [...input.studentIds].sort((a, b) => a - b);
+  if (studentIds.some((studentId) => !cohortIds.includes(studentId))) {
+    throw new StudentAuthorizationError('A generated student is outside the calculation source cohort.');
+  }
+  const candidateEvaluations = interrogationCandidates
+    .map(({ id }) => input.evaluations.find((evaluation) => evaluation.id === id))
+    .filter((evaluation): evaluation is BulletinEvaluationLike => evaluation != null)
+    .map((evaluation) => ({
+      evaluationId: evaluation.id,
+      schoolId: evaluation.schoolId ?? null,
+      subjectId: evaluation.subjectId ?? null,
+      subject: evaluation.subject,
+      title: evaluation.title,
+      type: normalizeEvaluationType(evaluation.type),
+      date: evaluation.date == null ? null : String(evaluation.date).slice(0, 10),
+      coefficient: Number(evaluation.coefficient),
+      maxScore: Number(evaluation.maxScore),
+    }))
+    .sort((a, b) => a.evaluationId - b.evaluationId);
+  const sourceFingerprint = hashCalculationSource({
+    calculationVersion: 1,
+    generationType: input.generationType,
+    classId: input.classId,
+    schoolYearId: input.schoolYearId,
+    termId: input.termId,
+    schoolIds,
+    studentIds,
+    schoolSourceFingerprints,
+    interrogationBySubject,
+  });
+
+  return {
+    interrogationBySubject,
+    snapshot: {
+      calculationVersion: 1,
+      generationType: input.generationType,
+      classId: input.classId,
+      schoolYearId: input.schoolYearId,
+      termId: input.termId,
+      schoolIds,
+      studentIds,
+      interrogationBySubject,
+      candidateEvaluations,
+      sourceFingerprint,
+      schoolSourceFingerprints,
+    },
+  };
+};
+
 const createBulletinGeneration = async (payload: {
   classId: number;
   schoolYearId: number;
   termId: number;
   generationType: 'class' | 'individual';
   expectedCount: number;
+  calculationSnapshot: BulletinGenerationCalculationSnapshot;
 }) => {
   const [generation] = await db.insert(bulletinGenerations).values({
     classId: payload.classId,
@@ -1181,6 +1392,7 @@ const createBulletinGeneration = async (payload: {
     expectedCount: payload.expectedCount,
     completedCount: 0,
     status: 'running',
+    calculationSnapshot: payload.calculationSnapshot,
   }).returning();
   return generation;
 };
@@ -1228,7 +1440,23 @@ export const registerBulletinGenerateRoute = (
     resolveActor,
     verifyMiddleware = verifyToken as any,
     accessMiddleware = requireBulletinSuperAdmin as any,
-    generateHandler = async (studentId, termId, persistence, generationId, auditActor) => generateBulletinSnapshot(studentId, termId, generationId, persistence, auditActor),
+    generateHandler = async (
+      studentId,
+      termId,
+      persistence,
+      generationId,
+      auditActor,
+      interrogationBySubject,
+      generationSnapshot,
+    ) => generateBulletinSnapshot(
+      studentId,
+      termId,
+      generationId,
+      persistence,
+      auditActor,
+      interrogationBySubject,
+      generationSnapshot,
+    ),
     resolveAvailableTerm = resolveSchoolTermForClass,
   } = options;
   const automaticIssuanceEnabled = () => (
@@ -1342,6 +1570,8 @@ export const registerBulletinGenerateRoute = (
     requestKey: string;
     auditActor: AuditEventActor;
     onDiagnosticStep: (step: AutomaticGenerationStep) => void;
+    generationSnapshot: BulletinGenerationCalculationSnapshot;
+    interrogationBySubject: InterrogationBySubject;
   }) => {
     let diagnosticStep: AutomaticGenerationStep = 'request';
     let diagnosticStage: string | null = null;
@@ -1365,13 +1595,331 @@ export const registerBulletinGenerateRoute = (
         400,
       );
     }
-    const batch = await createBulletinGeneration({
-      classId: input.scope.classId,
-      schoolYearId: input.scope.academicYearId,
+    const operationKey = createHash('sha256')
+      .update(stableStringify([
+        'official-bulletin-generation-v1',
+        input.requestKey,
+        input.scope.schoolId,
+        input.scope.classId,
+        input.scope.academicYearId,
+        input.scope.termId,
+      ]))
+      .digest('hex');
+    const operationGenerationSnapshot: BulletinGenerationCalculationSnapshot = {
+      ...input.generationSnapshot,
+      officialOperationKey: operationKey,
+      officialStudentIds: [...studentIds].sort((a, b) => a - b),
+    };
+    const requestHasBestNRules = Object.values(input.interrogationBySubject)
+      .some((rule) => rule.mode === 'best_n');
+    const rulesMatchHistoricalSnapshot = (snapshot: Record<string, unknown> | null) => {
+      if (!snapshot) return !requestHasBestNRules;
+      const storedRules = asRecord(snapshot.interrogationBySubject);
+      if (!storedRules) return false;
+      for (const [subjectKey, storedRule] of Object.entries(storedRules)) {
+        const requestedRule = input.interrogationBySubject[subjectKey]
+          ?? { mode: 'all' as const };
+        if (stableStringify(storedRule) !== stableStringify(requestedRule)) return false;
+      }
+      return Object.entries(input.interrogationBySubject).every(([subjectKey, requestedRule]) => (
+        Object.prototype.hasOwnProperty.call(storedRules, subjectKey)
+        || requestedRule.mode !== 'best_n'
+      ));
+    };
+    const getStudentIdempotencyKey = (studentId: number) => createHash('sha256')
+        .update([
+          input.requestKey,
+          input.scope.schoolId,
+          input.scope.classId,
+          input.scope.academicYearId,
+          input.scope.termId,
+          studentId,
+        ].join(':'))
+        .digest('hex');
+    const findMatchingIssuance = (history: Record<string, unknown>, studentId: number) => {
+      const issuances = Array.isArray(history.issuances) ? history.issuances : [];
+      return issuances.map(asRecord).find((issuance) => (
+        (issuance?.idempotency_key ?? issuance?.idempotencyKey)
+          === getStudentIdempotencyKey(studentId)
+      ));
+    };
+    const readHistoryForStudent = (studentId: number) => options.readOfficialHistory!({
+      request: input.request,
+      targetSchoolId: input.scope.schoolId,
+      studentId,
+      academicYearId: input.scope.academicYearId,
       termId: input.scope.termId,
-      generationType: input.generationType,
-      expectedCount: studentIds.length,
     });
+
+    let batch: typeof bulletinGenerations.$inferSelect | null = null;
+    let historicalCompletedReplay = false;
+    const initialHistories = await Promise.all(studentIds.map(async (studentId) => ({
+      studentId,
+      history: asRecord(await readHistoryForStudent(studentId)),
+    })));
+    if (initialHistories.some(({ history }) => (
+      !history || !Array.isArray(history.issuances)
+    ))) {
+      throw automaticGenerationError(
+        'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+        'The server could not verify the official history before reserving a generation.',
+        503,
+      );
+    }
+    const completedIssuances = initialHistories.map(({ studentId, history }) => (
+      history && Array.isArray(history.issuances)
+        ? findMatchingIssuance(history, studentId)
+        : undefined
+    ));
+    const operationHasHistoricalProgress = initialHistories.some(({ studentId, history }) => {
+      if (!history) return false;
+      const issuance = findMatchingIssuance(history, studentId);
+      const preparation = Array.isArray(history.preparations)
+        ? history.preparations.map(asRecord).find((candidate) => (
+          candidate?.preparationKey === getStudentIdempotencyKey(studentId)
+          && ['reserved', 'prepared', 'published'].includes(String(candidate.state))
+        ))
+        : undefined;
+      return Boolean(issuance || preparation);
+    });
+    if (
+      completedIssuances.length === studentIds.length
+      && completedIssuances.every((issuance) => (
+        issuance && ['completed', 'issued'].includes(String(issuance.status ?? issuance.state))
+      ))
+    ) {
+      const sourceBulletinIds = completedIssuances.map((issuance, index) => {
+        const history = initialHistories[index].history;
+        if (!history) {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+            'The server could not verify a completed student history.',
+            503,
+          );
+        }
+        const versionId = asPositiveInteger(issuance?.version_id ?? issuance?.versionId);
+        const version = versionId !== null && Array.isArray(history.versions)
+          ? history.versions.map(asRecord).find((candidate) => (
+            asPositiveInteger(candidate?.id) === versionId
+          ))
+          : undefined;
+        return asPositiveInteger(
+          version?.sourceBulletinId ?? version?.source_bulletin_id,
+        );
+      });
+      if (sourceBulletinIds.some((id) => id === null)) {
+        throw automaticGenerationError(
+          'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+          'The registry cannot confirm every historical source bulletin.',
+          503,
+        );
+      }
+      const verifiedSourceBulletinIds = sourceBulletinIds.filter(
+        (id): id is number => id !== null,
+      );
+      const lockKey = `official-bulletin-generation-v1:${operationKey}`;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`
+          SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
+        `);
+      });
+      const historicalSources = await db.select({
+        id: bulletins.id,
+        studentId: bulletins.studentId,
+        classId: bulletins.classId,
+        schoolYearId: bulletins.schoolYearId,
+        termId: bulletins.termId,
+        generationId: bulletins.generationId,
+        calculationSnapshot: bulletins.calculationSnapshot,
+      }).from(bulletins).where(inArray(
+        bulletins.id,
+        verifiedSourceBulletinIds,
+      ));
+      const sourceById = new Map(historicalSources.map((source) => [source.id, source]));
+      const sources = verifiedSourceBulletinIds.map((id) => sourceById.get(id));
+      if (sources.length !== studentIds.length || sources.some((source, index) => (
+        !source
+        || source.studentId !== studentIds[index]
+        || source.classId !== input.scope.classId
+        || source.schoolYearId !== input.scope.academicYearId
+        || source.termId !== input.scope.termId
+        || source.generationId == null
+      ))) {
+        throw automaticGenerationError(
+          'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+          'A completed official issuance has no verifiable source bulletin in the authorized scope.',
+          503,
+        );
+      }
+      const verifiedSources = sources.filter(
+        (source): source is NonNullable<typeof source> => source != null,
+      );
+      const generationIds = new Set(verifiedSources.flatMap((source) => (
+        source.generationId == null ? [] : [source.generationId]
+      )));
+      if (generationIds.size !== 1) {
+        throw automaticGenerationError(
+          'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+          'The completed official issuances do not belong to one coherent generation.',
+          503,
+        );
+      }
+      const [generationId] = generationIds;
+      if (generationId === undefined) {
+        throw automaticGenerationError(
+          'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+          'The completed official issuances do not reference a generation.',
+          503,
+        );
+      }
+      const [historicalGeneration] = await db.select().from(bulletinGenerations)
+        .where(eq(bulletinGenerations.id, generationId));
+      const generationSnapshot = asRecord(historicalGeneration?.calculationSnapshot);
+      const storedOperationKey = generationSnapshot?.officialOperationKey;
+      const storedStudentIds = generationSnapshot?.officialStudentIds;
+      if (
+        requestHasBestNRules
+        && (
+          !generationSnapshot?.interrogationBySubject
+          || verifiedSources.some((source) => source.calculationSnapshot == null)
+        )
+      ) {
+        throw automaticGenerationError(
+          'OFFICIAL_BULLETIN_CALCULATION_SOURCE_UNAVAILABLE',
+          'Historical calculation snapshots cannot verify newly requested best-N rules.',
+          409,
+        );
+      }
+      if (
+        !historicalGeneration
+        || historicalGeneration.id !== generationId
+        || historicalGeneration.classId !== input.scope.classId
+        || historicalGeneration.schoolYearId !== input.scope.academicYearId
+        || historicalGeneration.termId !== input.scope.termId
+        || (storedOperationKey !== operationKey
+          && storedOperationKey == null
+          && (
+            historicalGeneration.generationType !== input.generationType
+            || historicalGeneration.expectedCount !== studentIds.length
+          ))
+        || (storedOperationKey === operationKey && (
+          historicalGeneration.generationType !== input.generationType
+          || historicalGeneration.expectedCount !== studentIds.length
+          || stableStringify(storedStudentIds)
+            !== stableStringify([...studentIds].sort((a, b) => a - b))
+        ))
+        || (generationSnapshot !== null
+          && generationSnapshot.calculationVersion !== 1)
+        || verifiedSources.some((source) => (
+          source.calculationSnapshot != null
+          && asRecord(source.calculationSnapshot)?.calculationVersion !== 1
+        ))
+        || !rulesMatchHistoricalSnapshot(generationSnapshot)
+        || verifiedSources.some((source) => !rulesMatchHistoricalSnapshot(
+          asRecord(source.calculationSnapshot),
+        ))
+      ) {
+        throw automaticGenerationError(
+          'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+          'The completed official operation does not match the requested identity or calculation rules.',
+          409,
+        );
+      }
+      const verifiedHistories = await Promise.all(studentIds.map(async (studentId) => ({
+        studentId,
+        history: asRecord(await readHistoryForStudent(studentId)),
+      })));
+      const stillCompleted = verifiedHistories.every(({ studentId, history }, index) => {
+        const issuance = history && Array.isArray(history.issuances)
+          ? findMatchingIssuance(history, studentId)
+          : undefined;
+        const versionId = asPositiveInteger(issuance?.version_id ?? issuance?.versionId);
+        const version = versionId !== null && Array.isArray(history?.versions)
+          ? history.versions.map(asRecord).find((candidate) => (
+            asPositiveInteger(candidate?.id) === versionId
+          ))
+          : undefined;
+        return Boolean(
+          issuance
+          && ['completed', 'issued'].includes(String(issuance.status ?? issuance.state))
+          && asPositiveInteger(version?.sourceBulletinId ?? version?.source_bulletin_id)
+            === verifiedSourceBulletinIds[index],
+        );
+      });
+      if (!stillCompleted) {
+        throw automaticGenerationError(
+          'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+          'The official history changed while the completed operation was being verified.',
+          409,
+        );
+      }
+      batch = historicalGeneration;
+      historicalCompletedReplay = true;
+    }
+
+    if (!batch) {
+      batch = await db.transaction(async (tx) => {
+        const lockKey = `official-bulletin-generation-v1:${operationKey}`;
+        await tx.execute(sql`
+          SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
+        `);
+        const existingGenerations = await tx.select().from(bulletinGenerations)
+          .where(sql`${bulletinGenerations.calculationSnapshot}->>'officialOperationKey' = ${operationKey}`)
+          .limit(2);
+        if (existingGenerations.length > 1) {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_GENERATION_HISTORY_INCONSISTENT',
+            'Plusieurs générations correspondent à la même clé officielle.',
+          );
+        }
+        const existingGeneration = existingGenerations[0];
+        if (existingGeneration) {
+          const storedSnapshot = existingGeneration.calculationSnapshot;
+          const {
+            officialOperationKey: storedOperationKey,
+            officialStudentIds: storedStudentIds,
+            ...storedCalculation
+          } = storedSnapshot ?? {};
+          if (
+            storedOperationKey !== operationKey
+            || stableStringify(storedStudentIds) !== stableStringify(operationGenerationSnapshot.officialStudentIds)
+            || existingGeneration.classId !== input.scope.classId
+            || existingGeneration.schoolYearId !== input.scope.academicYearId
+            || existingGeneration.termId !== input.scope.termId
+            || existingGeneration.generationType !== input.generationType
+            || existingGeneration.expectedCount !== studentIds.length
+            || stableStringify(storedCalculation) !== stableStringify(input.generationSnapshot)
+          ) {
+            throw automaticGenerationError(
+              'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+              'La clé officielle existe déjà avec un autre périmètre ou des paramètres de calcul différents.',
+            );
+          }
+          return existingGeneration;
+        }
+        if (operationHasHistoricalProgress) {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_CALCULATION_SOURCE_UNAVAILABLE',
+            'An incomplete historical issuance has no generation reserved by this idempotency key.',
+            409,
+          );
+        }
+        const [generation] = await tx.insert(bulletinGenerations).values({
+          classId: input.scope.classId,
+          schoolYearId: input.scope.academicYearId,
+          termId: input.scope.termId,
+          generationType: input.generationType,
+          expectedCount: studentIds.length,
+          completedCount: 0,
+          status: 'running',
+          calculationSnapshot: operationGenerationSnapshot,
+        }).returning();
+        if (!generation) {
+          throw new Error('The idempotent bulletin generation could not be created.');
+        }
+        return generation;
+      });
+    }
     const generated: Array<{
       id: number;
       studentId: number;
@@ -1391,16 +1939,7 @@ export const registerBulletinGenerateRoute = (
     const failed: Array<{ studentId: number; code: string | null; message: string }> = [];
 
     for (const studentId of studentIds) {
-      const idempotencyKey = createHash('sha256')
-        .update([
-          input.requestKey,
-          input.scope.schoolId,
-          input.scope.classId,
-          input.scope.academicYearId,
-          input.scope.termId,
-          studentId,
-        ].join(':'))
-        .digest('hex');
+      const idempotencyKey = getStudentIdempotencyKey(studentId);
       try {
         setDiagnosticStep('read_history');
         const history = asRecord(await options.readOfficialHistory({
@@ -1417,40 +1956,138 @@ export const registerBulletinGenerateRoute = (
             503,
           );
         }
-        const completedIssuance = history.issuances
+        const matchingIssuance = history.issuances
           .map(asRecord)
           .find((issuance) => (
             (issuance?.idempotency_key ?? issuance?.idempotencyKey) === idempotencyKey
-              && issuance.state === 'completed'
           ));
-        const completedVersionId = asPositiveInteger(
-          completedIssuance?.version_id ?? completedIssuance?.versionId,
+        const matchingActivePreparation = Array.isArray(history.preparations)
+          ? history.preparations.map(asRecord).find((preparation) => (
+            preparation?.preparationKey === idempotencyKey
+            && ['reserved', 'prepared', 'published'].includes(String(preparation.state))
+          ))
+          : undefined;
+        const matchingVersionId = asPositiveInteger(
+          matchingIssuance?.version_id ?? matchingIssuance?.versionId,
         );
-        const completedVersion = completedVersionId !== null && Array.isArray(history.versions)
+        const matchingVersion = matchingVersionId !== null && Array.isArray(history.versions)
           ? history.versions.map(asRecord).find((version) => (
-            asPositiveInteger(version?.id) === completedVersionId
+            asPositiveInteger(version?.id) === matchingVersionId
           ))
           : undefined;
         const replaySourceBulletinId = asPositiveInteger(
-          completedVersion?.sourceBulletinId ?? completedVersion?.source_bulletin_id,
+          matchingVersion?.sourceBulletinId ?? matchingVersion?.source_bulletin_id,
         );
         let sourceBulletinId: number | undefined;
-        if (!completedIssuance) {
+        if (!matchingIssuance) {
           setDiagnosticStep('load_source_bulletin');
-          const source = await generateHandler(
-            studentId,
-            input.scope.termId,
-            undefined,
-            batch.id,
-            input.auditActor,
-          );
-          sourceBulletinId = source.bulletinId;
+          if (matchingActivePreparation) {
+            const [existingSource] = await db.select({
+              id: bulletins.id,
+              studentId: bulletins.studentId,
+              classId: bulletins.classId,
+              schoolYearId: bulletins.schoolYearId,
+              termId: bulletins.termId,
+              generationId: bulletins.generationId,
+              calculationSnapshot: bulletins.calculationSnapshot,
+            }).from(bulletins).where(and(
+              eq(bulletins.generationId, batch.id),
+              eq(bulletins.studentId, studentId),
+            ));
+            const snapshot = asRecord(existingSource?.calculationSnapshot);
+            if (
+              !existingSource
+              || existingSource.classId !== input.scope.classId
+              || existingSource.schoolYearId !== input.scope.academicYearId
+              || existingSource.termId !== input.scope.termId
+              || existingSource.generationId !== batch.id
+              || snapshot?.calculationVersion !== 1
+              || snapshot.sourceFingerprint !== input.generationSnapshot.sourceFingerprint
+              || stableStringify(snapshot.interrogationBySubject)
+                !== stableStringify(input.interrogationBySubject)
+            ) {
+              throw automaticGenerationError(
+                'OFFICIAL_BULLETIN_CALCULATION_SOURCE_UNAVAILABLE',
+                'Une émission historique inachevée ne possède pas de bulletin source cohérent et vérifiable.',
+                409,
+              );
+            }
+            sourceBulletinId = existingSource.id;
+          } else {
+            try {
+              const source = await generateHandler(
+                studentId,
+                input.scope.termId,
+                undefined,
+                batch.id,
+                input.auditActor,
+                input.interrogationBySubject,
+                operationGenerationSnapshot,
+              );
+              sourceBulletinId = source.bulletinId;
+            } catch (error) {
+              const errorRecord = asRecord(error);
+              const existingBulletinId = asPositiveInteger(errorRecord?.bulletinId);
+              if (
+                errorRecord?.code !== 'OFFICIAL_BULLETIN_SOURCE_ALREADY_EXISTS'
+                || existingBulletinId === null
+              ) {
+                throw error;
+              }
+              sourceBulletinId = existingBulletinId;
+            }
+          }
         } else if (replaySourceBulletinId === null) {
           throw automaticGenerationError(
             'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
-            'The registry cannot confirm the source bulletin for this completed issuance.',
+            'The registry cannot confirm the source bulletin for this idempotent issuance.',
             503,
           );
+        } else {
+          setDiagnosticStep('load_source_bulletin');
+          const [sourceBulletin] = await db.select({
+            studentId: bulletins.studentId,
+            classId: bulletins.classId,
+            schoolYearId: bulletins.schoolYearId,
+            termId: bulletins.termId,
+            generationId: bulletins.generationId,
+            calculationSnapshot: bulletins.calculationSnapshot,
+          }).from(bulletins).where(eq(bulletins.id, replaySourceBulletinId));
+          if (
+            !sourceBulletin
+            || sourceBulletin.studentId !== studentId
+            || sourceBulletin.classId !== input.scope.classId
+            || sourceBulletin.schoolYearId !== input.scope.academicYearId
+            || sourceBulletin.termId !== input.scope.termId
+            || sourceBulletin.generationId !== batch.id
+          ) {
+            throw automaticGenerationError(
+              'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+              'The registry source bulletin does not match the authorized generation scope.',
+              503,
+            );
+          }
+          const calculationSnapshot = asRecord(sourceBulletin?.calculationSnapshot);
+          const issuanceStatus = matchingIssuance.status ?? matchingIssuance.state;
+          const completedHistoricalReplay = issuanceStatus === 'completed'
+            && calculationSnapshot === null
+            && !requestHasBestNRules;
+          if (!completedHistoricalReplay && (
+            calculationSnapshot?.calculationVersion !== 1
+            || calculationSnapshot.sourceFingerprint !== input.generationSnapshot.sourceFingerprint
+            || stableStringify(calculationSnapshot.interrogationBySubject)
+              !== stableStringify(input.interrogationBySubject)
+          )) {
+            throw automaticGenerationError(
+              calculationSnapshot === null
+                ? 'OFFICIAL_BULLETIN_CALCULATION_SOURCE_UNAVAILABLE'
+                : 'OFFICIAL_BULLETIN_CALCULATION_SOURCE_CHANGED',
+              calculationSnapshot === null
+                ? 'La reprise de cette émission historique inachevée ne peut pas être vérifiée sans son snapshot de calcul.'
+                : 'The completed official issuance uses a different calculation rule or source data.',
+              409,
+            );
+          }
         }
 
         setDiagnosticStep('official_issuance');
@@ -1512,10 +2149,12 @@ export const registerBulletinGenerateRoute = (
     const status = completedCount === studentIds.length
       ? 'completed'
       : completedCount === 0 ? 'failed' : 'incomplete';
-    await updateBulletinGeneration(batch.id, { completedCount, status }, {
-      actor: input.auditActor,
-      schoolId: input.scope.schoolId,
-    });
+    if (!historicalCompletedReplay) {
+      await updateBulletinGeneration(batch.id, { completedCount, status }, {
+        actor: input.auditActor,
+        schoolId: input.scope.schoolId,
+      });
+    }
     setDiagnosticStep('request');
     return {
       generationId: batch.id,
@@ -1537,6 +2176,8 @@ export const registerBulletinGenerateRoute = (
   });
   app.post('/api/bulletins/generate', verifyMiddleware, accessMiddleware, async (req: any, res) => {
     let generationId: number | null = null;
+    let generationSnapshot: BulletinGenerationCalculationSnapshot | undefined;
+    let interrogationBySubject: InterrogationBySubject | undefined;
     let auditActor: AuditEventActor | undefined;
     let auditSchoolId: number | null = null;
     let auditAcademicYearId: number | null = null;
@@ -1625,10 +2266,13 @@ export const registerBulletinGenerateRoute = (
           const termEvaluations = await db.select({
             id: evaluations.id,
             classId: evaluations.classId,
+            schoolId: evaluations.schoolId,
             termId: evaluations.termId,
+            subjectId: evaluations.subjectId,
             subject: evaluations.subject,
             title: evaluations.title,
             type: evaluations.type,
+            date: evaluations.date,
             coefficient: evaluations.coefficient,
             maxScore: evaluations.maxScore,
             countInBulletin: evaluations.countInBulletin,
@@ -1660,6 +2304,57 @@ export const registerBulletinGenerateRoute = (
             });
           }
 
+          let cohortStudents: BulletinStudentLike[];
+          try {
+            const authorizedStudents = await studentAccess.getAuthorizedStudents(actor as any, {
+              classIds: [classRecord.id],
+            });
+            cohortStudents = authorizedStudents
+              .filter((authorizedStudent: any) => (
+                Number(authorizedStudent.classId) === classRecord.id
+                && Number(authorizedStudent.schoolId) === schoolId
+              ))
+              .map((authorizedStudent: any) => ({
+                id: Number(authorizedStudent.id),
+                classId: Number(authorizedStudent.classId),
+                schoolId: Number(authorizedStudent.schoolId),
+              }));
+          } catch (error) {
+            console.error('Bulletin generation student authorization failed', {
+              classId: classRecord.id,
+              actor,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return res.status(403).json({
+              error: 'Failed to authorize access to class students',
+              code: 'STUDENT_ACCESS_DENIED',
+            });
+          }
+          if (!cohortStudents.some((cohortStudent) => cohortStudent.id === studentId)) {
+            return res.status(403).json({ error: 'Student is not in the authorized calculation cohort', code: 'STUDENT_ACCESS_DENIED' });
+          }
+          let calculationSource: Awaited<ReturnType<typeof prepareClassicGenerationSnapshot>>;
+          try {
+            calculationSource = await prepareClassicGenerationSnapshot({
+              classId: classRecord.id,
+              schoolYearId: classRecord.academicYearId,
+              termId,
+              generationType: 'individual',
+              schoolIds: [schoolId],
+              studentIds: [studentId],
+              cohortStudents,
+              evaluations: termEvaluations,
+              requestedInterrogationBySubject: req.body?.interrogationBySubject,
+            });
+          } catch (error) {
+            if (error instanceof InterrogationRuleValidationError) {
+              return res.status(400).json({ error: error.message, code: 'INVALID_INTERROGATION_RULES' });
+            }
+            throw error;
+          }
+          generationSnapshot = calculationSource.snapshot;
+          interrogationBySubject = calculationSource.interrogationBySubject;
+
           if (autoIssuance) {
             const result = await runAutomaticGeneration({
               request: req,
@@ -1676,6 +2371,8 @@ export const registerBulletinGenerateRoute = (
               onDiagnosticStep: (step) => {
                 automaticGenerationStep = step;
               },
+              generationSnapshot,
+              interrogationBySubject,
             });
             automaticGenerationStep = 'request';
             generationId = result.generationId;
@@ -1706,6 +2403,7 @@ export const registerBulletinGenerateRoute = (
             termId,
             generationType: 'individual',
             expectedCount: 1,
+            calculationSnapshot: calculationSource.snapshot,
           });
           generationId = generation.id;
         }
@@ -1788,12 +2486,14 @@ export const registerBulletinGenerateRoute = (
                 return tx.select({
                   id: evaluations.id,
                   classId: evaluations.classId,
+                  schoolId: evaluations.schoolId,
                   teacherId: evaluations.teacherId,
                   termId: evaluations.termId,
                   subjectId: evaluations.subjectId,
                   subject: evaluations.subject,
                   title: evaluations.title,
                   type: evaluations.type,
+                  date: evaluations.date,
                   coefficient: evaluations.coefficient,
                   maxScore: evaluations.maxScore,
                   countInBulletin: evaluations.countInBulletin,
@@ -1862,6 +2562,7 @@ export const registerBulletinGenerateRoute = (
                   schoolYearId: payload.schoolYearId,
                   termId: payload.termId,
                   generationId: payload.generationId ?? null,
+                  calculationSnapshot: payload.calculationSnapshot ?? null,
                   schoolScopeVersion: payload.schoolScopeVersion ?? 0,
                   termStartDateSnapshot: payload.termStartDateSnapshot,
                   termEndDateSnapshot: payload.termEndDateSnapshot,
@@ -1893,7 +2594,7 @@ export const registerBulletinGenerateRoute = (
 
       const result = await generateHandler(studentId, termId, persistence, generationId, {
         ...currentAuditActor,
-      });
+      }, interrogationBySubject, generationSnapshot);
       const createdId = (result as BulletinSnapshotResult & { id?: number }).id ?? result.bulletinId;
       if (generationId != null) {
         await updateBulletinGeneration(generationId, { completedCount: 1, status: 'completed' }, {
@@ -2036,14 +2737,18 @@ export const registerBulletinGenerateRoute = (
         if ('error' in termAvailability) return res.status(400).json({ error: termAvailability.error });
       }
 
+      const classEvaluations: BulletinEvaluationLike[] = [];
       for (const schoolId of schoolIds) {
         const termEvaluations = await db.select({
           id: evaluations.id,
           classId: evaluations.classId,
+          schoolId: evaluations.schoolId,
           termId: evaluations.termId,
+          subjectId: evaluations.subjectId,
           subject: evaluations.subject,
           title: evaluations.title,
           type: evaluations.type,
+          date: evaluations.date,
           coefficient: evaluations.coefficient,
           maxScore: evaluations.maxScore,
           countInBulletin: evaluations.countInBulletin,
@@ -2074,6 +2779,31 @@ export const registerBulletinGenerateRoute = (
             subjects: missingSubjects,
           });
         }
+        classEvaluations.push(...termEvaluations);
+      }
+
+      let calculationSource: Awaited<ReturnType<typeof prepareClassicGenerationSnapshot>>;
+      try {
+        calculationSource = await prepareClassicGenerationSnapshot({
+          classId,
+          schoolYearId: classRecord.academicYearId,
+          termId,
+          generationType: 'class',
+          schoolIds,
+          studentIds,
+          cohortStudents: classStudents.map((classStudent: any) => ({
+            id: Number(classStudent.id),
+            classId: Number(classStudent.classId),
+            schoolId: Number(classStudent.schoolId),
+          })),
+          evaluations: classEvaluations,
+          requestedInterrogationBySubject: req.body?.interrogationBySubject,
+        });
+      } catch (error) {
+        if (error instanceof InterrogationRuleValidationError) {
+          return res.status(400).json({ error: error.message, code: 'INVALID_INTERROGATION_RULES' });
+        }
+        throw error;
       }
 
       if (autoIssuance) {
@@ -2098,6 +2828,8 @@ export const registerBulletinGenerateRoute = (
           onDiagnosticStep: (step) => {
             automaticGenerationStep = step;
           },
+          generationSnapshot: calculationSource.snapshot,
+          interrogationBySubject: calculationSource.interrogationBySubject,
         });
         automaticGenerationStep = 'request';
         generationId = result.generationId;
@@ -2121,6 +2853,7 @@ export const registerBulletinGenerateRoute = (
         termId,
         generationType: 'class',
         expectedCount: studentIds.length,
+        calculationSnapshot: calculationSource.snapshot,
       });
       generationId = generation.id;
 
@@ -2131,7 +2864,7 @@ export const registerBulletinGenerateRoute = (
         try {
           const result = await generateBulletinSnapshot(studentId, termId, generationId, persistence, {
             ...currentAuditActor,
-          });
+          }, calculationSource.interrogationBySubject, calculationSource.snapshot);
           bulletinIds.push(result.bulletinId);
           generatedBulletins.push({ id: result.bulletinId, studentId });
         } catch (error: any) {
@@ -2191,6 +2924,8 @@ export const generateBulletinSnapshot = async (
   generationIdOrPersistence: number | null | BulletinSnapshotPersistence = null,
   persistence: BulletinSnapshotPersistence = createDbBulletinSnapshotPersistence(),
   auditActor?: AuditEventActor,
+  requestedInterrogationBySubject?: InterrogationBySubject,
+  generationSnapshot?: BulletinGenerationCalculationSnapshot,
 ): Promise<BulletinSnapshotResult> => {
   const generationId = typeof generationIdOrPersistence === 'object'
     ? null
@@ -2242,11 +2977,51 @@ export const generateBulletinSnapshot = async (
     const evaluationIds = termEvaluations.map((evaluation) => evaluation.id);
     const classStudentIds = classStudents.map((row) => row.id);
     const allGrades = await ctx.getGradesForStudents(classStudentIds, evaluationIds);
+    let activeGenerationSnapshot = generationSnapshot;
+    let activeInterrogationBySubject = requestedInterrogationBySubject
+      ?? generationSnapshot?.interrogationBySubject;
+    if (!activeGenerationSnapshot) {
+      const prepared = await prepareClassicGenerationSnapshot({
+        classId: student.classId,
+        schoolYearId: klass.academicYearId,
+        termId: term.id,
+        generationType: generationId == null ? 'individual' : 'class',
+        schoolIds: [student.schoolId],
+        studentIds: [student.id],
+        cohortStudents: classStudents,
+        evaluations: termEvaluations,
+        sourceGrades: allGrades,
+        requestedInterrogationBySubject,
+      });
+      activeGenerationSnapshot = prepared.snapshot;
+      activeInterrogationBySubject = prepared.interrogationBySubject;
+    }
+    if (
+      activeInterrogationBySubject == null
+      || stableStringify(activeInterrogationBySubject)
+        !== stableStringify(activeGenerationSnapshot.interrogationBySubject)
+    ) {
+      throw new Error('The generation calculation rules do not match the bulletin snapshot.');
+    }
+    const expectedSchoolFingerprint = activeGenerationSnapshot.schoolSourceFingerprints[String(student.schoolId)];
+    const actualSchoolFingerprint = createClassicSchoolSourceFingerprint({
+      classId: student.classId,
+      schoolYearId: klass.academicYearId,
+      termId: term.id,
+      schoolId: student.schoolId,
+      students: classStudents,
+      evaluations: termEvaluations,
+      grades: allGrades,
+      interrogationBySubject: activeInterrogationBySubject,
+    });
+    if (!expectedSchoolFingerprint || expectedSchoolFingerprint !== actualSchoolFingerprint) {
+      throw new Error('Calculation source data changed during bulletin generation.');
+    }
     // Load teacher names for all evaluations
     const teacherIds = Array.from(new Set(termEvaluations.map((e) => e.teacherId).filter((id) => id != null) as number[]));
     const teacherNameMap = await ctx.getTeacherNames(teacherIds);
 
-    const { lines, subjectAverage } = calculateOfficialStudentAverage({
+    const { calculation, lines, subjectAverage } = calculateOfficialStudentAverage({
       student,
       classStudents,
       termId: term.id,
@@ -2257,6 +3032,8 @@ export const generateBulletinSnapshot = async (
       subjectIdsByName,
       subjectMetadataByName,
       subjectMetadataById,
+      interrogationBySubject: activeInterrogationBySubject,
+      validateInterrogationScoreBounds: true,
     });
     const subjectGroups = groupBulletinLinesBySubjectType(lines);
     const finalAverage = subjectAverage.average;
@@ -2275,6 +3052,8 @@ export const generateBulletinSnapshot = async (
           subjectIdsByName,
           subjectMetadataByName,
           subjectMetadataById,
+          interrogationBySubject: activeInterrogationBySubject,
+          validateInterrogationScoreBounds: true,
         });
         return { studentId: classStudent.id, average: classStudentAverage.average };
       })
@@ -2287,6 +3066,63 @@ export const generateBulletinSnapshot = async (
       ? classAverages.reduce((sum, average) => sum + average, 0) / classAverages.length
       : null;
 
+    const candidateEvaluationIdsBySubject: Record<string, number[]> = {};
+    for (const evaluation of termEvaluations) {
+      if (
+        normalizeEvaluationType(evaluation.type) !== 'interrogation'
+        || evaluation.countInBulletin === false
+        || evaluation.subjectId == null
+      ) continue;
+      const key = subjectRuleKey(evaluation.subjectId);
+      (candidateEvaluationIdsBySubject[key] ??= []).push(evaluation.id);
+    }
+    for (const ids of Object.values(candidateEvaluationIdsBySubject)) {
+      ids.sort((a, b) => a - b);
+    }
+    const retainedEvaluationIdsBySubject: Record<string, number[]> = {};
+    const evaluationTraces: BulletinCalculationSnapshot['evaluations'] = calculation.snapshots.map((snapshot) => {
+      const rule = snapshot.subjectId == null
+        ? undefined
+        : activeInterrogationBySubject[subjectRuleKey(snapshot.subjectId)];
+      if (
+        normalizeEvaluationType(snapshot.type) === 'interrogation'
+        && snapshot.countedInAverage
+        && snapshot.subjectId != null
+      ) {
+        const key = subjectRuleKey(snapshot.subjectId);
+        (retainedEvaluationIdsBySubject[key] ??= []).push(snapshot.evaluationId);
+      }
+      return {
+        evaluationId: snapshot.evaluationId,
+        subjectId: snapshot.subjectId ?? null,
+        subject: snapshot.subject,
+        title: snapshot.title,
+        type: normalizeEvaluationType(snapshot.type),
+        date: snapshot.date ?? null,
+        coefficient: snapshot.coefficient,
+        maxScore: snapshot.maxScore,
+        originalScore: snapshot.originalScore ?? null,
+        rawScore: snapshot.rawScore,
+        normalizedScore: snapshot.normalizedScore,
+        weightedScore: snapshot.weightedScore,
+        countedInAverage: snapshot.countedInAverage,
+        ...(snapshot.excludedReason ? { excludedReason: snapshot.excludedReason } : {}),
+        ...(rule ? { interrogationRule: rule } : {}),
+      };
+    });
+    for (const ids of Object.values(retainedEvaluationIdsBySubject)) {
+      ids.sort((a, b) => a - b);
+    }
+    const calculationSnapshot: BulletinCalculationSnapshot = {
+      calculationVersion: 1,
+      generationId,
+      sourceFingerprint: activeGenerationSnapshot.sourceFingerprint,
+      interrogationBySubject: activeInterrogationBySubject,
+      candidateEvaluationIdsBySubject,
+      retainedEvaluationIdsBySubject,
+      evaluations: evaluationTraces,
+    };
+
     const generatedAt = new Date();
     const inserted = await ctx.insertBulletin({
       studentId: student.id,
@@ -2298,6 +3134,8 @@ export const generateBulletinSnapshot = async (
       unjustifiedAbsencesCount,
       unjustifiedLateArrivalMinutes,
       generationId,
+      calculationSnapshot,
+      officialOperationKey: activeGenerationSnapshot.officialOperationKey,
       schoolScopeVersion: 1,
       average: finalAverage,
       classHighestAverage,

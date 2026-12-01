@@ -12,6 +12,14 @@ import {
   type BulletinReadService,
 } from './bulletinReadApi';
 
+const { mockedDb } = vi.hoisted(() => ({
+  mockedDb: {
+    select: vi.fn(),
+  },
+}));
+
+vi.mock('../db/index.ts', () => ({ db: mockedDb }));
+
 const baseActor: BulletinReadActor = {
   role: 'school_admin',
   schoolId: 1,
@@ -275,14 +283,22 @@ describe('bulletin absence classification', () => {
       schoolYearName: '2025-2026',
       termId: 7,
       termName: 'Trimestre 1',
-      termStartDate: '2026-01-01',
-      termEndDate: '2026-06-30',
+      termStartDateSnapshot: null,
+      termEndDateSnapshot: null,
+      unjustifiedAbsencesCount: null,
+      unjustifiedLateArrivalMinutes: null,
+      currentTermStartDate: '2026-01-01',
+      currentTermEndDate: '2026-06-30',
       average: 14.5,
       totalPoints: 58,
       totalCoefficients: 4,
       rank: 2,
       mention: 'Bien',
       appreciation: 'Très bon trimestre',
+      calculationSnapshot: {
+        calculationVersion: 1,
+        sourceFingerprint: 'a'.repeat(64),
+      },
       generatedAt: null,
       createdAt: null,
       updatedAt: null,
@@ -311,10 +327,14 @@ describe('bulletin absence classification', () => {
     }) as any);
 
     try {
-      const result = await createDbBulletinReadService().getById({ role: 'super_admin' }, 1);
+      const result = await createDbBulletinReadService().getById({ role: 'school_admin', schoolId: 1 }, 1);
       const generatedSql = new PgDialect().sqlToQuery(absenceCondition).sql.toLowerCase();
 
       expect(result?.absences).toBe(0);
+      expect(result?.calculationSnapshot).toEqual({
+        calculationVersion: 1,
+        sourceFingerprint: 'a'.repeat(64),
+      });
       expect(generatedSql).toContain('declaration_id');
       expect(generatedSql).toMatch(/declaration_id"\s+is null/);
     } finally {
@@ -338,8 +358,12 @@ describe('bulletin absence classification', () => {
       schoolYearName: '2025-2026',
       termId: 7,
       termName: 'Trimestre 1',
-      termStartDate: '2026-01-01',
-      termEndDate: '2026-06-30',
+      termStartDateSnapshot: null,
+      termEndDateSnapshot: null,
+      unjustifiedAbsencesCount: null,
+      unjustifiedLateArrivalMinutes: null,
+      currentTermStartDate: '2026-01-01',
+      currentTermEndDate: '2026-06-30',
       average: 14.5,
       totalPoints: 58,
       totalCoefficients: 4,

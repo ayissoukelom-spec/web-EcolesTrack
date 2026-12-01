@@ -6,6 +6,7 @@ import {
   type MonthlyBulletinGenerationInput,
   type MonthlyBulletinGenerationResult,
 } from '../lib/api.ts';
+import type { InterrogationBySubject, InterrogationRule } from '../lib/bulletinCalculation.ts';
 
 function createIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -35,6 +36,14 @@ function getGenerationErrorMessage(error: unknown, fallback: string): string {
     return fallback;
   }
   return message;
+}
+
+function canResumeGenerationAfterError(error: unknown): boolean {
+  const record = error && typeof error === 'object' ? error as Record<string, unknown> : null;
+  return ![
+    'OFFICIAL_BULLETIN_CALCULATION_SOURCE_CHANGED',
+    'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+  ].includes(typeof record?.code === 'string' ? record.code : '');
 }
 
 function getPendingKey(keys: Map<string, string>, scope: string): string {
@@ -68,6 +77,14 @@ function clearPendingKey(keys: Map<string, string>, scope: string): void {
   } catch {
     // The in-memory key is still cleared; the server remains the source of truth.
   }
+}
+
+function getInterrogationRulesScopeSuffix(rules?: InterrogationBySubject): string {
+  const bestRules = Object.entries(rules ?? {})
+    .filter((entry): entry is [string, Extract<InterrogationRule, { mode: 'best_n' }>] => entry[1].mode === 'best_n')
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([subjectKey, rule]) => `${subjectKey}=${rule.count}`);
+  return bestRules.length > 0 ? `:rules:${bestRules.join(',')}` : '';
 }
 
 export function useGenerateBulletin() {
@@ -111,21 +128,22 @@ export function useGenerateBulletin() {
     }
   };
 
-  const hasPendingMonthlyGeneration = (scope: string) => (
-    getPendingMonthlyGenerationId(scope) != null
+  const hasPendingMonthlyGeneration = (scope: string, interrogationBySubject?: InterrogationBySubject) => (
+    getPendingMonthlyGenerationId(`${scope}${getInterrogationRulesScopeSuffix(interrogationBySubject)}`) != null
   );
 
   const run = async (
     studentId: number,
     termId: number,
+    interrogationBySubject?: InterrogationBySubject,
   ) => {
     setLoading(true);
     setError(null);
     setSuccess(null);
-    const scope = `individual:${studentId}:${termId}`;
+    const scope = `individual:${studentId}:${termId}${getInterrogationRulesScopeSuffix(interrogationBySubject)}`;
     const idempotencyKey = getPendingKey(pendingKeys.current, scope);
     try {
-      const created = await generateBulletin(studentId, termId, idempotencyKey);
+      const created = await generateBulletin(studentId, termId, idempotencyKey, interrogationBySubject);
       clearPendingKey(pendingKeys.current, scope);
       setSuccess(created.officialIssuance
         ? created.officialIssuance.resumed
@@ -136,6 +154,7 @@ export function useGenerateBulletin() {
         : 'Bulletin généré avec succès.');
       return created;
     } catch (err: any) {
+      if (!canResumeGenerationAfterError(err)) clearPendingKey(pendingKeys.current, scope);
       setError(getGenerationErrorMessage(err, 'La génération du bulletin a échoué.'));
       return null;
     } finally {
@@ -146,6 +165,7 @@ export function useGenerateBulletin() {
   const runMany = async (
     studentIds: number[],
     termId: number,
+    interrogationBySubject?: InterrogationBySubject,
   ): Promise<Array<{ id?: number; studentId: number }>> => {
     const uniqueStudentIds = Array.from(new Set(studentIds.filter((id) => Number.isInteger(id) && id > 0)));
     if (uniqueStudentIds.length === 0) return [];
@@ -157,10 +177,10 @@ export function useGenerateBulletin() {
     const failedStudentIds: number[] = [];
     try {
       for (const studentId of uniqueStudentIds) {
-        const itemScope = `individual:${studentId}:${termId}`;
+        const itemScope = `individual:${studentId}:${termId}${getInterrogationRulesScopeSuffix(interrogationBySubject)}`;
         const idempotencyKey = getPendingKey(pendingKeys.current, itemScope);
         try {
-          const generated = await generateBulletin(studentId, termId, idempotencyKey);
+          const generated = await generateBulletin(studentId, termId, idempotencyKey, interrogationBySubject);
           created.push({ id: generated?.id, studentId });
           clearPendingKey(pendingKeys.current, itemScope);
         } catch {
@@ -186,14 +206,15 @@ export function useGenerateBulletin() {
   const runClass = async (
     classId: number,
     termId: number,
+    interrogationBySubject?: InterrogationBySubject,
   ) => {
     setLoading(true);
     setError(null);
     setSuccess(null);
-    const scope = `class:${classId}:${termId}`;
+    const scope = `class:${classId}:${termId}${getInterrogationRulesScopeSuffix(interrogationBySubject)}`;
     const idempotencyKey = getPendingKey(pendingKeys.current, scope);
     try {
-      const result = await generateBulletinClass(classId, termId, idempotencyKey);
+      const result = await generateBulletinClass(classId, termId, idempotencyKey, interrogationBySubject);
       if (result.status === 'completed') {
         clearPendingKey(pendingKeys.current, scope);
         setSuccess(result.bulletins.some((bulletin) => bulletin.officialIssuance)
@@ -215,6 +236,7 @@ export function useGenerateBulletin() {
       }
       return result;
     } catch (err: any) {
+      if (!canResumeGenerationAfterError(err)) clearPendingKey(pendingKeys.current, scope);
       setError(getGenerationErrorMessage(err, 'La génération de classe a échoué.'));
       return null;
     } finally {
@@ -232,19 +254,20 @@ export function useGenerateBulletin() {
     setLoading(true);
     setError(null);
     setSuccess(null);
-    const pendingGenerationId = getPendingMonthlyGenerationId(scope);
+    const scopedGenerationKey = `${scope}${getInterrogationRulesScopeSuffix(input.interrogationBySubject)}`;
+    const pendingGenerationId = getPendingMonthlyGenerationId(scopedGenerationKey);
     try {
       const result = await generateMonthlyBulletin(mode, {
         ...input,
         ...(pendingGenerationId == null ? {} : { generationId: pendingGenerationId }),
       });
       if (result.generationId > 0 && result.status !== 'completed') {
-        persistMonthlyGenerationId(scope, result.generationId);
+        persistMonthlyGenerationId(scopedGenerationKey, result.generationId);
         setError(
           `Génération mensuelle incomplète : ${result.completedCount}/${result.expectedCount} bulletin(s). Une nouvelle tentative reprendra cette génération.`,
         );
       } else {
-        clearPendingMonthlyGeneration(scope);
+        clearPendingMonthlyGeneration(scopedGenerationKey);
         setSuccess(`${result.completedCount}/${result.expectedCount} bulletin(s) mensuel(s) généré(s).`);
       }
       return result;
@@ -252,10 +275,13 @@ export function useGenerateBulletin() {
       const record = err && typeof err === 'object' ? err as Record<string, unknown> : null;
       const generationId = record?.generationId;
       if (typeof generationId === 'number' && Number.isSafeInteger(generationId) && generationId > 0) {
-        persistMonthlyGenerationId(scope, generationId);
+        persistMonthlyGenerationId(scopedGenerationKey, generationId);
       }
-      if (record?.code === 'MONTHLY_GENERATION_SOURCE_CHANGED') {
-        clearPendingMonthlyGeneration(scope);
+      if (
+        record?.code === 'MONTHLY_GENERATION_SOURCE_CHANGED'
+        || record?.code === 'MONTHLY_GENERATION_RULES_CHANGED'
+      ) {
+        clearPendingMonthlyGeneration(scopedGenerationKey);
       }
       setError(getGenerationErrorMessage(err, 'La génération mensuelle a échoué.'));
       return null;

@@ -37,6 +37,44 @@ describe('useGenerateBulletin', () => {
     expect(confirm).not.toHaveBeenCalled();
   });
 
+  it('uses a distinct idempotency identity when best-N parameters change', async () => {
+    const generateBulletinMock = vi.mocked(generateBulletin);
+    generateBulletinMock
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockRejectedValueOnce(new Error('temporary failure'));
+    const { result } = renderHook(() => useGenerateBulletin());
+    const firstRules = { 'subject:12': { mode: 'best_n' as const, count: 1 } };
+    const changedRules = { 'subject:12': { mode: 'best_n' as const, count: 2 } };
+
+    await act(async () => {
+      await result.current.run(10, 8, firstRules);
+      await result.current.run(10, 8, firstRules);
+      await result.current.run(10, 8, changedRules);
+    });
+
+    const keys = generateBulletinMock.mock.calls.map((call) => call[2]);
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it('uses a new key after the server rejects a retry because source data changed', async () => {
+    const generateBulletinMock = vi.mocked(generateBulletin);
+    generateBulletinMock
+      .mockRejectedValueOnce(Object.assign(new Error('Les sources ont changé.'), {
+        code: 'OFFICIAL_BULLETIN_CALCULATION_SOURCE_CHANGED',
+      }))
+      .mockResolvedValueOnce({ id: 560 });
+    const { result } = renderHook(() => useGenerateBulletin());
+
+    await act(async () => {
+      await result.current.run(10, 8);
+      await result.current.run(10, 8);
+    });
+
+    expect(generateBulletinMock.mock.calls[0]?.[2]).not.toBe(generateBulletinMock.mock.calls[1]?.[2]);
+  });
+
   it('uses a fresh idempotency key for each intentional generation after success', async () => {
     const generateBulletinMock = vi.mocked(generateBulletin)
       .mockResolvedValue({ id: 560 });
@@ -133,5 +171,52 @@ describe('useGenerateBulletin', () => {
     expect(monthlyMock).toHaveBeenNthCalledWith(1, 'individual', input);
     expect(monthlyMock).toHaveBeenNthCalledWith(2, 'individual', { ...input, generationId: 73 });
     expect(result.current.hasPendingMonthlyGeneration('scope-monthly-individual')).toBe(false);
+  });
+
+  it('resumes monthly requests only when their best-N parameters match', async () => {
+    const monthlyMock = vi.mocked(generateMonthlyBulletin);
+    const firstRules = { 'subject:12': { mode: 'best_n' as const, count: 1 } };
+    const changedRules = { 'subject:12': { mode: 'best_n' as const, count: 2 } };
+    monthlyMock
+      .mockRejectedValueOnce(Object.assign(new Error('incomplete'), { generationId: 73 }))
+      .mockResolvedValueOnce({
+        generationId: 73,
+        generationType: 'monthly',
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+        bulletins: [{ id: 'monthly-uuid', studentId: 10 }],
+        failedBulletins: [],
+      })
+      .mockRejectedValueOnce(Object.assign(new Error('incomplete'), { generationId: 74 }));
+    const { result } = renderHook(() => useGenerateBulletin());
+    const input = {
+      studentId: 10,
+      termId: 8,
+      month: 6,
+      year: 2026,
+      selectedEvaluationIds: [4, 5],
+      interrogationBySubject: firstRules,
+    };
+
+    await act(async () => {
+      await result.current.runMonthly('individual', 'scope-monthly-rule-change', input);
+    });
+    expect(result.current.hasPendingMonthlyGeneration('scope-monthly-rule-change', firstRules)).toBe(true);
+
+    await act(async () => {
+      await result.current.runMonthly('individual', 'scope-monthly-rule-change', input);
+    });
+    expect(monthlyMock.mock.calls[1]?.[1].generationId).toBe(73);
+    expect(result.current.hasPendingMonthlyGeneration('scope-monthly-rule-change', firstRules)).toBe(false);
+
+    await act(async () => {
+      await result.current.runMonthly('individual', 'scope-monthly-rule-change', {
+        ...input,
+        interrogationBySubject: changedRules,
+      });
+    });
+    expect(monthlyMock.mock.calls[2]?.[1].generationId).toBeUndefined();
+    expect(monthlyMock.mock.calls[2]?.[1].interrogationBySubject).toEqual(changedRules);
   });
 });
