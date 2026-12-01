@@ -128,6 +128,7 @@ export const calculateSelectedEvaluationResults = (
   allGrades: SelectedGradeLike[],
 ): SelectedClassResult[] => {
   const subjectByKey = new Map<string, { subjectId: number | null; subjectName: string }>();
+  const subjectCoefficientByKey = new Map<string, number>();
   for (const evaluation of selectedEvaluations) {
     const key = subjectKey(evaluation);
     if (!subjectByKey.has(key)) {
@@ -135,6 +136,13 @@ export const calculateSelectedEvaluationResults = (
         subjectId: evaluation.subjectId ?? null,
         subjectName: evaluation.subject.trim(),
       });
+    }
+    const coefficient = Number(evaluation.coefficient);
+    if (Number.isFinite(coefficient) && coefficient > 0) {
+      subjectCoefficientByKey.set(
+        key,
+        Math.max(subjectCoefficientByKey.get(key) ?? 0, coefficient),
+      );
     }
   }
 
@@ -165,20 +173,31 @@ export const calculateSelectedEvaluationResults = (
       subjectTotals.set(key, total);
     }
 
-    const subjectAverages = Array.from(subjectByKey.entries()).map(([key, subject]) => {
+    const subjectAveragesWithKeys = Array.from(subjectByKey.entries()).map(([key, subject]) => {
       const total = subjectTotals.get(key);
       return {
+        key,
         ...subject,
         average: total && total.totalCoefficient > 0
           ? total.weightedScore / total.totalCoefficient
           : null,
       };
     });
-    const availableSubjectAverages = subjectAverages
-      .map(({ average }) => average)
-      .filter((average): average is number => average != null && Number.isFinite(average));
-    const average = availableSubjectAverages.length > 0
-      ? availableSubjectAverages.reduce((sum, value) => sum + value, 0) / availableSubjectAverages.length
+    const subjectAverages = subjectAveragesWithKeys.map(({ subjectId, subjectName, average }) => ({
+      subjectId,
+      subjectName,
+      average,
+    }));
+    let totalWeightedAverage = 0;
+    let totalSubjectCoefficient = 0;
+    for (const { key, average } of subjectAveragesWithKeys) {
+      const coefficient = subjectCoefficientByKey.get(key);
+      if (average == null || !Number.isFinite(average) || coefficient == null) continue;
+      totalWeightedAverage += average * coefficient;
+      totalSubjectCoefficient += coefficient;
+    }
+    const average = totalSubjectCoefficient > 0
+      ? totalWeightedAverage / totalSubjectCoefficient
       : null;
 
     return {

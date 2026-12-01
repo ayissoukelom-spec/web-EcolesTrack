@@ -3,8 +3,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ClassResultsView from './ClassResultsView';
 
-const { apiFetchMock } = vi.hoisted(() => ({
+const { apiFetchMock, buildClassRankingExcelMock } = vi.hoisted(() => ({
   apiFetchMock: vi.fn(),
+  buildClassRankingExcelMock: vi.fn(),
 }));
 
 vi.mock('../lib/api.ts', () => ({
@@ -14,6 +15,11 @@ vi.mock('../lib/api.ts', () => ({
 
 vi.mock('../contexts/AuthContext.tsx', () => ({
   useAuth: () => ({ role: 'super_admin' }),
+}));
+
+vi.mock('../lib/classRankingExcel.ts', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../lib/classRankingExcel.ts')>(),
+  buildClassRankingExcel: buildClassRankingExcelMock,
 }));
 
 describe('ClassResultsView', () => {
@@ -32,6 +38,7 @@ describe('ClassResultsView', () => {
       downloadFilename = this.download;
     });
     apiFetchMock.mockReset();
+    buildClassRankingExcelMock.mockReset().mockResolvedValue(new Uint8Array([1]));
     apiFetchMock.mockImplementation(async (url: string) => {
       if (url.startsWith('/api/classes?')) {
         return [{ id: 5, name: '3ème A', schoolId: 9, academicYearId: 4 }];
@@ -133,8 +140,8 @@ describe('ClassResultsView', () => {
       },
       {
         id: 32,
-        subjectId: 7,
-        subject: 'Mathématiques',
+        subjectId: 8,
+        subject: 'Informatique',
         title: 'Devoir 2',
         type: 'devoir',
         coefficient: 1,
@@ -144,11 +151,11 @@ describe('ClassResultsView', () => {
       },
       {
         id: 33,
-        subjectId: 8,
-        subject: 'Français',
+        subjectId: 9,
+        subject: 'Technique Commerciale',
         title: 'Composition 1',
         type: 'composition',
-        coefficient: 1,
+        coefficient: 3,
         maxScore: 20,
         countInBulletin: true,
         date: '2026-10-12',
@@ -170,7 +177,7 @@ describe('ClassResultsView', () => {
           school: { id: 9, name: 'École A' },
           class: { id: 5, name: '3ème A' },
           period: { id: 21, name: 'Trimestre 1', periodType: 'trimester' },
-          evaluations: [availableEvaluations[0]],
+          evaluations: availableEvaluations,
           rankedStudentCount: 1,
           calculatedAt: '2026-11-10T12:00:00.000Z',
           students: [
@@ -179,10 +186,14 @@ describe('ClassResultsView', () => {
               matricule: 'E001',
               firstName: 'Alice',
               lastName: 'Akakpo',
-              subjectAverages: [{ subjectId: 7, subjectName: 'Mathématiques', average: 15 }],
+              subjectAverages: [
+                { subjectId: 7, subjectName: 'Mathématiques', average: 11 },
+                { subjectId: 8, subjectName: 'Informatique', average: 15 },
+                { subjectId: 9, subjectName: 'Technique Commerciale', average: 18 },
+              ],
               missingSubjects: [],
               missingEvaluations: [],
-              average: 15,
+              average: 91 / 6,
               rank: 1,
             },
             {
@@ -190,9 +201,17 @@ describe('ClassResultsView', () => {
               matricule: 'E002',
               firstName: 'Benoît',
               lastName: 'Zinsou',
-              subjectAverages: [{ subjectId: 7, subjectName: 'Mathématiques', average: null }],
-              missingSubjects: ['Mathématiques'],
-              missingEvaluations: ['Mathématiques — Devoir 1'],
+              subjectAverages: [
+                { subjectId: 7, subjectName: 'Mathématiques', average: null },
+                { subjectId: 8, subjectName: 'Informatique', average: null },
+                { subjectId: 9, subjectName: 'Technique Commerciale', average: null },
+              ],
+              missingSubjects: ['Mathématiques', 'Informatique', 'Technique Commerciale'],
+              missingEvaluations: [
+                'Mathématiques — Devoir 1',
+                'Informatique — Devoir 2',
+                'Technique Commerciale — Composition 1',
+              ],
               average: null,
               rank: null,
             },
@@ -208,31 +227,57 @@ describe('ClassResultsView', () => {
     fireEvent.change(screen.getByLabelText('École'), { target: { value: '9' } });
     fireEvent.change(await screen.findByLabelText('Classe'), { target: { value: '5' } });
     const firstEvaluation = await screen.findByLabelText('Mathématiques — Devoir 1');
-    expect(await screen.findByLabelText('Français — Composition 1')).toBeTruthy();
+    const secondEvaluation = await screen.findByLabelText('Informatique — Devoir 2');
+    const thirdEvaluation = await screen.findByLabelText('Technique Commerciale — Composition 1');
     expect(screen.getByText(/compositions à prendre en compte/)).toBeTruthy();
     expect(await screen.findByText(/hors bulletin/)).toBeTruthy();
     fireEvent.click(firstEvaluation);
+    fireEvent.click(secondEvaluation);
+    fireEvent.click(thirdEvaluation);
     fireEvent.click(screen.getByRole('button', { name: 'Calculer les rangs' }));
 
     expect(await screen.findByText('E001')).toBeTruthy();
     expect(screen.getAllByText('Classement personnalisé — non officiel')).toHaveLength(2);
-    expect(screen.getAllByText('15,00')).toHaveLength(2);
+    expect(screen.getByText('15,17')).toBeTruthy();
+    const rowWithWeightedAverage = screen.getByText('E001').closest('tr');
+    expect(rowWithWeightedAverage?.querySelectorAll('td')[3].textContent).toBe('11,00');
+    expect(rowWithWeightedAverage?.querySelectorAll('td')[4].textContent).toBe('15,00');
+    expect(rowWithWeightedAverage?.querySelectorAll('td')[5].textContent).toBe('18,00');
+    expect(rowWithWeightedAverage?.querySelectorAll('td')[6].textContent).toBe('15,17');
     const exportButton = screen.getByRole('button', { name: 'Télécharger Excel' });
     fireEvent.click(exportButton);
     await waitFor(() => expect(anchorClickSpy).toHaveBeenCalled());
     expect(downloadFilename).toBe('classement-personnalise_3eme-a_trimestre-1.xlsx');
+    expect(buildClassRankingExcelMock).toHaveBeenCalledWith(expect.objectContaining({
+      rankingType: 'custom',
+      subjectNames: ['Mathématiques', 'Informatique', 'Technique Commerciale'],
+      students: expect.arrayContaining([
+        expect.objectContaining({
+          rank: '1er',
+          subjectAverages: [11, 15, 18],
+          average: 91 / 6,
+        }),
+        expect.objectContaining({
+          rank: '—',
+          subjectAverages: [null, null, null],
+          average: null,
+        }),
+      ]),
+    }));
     expect(screen.queryByText('Notes / matières manquantes')).toBeNull();
     const rowWithoutGrade = screen.getByText('E002').closest('tr');
-    expect(rowWithoutGrade?.querySelectorAll('td')).toHaveLength(5);
+    expect(rowWithoutGrade?.querySelectorAll('td')).toHaveLength(7);
     expect(rowWithoutGrade?.querySelectorAll('td')[3].textContent).toBe('—');
     expect(rowWithoutGrade?.querySelectorAll('td')[4].textContent).toBe('—');
+    expect(rowWithoutGrade?.querySelectorAll('td')[5].textContent).toBe('—');
+    expect(rowWithoutGrade?.querySelectorAll('td')[6].textContent).toBe('—');
     expect(apiFetchMock).toHaveBeenCalledWith('/api/results/class-ranking/custom', {
       method: 'POST',
       body: JSON.stringify({
         schoolId: 9,
         classId: 5,
         periodId: 21,
-        evaluationIds: [31],
+        evaluationIds: [31, 32, 33],
       }),
     });
 
@@ -241,6 +286,8 @@ describe('ClassResultsView', () => {
     await waitFor(() => {
       expect(screen.queryByText('E001')).toBeNull();
       expect(screen.getByLabelText('Mathématiques — Devoir 1')).not.toBeChecked();
+      expect(screen.getByLabelText('Informatique — Devoir 2')).not.toBeChecked();
+      expect(screen.getByLabelText('Technique Commerciale — Composition 1')).not.toBeChecked();
       expect(apiFetchMock).toHaveBeenCalledWith(expect.stringContaining('periodId=22'));
     });
   });

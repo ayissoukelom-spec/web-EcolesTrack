@@ -176,23 +176,87 @@ describe('calculateSelectedEvaluationResults', () => {
     updatedAt?: string,
   ) => ({ id, evaluationId, studentId, score, createdAt, updatedAt });
 
-  it('calcule un classement sans composition et donne le même poids à chaque matière', () => {
+  it('pondère la moyenne générale par le coefficient maximal de chaque matière', () => {
     const evaluations = [
-      customEvaluation(11, 7, 'Mathématiques'),
-      customEvaluation(12, 7, 'Mathématiques'),
-      customEvaluation(13, 8, 'Français'),
+      customEvaluation(11, 7, 'Mathématiques', 2),
+      customEvaluation(12, 8, 'Informatique', 1),
+      customEvaluation(13, 9, 'Technique Commerciale', 3),
     ];
     const results = calculateSelectedEvaluationResults(customStudents.slice(0, 1), evaluations, [
-      customGrade(1, 11, 1, '16'),
-      customGrade(2, 12, 1, '12'),
-      customGrade(3, 13, 1, '10'),
+      customGrade(1, 11, 1, '11'),
+      customGrade(2, 12, 1, '15'),
+      customGrade(3, 13, 1, '18'),
     ]);
 
     expect(results[0].subjectAverages.map(({ subjectName, average }) => ({ subjectName, average }))).toEqual([
-      { subjectName: 'Mathématiques', average: 14 },
-      { subjectName: 'Français', average: 10 },
+      { subjectName: 'Mathématiques', average: 11 },
+      { subjectName: 'Informatique', average: 15 },
+      { subjectName: 'Technique Commerciale', average: 18 },
     ]);
-    expect(results[0].average).toBe(12);
+    expect(results[0].average).toBe(91 / 6);
+  });
+
+  it('uses the maximum evaluation coefficient, not the sum, for a subject', () => {
+    const evaluations = [
+      customEvaluation(11, 7, 'Mathématiques', 2),
+      customEvaluation(12, 7, 'Mathématiques', 5),
+      customEvaluation(13, 8, 'Français', 2),
+    ];
+    const results = calculateSelectedEvaluationResults(customStudents.slice(0, 1), evaluations, [
+      customGrade(1, 11, 1, '10'),
+      customGrade(2, 12, 1, '20'),
+      customGrade(3, 13, 1, '10'),
+    ]);
+
+    expect(results[0].subjectAverages[0].average).toBe(120 / 7);
+    expect(results[0].average).toBe(740 / 49);
+  });
+
+  it('uses the shared coefficient when selected evaluations have equal coefficients', () => {
+    const evaluations = [
+      customEvaluation(11, 7, 'Mathématiques', 2),
+      customEvaluation(12, 7, 'Mathématiques', 2),
+      customEvaluation(13, 8, 'Français', 1),
+    ];
+    const results = calculateSelectedEvaluationResults(customStudents.slice(0, 1), evaluations, [
+      customGrade(1, 11, 1, '10'),
+      customGrade(2, 12, 1, '20'),
+      customGrade(3, 13, 1, '10'),
+    ]);
+
+    expect(results[0].subjectAverages[0].average).toBe(15);
+    expect(results[0].average).toBe(40 / 3);
+  });
+
+  it('keeps the subject coefficient identical when a student lacks its highest-coefficient grade', () => {
+    const evaluations = [
+      customEvaluation(11, 7, 'Mathématiques', 2),
+      customEvaluation(12, 7, 'Mathématiques', 5),
+      customEvaluation(13, 8, 'Français', 1),
+    ];
+    const results = calculateSelectedEvaluationResults(customStudents.slice(0, 2), evaluations, [
+      customGrade(1, 11, 1, '10'),
+      customGrade(2, 13, 1, '20'),
+      customGrade(3, 11, 2, '12'),
+      customGrade(4, 12, 2, '20'),
+      customGrade(5, 13, 2, '20'),
+    ]);
+
+    expect(results.find((student) => student.studentId === 1)).toMatchObject({
+      subjectAverages: [
+        { subjectName: 'Mathématiques', average: 10 },
+        { subjectName: 'Français', average: 20 },
+      ],
+      average: 35 / 3,
+    });
+    const studentWithHighestCoefficientGrade = results.find((student) => student.studentId === 2);
+    expect(studentWithHighestCoefficientGrade).toMatchObject({
+      subjectAverages: [
+        { subjectName: 'Mathématiques', average: 124 / 7 },
+        { subjectName: 'Français', average: 20 },
+      ],
+    });
+    expect(studentWithHighestCoefficientGrade?.average).toBeCloseTo(380 / 21, 12);
   });
 
   it('applique les coefficients des évaluations et normalise chaque barème sur 20', () => {
@@ -258,6 +322,24 @@ describe('calculateSelectedEvaluationResults', () => {
     expect(results.map(({ studentId, average, rank }) => ({ studentId, average, rank }))).toEqual([
       { studentId: 1, average: 13, rank: 1 },
       { studentId: 2, average: 12.5, rank: 2 },
+    ]);
+  });
+
+  it('changes ranks when subject coefficient weighting reverses the simple-average order', () => {
+    const evaluations = [
+      customEvaluation(11, 7, 'Mathématiques', 3),
+      customEvaluation(12, 8, 'Français', 1),
+    ];
+    const results = calculateSelectedEvaluationResults(customStudents.slice(0, 2), evaluations, [
+      customGrade(1, 11, 1, '18'),
+      customGrade(2, 12, 1, '10'),
+      customGrade(3, 11, 2, '13'),
+      customGrade(4, 12, 2, '16'),
+    ]);
+
+    expect(results.map(({ studentId, average, rank }) => ({ studentId, average, rank }))).toEqual([
+      { studentId: 1, average: 16, rank: 1 },
+      { studentId: 2, average: 13.75, rank: 2 },
     ]);
   });
 
@@ -518,24 +600,50 @@ describe('GET /api/results/class-ranking', () => {
     }
   });
 
-  it('calculates a custom ranking from one composition for a School Admin without writing data', async () => {
-    const selectedEvaluation = {
-      ...makeEvaluation(11, 21),
-      schoolId: 9,
-      subjectId: 7,
-      subject: 'Mathématiques',
-      type: 'composition',
-      coefficient: 2,
-      maxScore: 40,
-      countInBulletin: false,
-      date: '2026-10-10',
-    };
+  it('returns coefficient-weighted mixed-evaluation results without writing data', async () => {
+    const selectedEvaluations = [
+      {
+        ...makeEvaluation(11, 21),
+        schoolId: 9,
+        subjectId: 7,
+        subject: 'Mathématiques',
+        type: 'devoir',
+        coefficient: 2,
+        maxScore: 20,
+        countInBulletin: false,
+        date: '2026-10-10',
+      },
+      {
+        ...makeEvaluation(12, 21),
+        schoolId: 9,
+        subjectId: 8,
+        subject: 'Informatique',
+        type: 'evaluation_mensuelle',
+        coefficient: 1,
+        maxScore: 20,
+        date: '2026-10-11',
+      },
+      {
+        ...makeEvaluation(13, 21),
+        schoolId: 9,
+        subjectId: 9,
+        subject: 'Technique Commerciale',
+        type: 'composition',
+        coefficient: 3,
+        maxScore: 20,
+        date: '2026-10-12',
+      },
+    ];
     const queryResults = [
       [{ id: 5, name: '3ème A', schoolId: 9, academicYearId: 4 }],
       [{ id: 9, name: 'École A' }],
-      [selectedEvaluation],
+      selectedEvaluations,
       [{ id: 70, matricule: 'E070' }],
-      [{ id: 1, evaluationId: 11, studentId: 70, score: '30' }],
+      [
+        { id: 1, evaluationId: 11, studentId: 70, score: '11' },
+        { id: 2, evaluationId: 12, studentId: 70, score: '15' },
+        { id: 3, evaluationId: 13, studentId: 70, score: '18' },
+      ],
     ];
     const selectSpy = vi.spyOn(db, 'select').mockImplementation(() => ({
       from: () => ({ where: () => Promise.resolve(queryResults.shift() ?? []) }),
@@ -554,18 +662,27 @@ describe('GET /api/results/class-ranking', () => {
       const response = await fetch(`${baseUrl}/api/results/class-ranking/custom`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ classId: 5, periodId: 21, evaluationIds: [11] }),
+        body: JSON.stringify({ classId: 5, periodId: 21, evaluationIds: [11, 12, 13] }),
       });
       const body = await response.json();
 
       expect(response.status).toBe(200);
       expect(body.rankedStudentCount).toBe(1);
-      expect(body.evaluations).toEqual([expect.objectContaining({ id: 11, type: 'composition' })]);
+      expect(body.evaluations).toEqual([
+        expect.objectContaining({ id: 11, type: 'devoir' }),
+        expect.objectContaining({ id: 12, type: 'evaluation_mensuelle' }),
+        expect.objectContaining({ id: 13, type: 'composition' }),
+      ]);
       expect(body.students).toEqual([expect.objectContaining({
         studentId: 70,
         matricule: 'E070',
-        average: 15,
+        average: 91 / 6,
         rank: 1,
+        subjectAverages: [
+          expect.objectContaining({ subjectName: 'Mathématiques', average: 11 }),
+          expect.objectContaining({ subjectName: 'Informatique', average: 15 }),
+          expect.objectContaining({ subjectName: 'Technique Commerciale', average: 18 }),
+        ],
       })]);
       expect(studentAccessMock.getAuthorizedStudents).toHaveBeenCalledWith(actor, { classIds: [5] });
       expect(insertSpy).not.toHaveBeenCalled();
