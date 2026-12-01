@@ -320,6 +320,24 @@ export default function AppShell() {
     await fetchAllData();
   };
 
+  const handleUpdateTeacherProfile = async (teacherProfileId: number, data: {
+    account?: { email: string; name: string; lastName: string; firstNames: string; gender: string };
+    profile: { phone: string; specialization: string | string[] };
+    assignments: {
+      subjectIds: number[];
+      classIds: number[];
+      classSelectionScopeIds: number[];
+      teachingAssignments: Array<{ classId: number; subjectId: number }>;
+      teachingAssignmentScope: Array<{ classId: number; subjectId: number }>;
+    };
+  }) => {
+    await apiFetch(`/api/admin/teacher-profiles/${teacherProfileId}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+    await fetchAllData();
+  };
+
   const handleSetPassword = async (userId: number) => {
     const result = await apiFetch('/api/admin/set-password', { method: 'POST', body: JSON.stringify({ userId }) });
     await fetchAllData();
@@ -470,6 +488,7 @@ export default function AppShell() {
             onClearImportResult={() => setImportResult(null)}
             onCreateUser={handleCreateUser}
             onUpdateUser={handleUpdateUser}
+            onUpdateTeacherProfile={handleUpdateTeacherProfile}
             onSetPassword={handleSetPassword}
             onDeleteUser={handleDeleteUser}
             onDeleteClass={handleDeleteClass}

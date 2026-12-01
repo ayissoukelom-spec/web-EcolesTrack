@@ -27,6 +27,8 @@ const mockGroupedPublicationApi = vi.hoisted(() => ({
   getOptions: vi.fn(),
   submit: vi.fn(),
 }));
+const mockUseRealAdminView = vi.hoisted(() => ({ value: false }));
+const mockCaptureAdminViewProps = vi.hoisted(() => vi.fn());
 
 const localStorageMock = (() => {
   const store: Record<string, string> = {};
@@ -90,8 +92,9 @@ vi.mock('./hooks/useAbsences.ts', () => ({
 vi.mock('./components/SimulatorHeader.tsx', () => ({ default: () => <div>SimulatorHeader</div> }));
 vi.mock('./components/LoginView.tsx', () => ({ default: () => <div>LoginView</div> }));
 vi.mock('./components/DashboardView.tsx', () => ({ default: () => <div>DashboardView</div> }));
-vi.mock('./components/AdminView.tsx', () => ({
-  default: ({ onSetPassword }: { onSetPassword?: (userId: number) => Promise<{ temporaryPassword?: string }> }) => {
+vi.mock('./components/AdminView.tsx', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./components/AdminView.tsx')>();
+  function AdminViewStub({ onSetPassword }: { onSetPassword?: (userId: number) => Promise<{ temporaryPassword?: string }> }) {
     const [temporaryPassword, setTemporaryPassword] = useState('');
     return (
       <>
@@ -109,8 +112,16 @@ vi.mock('./components/AdminView.tsx', () => ({
         {temporaryPassword && <div role="dialog">{temporaryPassword}</div>}
       </>
     );
-  },
-}));
+  }
+  return {
+    default: (props: any) => {
+      mockCaptureAdminViewProps(props);
+      return mockUseRealAdminView.value
+        ? <actual.default {...props} />
+        : <AdminViewStub {...props} />;
+    },
+  };
+});
 vi.mock('./components/ErrorBoundary.tsx', () => ({ default: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 vi.mock('./components/AbsenceView.tsx', () => ({
   default: ({ absencesList = [], pendingReviewOnly, onReviewAbsence, onReexamineAbsenceJustification, onAddLateArrival }: {
@@ -237,6 +248,18 @@ describe('App navigation', () => {
     cleanup();
     localStorageMock.clear();
     mockUseRealNotesView.value = false;
+    if (mockUseRealAdminView.value) {
+      mockGetSimulatedRole.mockReturnValue('school_admin');
+      mockGetSimulatedUser.mockReturnValue({
+        uid: 'sim-school-admin',
+        email: 'admin@example.com',
+        name: 'Admin',
+        schoolId: 1,
+        role: 'school_admin',
+        id: 1,
+      });
+    }
+    mockUseRealAdminView.value = false;
   });
 
   beforeEach(() => {
@@ -254,6 +277,8 @@ describe('App navigation', () => {
     mockGroupedPublicationApi.getOptions.mockReset();
     mockGroupedPublicationApi.submit.mockReset();
     mockExposeLateArrivalSubmit.value = false;
+    mockUseRealAdminView.value = false;
+    mockCaptureAdminViewProps.mockClear();
     mockSetSimulatedRole.mockReset();
     mockSetActiveSchoolId.mockReset();
     mockSetSimulatedUser.mockReset();
@@ -538,6 +563,121 @@ describe('App navigation', () => {
     fireEvent.click(bulletinButton);
 
     expect(await screen.findByText('BulletinsView')).toBeTruthy();
+  });
+
+  it.each([
+    {
+      label: 'a newly assigned School Admin teacher profile',
+      role: 'school_admin',
+      functions: [
+        { role: 'school_admin', schoolId: 1 },
+        { role: 'teacher', schoolId: 1 },
+      ],
+    },
+    {
+      label: 'an existing multifunction Accountant teacher profile',
+      role: 'school_accountant',
+      functions: [
+        { role: 'school_accountant', schoolId: 1 },
+        { role: 'teacher', schoolId: 1 },
+      ],
+    },
+  ])('edits $label through App with the account identity and teacher profile ID', async ({ role, functions }) => {
+    mockUseRealAdminView.value = true;
+    mockCaptureAdminViewProps.mockClear();
+    mockGetSimulatedRole.mockReturnValue('school_admin');
+    mockGetSimulatedUser.mockReturnValue({
+      uid: 'sim-school-admin',
+      email: 'admin@example.com',
+      name: 'School Admin',
+      schoolId: 1,
+      role: 'school_admin',
+      id: 1,
+    });
+    localStorageMock.setItem('ecoletrack-admin-active-tab', 'teachers');
+    const user = {
+      id: 22,
+      uid: 'teacher-multifunction',
+      email: 'kossi@example.test',
+      name: 'Kossi Mensah',
+      lastName: null,
+      firstNames: null,
+      role,
+      functions,
+      schoolId: 1,
+      schoolIds: [1],
+      phone: '+22890000000',
+    };
+    const teacher = {
+      id: 77,
+      userId: 22,
+      uid: user.uid,
+      name: user.name,
+      lastName: null,
+      firstNames: null,
+      email: user.email,
+      phone: '',
+      specialization: '',
+      schoolId: 1,
+      classIds: [],
+      teachingAssignments: [],
+    };
+    mockApiFetch.mockImplementation((url: string) => {
+      if (url === '/api/auth/register-or-login') return Promise.resolve({});
+      if (url === '/api/dashboard/summary') return Promise.resolve({});
+      if (url.startsWith('/api/teachers')) return Promise.resolve([teacher]);
+      if (url.startsWith('/api/simulation/users')) return Promise.resolve([user]);
+      if (url.startsWith('/api/classes?schoolId=1')) {
+        return Promise.resolve([{ id: 5, name: '6ème A', schoolId: 1 }]);
+      }
+      if (url === '/api/subjects?approvedOnly=true') return Promise.resolve([]);
+      if (url === '/api/teacher-control/statistics') return Promise.resolve({ pendingRegularizations: 0 });
+      return Promise.resolve([]);
+    });
+
+    render(<AuthProvider><App /></AuthProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Administration' }));
+    fireEvent.click(document.getElementById('tab-admin-teachers') as HTMLButtonElement);
+    fireEvent.click(await screen.findByRole('button', { name: /Voir les enseignants/ }));
+    await waitFor(() => {
+      expect(mockCaptureAdminViewProps.mock.lastCall?.[0]).toMatchObject({
+        userRole: 'school_admin',
+      });
+      expect(mockCaptureAdminViewProps.mock.lastCall?.[0].usersList).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: 22 })]),
+      );
+      expect(mockCaptureAdminViewProps.mock.lastCall?.[0].teachersList).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: 77, userId: 22 })]),
+      );
+    });
+    expect(await screen.findByTestId('teachers-total-count')).toHaveTextContent('1 enseignants');
+    fireEvent.click(await screen.findByRole('button', { name: 'Modifier' }));
+
+    const fullName = await screen.findByPlaceholderText('Nom complet');
+    expect(fullName).toHaveValue('Kossi Mensah');
+    expect(fullName).toBeDisabled();
+    expect(screen.getByPlaceholderText('Email')).toHaveValue('kossi@example.test');
+    expect(screen.getByPlaceholderText('Email')).toBeDisabled();
+    expect(screen.getByPlaceholderText('90000000')).toHaveValue('90000000');
+
+    fireEvent.click(await screen.findByLabelText(/6ème A/));
+    fireEvent.click(screen.getByRole('button', { name: 'Enregistrer' }));
+
+    await waitFor(() => {
+      expect(mockApiFetch).toHaveBeenCalledWith(
+        '/api/admin/teacher-profiles/77',
+        expect.objectContaining({ method: 'PUT' }),
+      );
+    });
+    const updateCall = mockApiFetch.mock.calls.find(([url]) => url === '/api/admin/teacher-profiles/77');
+    const payload = JSON.parse(String(updateCall?.[1]?.body));
+    expect(payload.profile.phone).toBe('+22890000000');
+    expect(payload.assignments.classIds).toEqual([5]);
+    expect(payload).not.toHaveProperty('account');
+    expect(mockApiFetch).not.toHaveBeenCalledWith(
+      '/api/admin/users/22',
+      expect.objectContaining({ method: 'PUT' }),
+    );
   });
 
   it('shows and opens grouped publication from the real School Admin Notes view while publication is disabled', async () => {

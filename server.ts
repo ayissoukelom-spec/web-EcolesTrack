@@ -1395,14 +1395,18 @@ async function isApprovedClassForSchool(
   return !!schoolClass;
 }
 
-async function validateTeacherClassSubjectAssignments(schoolId: number, requested: unknown) {
+async function validateTeacherClassSubjectAssignments(
+  schoolId: number,
+  requested: unknown,
+  executor: Pick<typeof db, 'select'> = db,
+) {
   if (!Array.isArray(requested)) return null;
   const pairs = new Map<string, { classId: number; subjectId: number }>();
   for (const item of requested) {
     const classId = parsePositiveInteger((item as any)?.classId);
     const subjectId = parsePositiveInteger((item as any)?.subjectId);
-    if (classId == null || subjectId == null || !(await isApprovedClassForSchool(classId, schoolId))) return null;
-    const [subject] = await db.select({ id: subjects.id }).from(subjects)
+    if (classId == null || subjectId == null || !(await isApprovedClassForSchool(classId, schoolId, executor))) return null;
+    const [subject] = await executor.select({ id: subjects.id }).from(subjects)
       .leftJoin(schoolSubjects, and(
         eq(schoolSubjects.subjectId, subjects.id),
         eq(schoolSubjects.schoolId, schoolId),
@@ -1418,7 +1422,12 @@ async function validateTeacherClassSubjectAssignments(schoolId: number, requeste
   return Array.from(pairs.values());
 }
 
-async function normalizeTeacherClassIds(schoolId: number, requested: unknown, fallbackAssignments: unknown) {
+async function normalizeTeacherClassIds(
+  schoolId: number,
+  requested: unknown,
+  fallbackAssignments: unknown,
+  executor: Pick<typeof db, 'select'> = db,
+) {
   const requestedIds = Array.isArray(requested)
     ? requested
     : Array.isArray(fallbackAssignments)
@@ -1426,11 +1435,15 @@ async function normalizeTeacherClassIds(schoolId: number, requested: unknown, fa
       : null;
   return normalizeTeacherClassIdSelection(
     requestedIds,
-    (classId) => isApprovedClassForSchool(classId, schoolId),
+    (classId) => isApprovedClassForSchool(classId, schoolId, executor),
   );
 }
 
-async function validateTeacherSubjectIds(schoolId: number, requested: unknown) {
+async function validateTeacherSubjectIds(
+  schoolId: number,
+  requested: unknown,
+  executor: Pick<typeof db, 'select'> = db,
+) {
   if (!Array.isArray(requested)) return null;
   const subjectIds = new Set<number>();
   for (const value of requested) {
@@ -1440,7 +1453,7 @@ async function validateTeacherSubjectIds(schoolId: number, requested: unknown) {
   }
   if (subjectIds.size === 0) return [];
 
-  const approvedSubjects = await db.select({ id: subjects.id }).from(subjects)
+  const approvedSubjects = await executor.select({ id: subjects.id }).from(subjects)
     .leftJoin(schoolSubjects, and(
       eq(schoolSubjects.subjectId, subjects.id),
       eq(schoolSubjects.schoolId, schoolId),
@@ -1818,18 +1831,21 @@ async function syncTeacherClassMemberships(
   }
 }
 
-async function synchronizeTeacherAssignments(input: {
-  teacherId: number;
-  schoolId: number;
-  actor: ResolvedActor;
-  subjectIds?: number[];
-  teachingAssignments?: Array<{ classId: number; subjectId: number }> | null;
-  classIds?: number[];
-  managedTeachingAssignments?: Array<{ classId: number; subjectId: number }>;
-  managedClassIds?: number[];
-}) {
+async function synchronizeTeacherAssignments(
+  input: {
+    teacherId: number;
+    schoolId: number;
+    actor: ResolvedActor;
+    subjectIds?: number[];
+    teachingAssignments?: Array<{ classId: number; subjectId: number }> | null;
+    classIds?: number[];
+    managedTeachingAssignments?: Array<{ classId: number; subjectId: number }>;
+    managedClassIds?: number[];
+  },
+  executor: TeacherCreationDatabaseExecutor = db,
+) {
   try {
-    await db.transaction(async (tx) => {
+    const synchronize = async (tx: TeacherCreationDatabaseExecutor) => {
       if (input.subjectIds !== undefined) {
         await syncTeacherSubjectAssignments(input.teacherId, input.schoolId, input.subjectIds, tx, input.actor);
       }
@@ -1853,8 +1869,14 @@ async function synchronizeTeacherAssignments(input: {
           input.actor,
         );
       }
-    });
+    };
+    if (executor === db) {
+      await db.transaction(synchronize);
+    } else {
+      await synchronize(executor);
+    }
   } catch (businessError) {
+    if (executor !== db) throw businessError;
     await recordAuditOutcomeAfterRollback({
       ...createAuditEventContext(
         input.actor,
@@ -5219,6 +5241,270 @@ export async function createApp() {
       if (isUsersPhoneUniqueViolation(err)) return sendDuplicatePhoneResponse(res);
       if (isUsersEmailUniqueViolation(err)) return sendDuplicateEmailResponse(res);
       res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  app.put('/api/admin/teacher-profiles/:teacherProfileId', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!req.user) return res.status(401).json({ error: 'Unauthenticated' });
+      const actor = await resolveActor(req);
+      if (!actor || (actor.role !== 'super_admin' && !isSchoolOperationsRole(actor.role))) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      const teacherProfileId = parsePositiveInteger(req.params.teacherProfileId);
+      if (teacherProfileId == null) return res.status(400).json({ error: 'Invalid teacher profile id' });
+
+      const body = req.body;
+      const hasOnlyKeys = (value: any, allowedKeys: string[]) => (
+        value != null
+        && typeof value === 'object'
+        && !Array.isArray(value)
+        && Object.keys(value).every((key) => allowedKeys.includes(key))
+      );
+      if (!hasOnlyKeys(body, ['account', 'profile', 'assignments'])
+        || !hasOnlyKeys(body.profile, ['phone', 'specialization'])
+        || !hasOnlyKeys(body.assignments, [
+          'subjectIds',
+          'classIds',
+          'classSelectionScopeIds',
+          'teachingAssignments',
+          'teachingAssignmentScope',
+        ])
+        || (body.account !== undefined && !hasOnlyKeys(body.account, [
+          'email',
+          'name',
+          'lastName',
+          'firstNames',
+          'gender',
+        ]))) {
+        return res.status(400).json({ error: 'Invalid teacher profile update payload' });
+      }
+
+      const assignments = body.assignments;
+      if (!Array.isArray(assignments.subjectIds)
+        || !Array.isArray(assignments.classIds)
+        || !Array.isArray(assignments.classSelectionScopeIds)
+        || !Array.isArray(assignments.teachingAssignments)
+        || !Array.isArray(assignments.teachingAssignmentScope)
+        || typeof body.profile.phone !== 'string'
+        || !(typeof body.profile.specialization === 'string'
+          || (Array.isArray(body.profile.specialization)
+            && body.profile.specialization.every((value: unknown) => typeof value === 'string')))) {
+        return res.status(400).json({ error: 'Invalid teacher profile update payload' });
+      }
+      const assignmentPairsAreValid = (pairs: unknown[]) => pairs.every((pair: any) => (
+        hasOnlyKeys(pair, ['classId', 'subjectId'])
+        && parsePositiveInteger(pair.classId) != null
+        && parsePositiveInteger(pair.subjectId) != null
+      ));
+      if (!assignmentPairsAreValid(assignments.teachingAssignments)
+        || !assignmentPairsAreValid(assignments.teachingAssignmentScope)) {
+        return res.status(400).json({ error: 'Invalid teacher assignment payload' });
+      }
+      if (body.account !== undefined
+        && Object.values(body.account).some((value) => value != null && typeof value !== 'string')) {
+        return res.status(400).json({ error: 'Invalid account profile payload' });
+      }
+
+      const phone = body.profile.phone.trim();
+      const canonicalPhone = phone ? canonicalizeUserPhone(phone) : '';
+      if (phone && !canonicalPhone) return sendInvalidPhoneResponse(res);
+      const specialization = normalizeSpecialization(body.profile.specialization) || null;
+
+      const result = await db.transaction(async (tx) => {
+        const [teacherProfile] = await tx.select().from(teachers)
+          .where(eq(teachers.id, teacherProfileId))
+          .for('update')
+          .limit(1);
+        if (!teacherProfile) return { status: 404 as const, error: 'Teacher profile not found' };
+        if (teacherProfile.schoolId == null || teacherProfile.schoolId <= 0) {
+          return { status: 409 as const, error: 'Teacher profile is not linked to an active school' };
+        }
+        const schoolId = teacherProfile.schoolId;
+        if (actor.role !== 'super_admin' && actor.schoolId !== schoolId) {
+          return { status: 403 as const, error: 'Cannot modify a teacher profile outside the active school' };
+        }
+        if (actor.role !== 'super_admin') {
+          if (actor.id == null) return { status: 403 as const, error: 'The active school function could not be verified' };
+          const [actorMembership] = await tx.select({ id: userSchools.id }).from(userSchools)
+            .where(and(
+              eq(userSchools.userId, actor.id),
+              eq(userSchools.schoolId, schoolId),
+              eq(userSchools.role, actor.role),
+              sql`${userSchools.isActive} IS DISTINCT FROM FALSE`,
+            ))
+            .limit(1)
+            .for('update');
+          if (!actorMembership) return { status: 403 as const, error: 'The active school function could not be verified' };
+        }
+
+        const [targetUser] = await tx.select().from(users)
+          .where(eq(users.id, teacherProfile.userId))
+          .for('update')
+          .limit(1);
+        if (!targetUser) return { status: 404 as const, error: 'Teacher account not found' };
+        if (targetUser.isDeleted) return { status: 409 as const, error: 'A disabled account cannot be modified here' };
+
+        const targetMemberships = await tx.select({
+          role: userSchools.role,
+          schoolId: userSchools.schoolId,
+        }).from(userSchools)
+          .where(and(
+            eq(userSchools.userId, targetUser.id),
+            sql`${userSchools.isActive} IS DISTINCT FROM FALSE`,
+          ))
+          .for('update');
+        const teacherMembership = targetMemberships.some((membership) => (
+          membership.role === 'teacher' && membership.schoolId === schoolId
+        ));
+        if (!teacherMembership) {
+          return { status: 409 as const, error: 'The teacher function is not active in this school' };
+        }
+
+        const protectedAdministrativeAccount = (
+          ['super_admin', 'school_admin', 'school_accountant'].includes(targetUser.role)
+          || targetMemberships.some((membership) => (
+            membership.role === 'school_admin' || membership.role === 'school_accountant'
+          ))
+        );
+        if (body.account !== undefined && protectedAdministrativeAccount) {
+          return { status: 403 as const, error: 'Protected administrative account attributes cannot be changed here' };
+        }
+
+        const normalizedClassIds = await normalizeTeacherClassIds(
+          schoolId,
+          assignments.classIds,
+          assignments.teachingAssignments,
+          tx,
+        );
+        const normalizedClassScope = await normalizeTeacherClassIds(
+          schoolId,
+          assignments.classSelectionScopeIds,
+          undefined,
+          tx,
+        );
+        const normalizedSubjectIds = await validateTeacherSubjectIds(schoolId, assignments.subjectIds, tx);
+        const normalizedTeachingAssignments = await validateTeacherClassSubjectAssignments(
+          schoolId,
+          assignments.teachingAssignments,
+          tx,
+        );
+        const normalizedTeachingScope = await validateTeacherClassSubjectAssignments(
+          schoolId,
+          assignments.teachingAssignmentScope,
+          tx,
+        );
+        if (!normalizedClassIds || !normalizedClassScope || !normalizedSubjectIds
+          || !normalizedTeachingAssignments || !normalizedTeachingScope) {
+          return { status: 400 as const, error: 'One or more teacher assignments are invalid for this school' };
+        }
+
+        const classScope = new Set(normalizedClassScope);
+        if (normalizedClassIds.some((classId) => !classScope.has(classId))) {
+          return { status: 400 as const, error: 'Teacher assignments exceed the editable class scope' };
+        }
+
+        const effectiveClassIds = Array.from(new Set([
+          ...normalizedClassIds,
+          ...normalizedTeachingAssignments.map((assignment) => assignment.classId),
+        ]));
+        const effectiveSubjectIds = Array.from(new Set([
+          ...normalizedSubjectIds,
+          ...normalizedTeachingAssignments.map((assignment) => assignment.subjectId),
+        ]));
+
+        let accountUpdates: {
+          name: string;
+          email: string | null;
+          lastName?: string | null;
+          firstNames?: string | null;
+          gender?: string | null;
+        } | null = null;
+        if (body.account !== undefined) {
+          const account = body.account;
+          const name = String(account.name ?? targetUser.name ?? '').trim();
+          const lastName = String(account.lastName ?? '').trim();
+          const firstNames = String(account.firstNames ?? '').trim();
+          const email = Object.prototype.hasOwnProperty.call(account, 'email')
+            ? normalizeEmail(account.email)
+            : targetUser.email ?? null;
+          if (!name || (!!lastName !== !!firstNames) || (targetUser.role !== 'parent' && !email)) {
+            return { status: 400 as const, error: 'Teacher account name and email are required' };
+          }
+          accountUpdates = { name, email };
+          if (lastName && firstNames) {
+            accountUpdates.lastName = lastName.toUpperCase();
+            accountUpdates.firstNames = firstNames;
+          }
+          if (Object.prototype.hasOwnProperty.call(account, 'gender')) {
+            accountUpdates.gender = String(account.gender ?? '').trim() || null;
+          }
+        }
+
+        const profileUpdates = {
+          phone: canonicalPhone,
+          specialization,
+        };
+        const [updatedProfile] = await tx.update(teachers)
+          .set(profileUpdates)
+          .where(and(
+            eq(teachers.id, teacherProfileId),
+            eq(teachers.userId, targetUser.id),
+            eq(teachers.schoolId, schoolId),
+          ))
+          .returning();
+        if (!updatedProfile) throw new Error('Teacher profile update did not return a row.');
+
+        if (accountUpdates) {
+          const [updatedUser] = await tx.update(users)
+            .set(accountUpdates)
+            .where(eq(users.id, targetUser.id))
+            .returning();
+          if (!updatedUser) throw new Error('Teacher account update did not return a row.');
+        }
+
+        await synchronizeTeacherAssignments({
+          teacherId: teacherProfileId,
+          schoolId,
+          actor,
+          subjectIds: effectiveSubjectIds,
+          teachingAssignments: normalizedTeachingAssignments,
+          managedTeachingAssignments: normalizedTeachingScope,
+          classIds: effectiveClassIds,
+          managedClassIds: normalizedClassScope,
+        }, tx);
+
+        return {
+          status: 200 as const,
+          schoolId,
+          classIds: effectiveClassIds,
+          subjectIds: effectiveSubjectIds,
+          teachingAssignments: normalizedTeachingAssignments,
+        };
+      });
+
+      if (result.status !== 200) return res.status(result.status).json({ error: result.error });
+      await logAuditEvent(
+        actor,
+        'update',
+        'teacher_profile',
+        teacherProfileId,
+        result.schoolId,
+        'Teacher profile and pedagogical assignments updated.',
+      );
+      return res.json({
+        success: true,
+        teacherProfileId,
+        schoolId: result.schoolId,
+        classIds: result.classIds,
+        subjectIds: result.subjectIds,
+        teachingAssignments: result.teachingAssignments,
+      });
+    } catch (err: any) {
+      console.error('Error updating teacher profile:', err);
+      if (isUsersEmailUniqueViolation(err)) return sendDuplicateEmailResponse(res);
+      return res.status(500).json({ error: 'Internal server error' });
     }
   });
 

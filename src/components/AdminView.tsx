@@ -409,6 +409,27 @@ const splitStoredParentPhone = (value: unknown): { phonePrefix: string; phone: s
   return { phonePrefix: matchingPrefix.value, phone: internationalDigits.slice(prefixDigits.length) };
 };
 
+type TeacherProfileUpdatePayload = {
+  account?: {
+    email: string;
+    name: string;
+    lastName: string;
+    firstNames: string;
+    gender: string;
+  };
+  profile: {
+    phone: string;
+    specialization: string | string[];
+  };
+  assignments: {
+    subjectIds: number[];
+    classIds: number[];
+    classSelectionScopeIds: number[];
+    teachingAssignments: Array<{ classId: number; subjectId: number }>;
+    teachingAssignmentScope: Array<{ classId: number; subjectId: number }>;
+  };
+};
+
 interface AdminViewProps {
   userRole: UserRole;
   schoolsList: School[];
@@ -445,6 +466,7 @@ interface AdminViewProps {
   onClearImportResult?: () => void;
   onCreateUser?: (data: { uid?: string; email: string; name: string; role: string; schoolId?: number; academicYearId?: number; phone?: string; specialization?: string | string[]; subjectIds?: number[]; gender?: string; password?: string; classIds?: number[]; teachingAssignments?: Array<{ classId: number; subjectId: number }> }) => Promise<any>;
   onUpdateUser?: (id: number, data: { email: string; name: string; role: string; schoolId?: number; academicYearId?: number; phone?: string; specialization?: string | string[]; subjectIds?: number[]; gender?: string; address?: string; studentId?: number; classIds?: number[]; classSelectionScopeIds?: number[]; teachingAssignments?: Array<{ classId: number; subjectId: number }>; teachingAssignmentScope?: Array<{ classId: number; subjectId: number }> }) => Promise<any>;
+  onUpdateTeacherProfile?: (teacherProfileId: number, data: TeacherProfileUpdatePayload) => Promise<any>;
   onSetPassword?: (userId: number) => Promise<{ temporaryPassword?: string }>;
   onDeleteUser?: (id: number) => Promise<void>;
   onReactivateUser?: (id: number) => Promise<void>;
@@ -493,6 +515,7 @@ export default function AdminView({
   importResult,
   onClearImportResult,
   onCreateUser,
+  onUpdateTeacherProfile,
   usersList,
   disabledUsersList = [],
   auditEvents = [],
@@ -2535,6 +2558,14 @@ export default function AdminView({
   const [importCredentialDownloadError, setImportCredentialDownloadError] = useState<string | null>(null);
   const [isDownloadingImportCredentials, setIsDownloadingImportCredentials] = useState(false);
   const [userToEdit, setUserToEdit] = useState<User | null>(null);
+  const [teacherProfileToEdit, setTeacherProfileToEdit] = useState<Teacher | null>(null);
+  const isTeacherProfileEdit = teacherProfileToEdit !== null;
+  const hasProtectedTeacherAccount = Boolean(userToEdit && (
+    ['super_admin', 'school_admin', 'school_accountant'].includes(userToEdit.role)
+    || userToEdit.functions?.some((userFunction) => (
+      userFunction.role === 'school_admin' || userFunction.role === 'school_accountant'
+    ))
+  ));
   const [manageMultiSchoolOpen, setManageMultiSchoolOpen] = useState(false);
   const [multiSchoolTargetUser, setMultiSchoolTargetUser] = useState<User | null>(null);
   const [multiSchoolSelectedSchoolId, setMultiSchoolSelectedSchoolId] = useState<number | ''>('');
@@ -3661,34 +3692,38 @@ export default function AdminView({
             onClose={() => {
               setEditUserOpen(false);
               setUserToEdit(null);
+              setTeacherProfileToEdit(null);
               setEditUserError(null);
             }}
             contentClassName="max-w-md"
             ariaLabel="Modifier le compte"
           >
             <div className="w-full max-h-[90vh] overflow-auto">
-              <h3 className="font-bold mb-3">Modifier le compte</h3>
+              <h3 className="font-bold mb-3">{isTeacherProfileEdit ? 'Modifier le profil enseignant' : 'Modifier le compte'}</h3>
               <div className="space-y-3 text-sm">
-                <input className="w-full p-2 border rounded" placeholder="Email" value={userForm.email} onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} />
-                {userToEdit.role === 'teacher' ? (
+                <input className="w-full p-2 border rounded" placeholder="Email" value={userForm.email || teacherProfileToEdit?.email || ''} disabled={hasProtectedTeacherAccount} onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} />
+                {(isTeacherProfileEdit || userToEdit.role === 'teacher')
+                  && (userToEdit.role === 'teacher' || Boolean(userForm.lastName?.trim() && userForm.firstNames?.trim())) ? (
                   <>
                     <input
                       className="w-full p-2 border rounded"
                       placeholder="Nom de famille"
                       value={userForm.lastName ?? ''}
+                      disabled={hasProtectedTeacherAccount}
                       onChange={(e) => setUserForm({ ...userForm, lastName: e.target.value })}
                     />
                     <input
                       className="w-full p-2 border rounded"
                       placeholder="Prénoms"
                       value={userForm.firstNames ?? ''}
+                      disabled={hasProtectedTeacherAccount}
                       onChange={(e) => setUserForm({ ...userForm, firstNames: e.target.value })}
                     />
                   </>
                 ) : (
-                  <input className="w-full p-2 border rounded" placeholder="M. Koffi" value={userForm.name} onChange={(e) => setUserForm({ ...userForm, name: e.target.value })} />
+                  <input className="w-full p-2 border rounded" placeholder={isTeacherProfileEdit ? 'Nom complet' : 'M. Koffi'} value={userForm.name || teacherProfileToEdit?.name || ''} disabled={hasProtectedTeacherAccount} onChange={(e) => setUserForm({ ...userForm, name: e.target.value })} />
                 )}
-                {userToEdit.role === 'teacher' ? (
+                {isTeacherProfileEdit || userToEdit.role === 'teacher' ? (
                   <div className="w-full p-2 border rounded bg-slate-50 text-slate-700">Enseignant</div>
                 ) : (
                   <select className="w-full p-2 border rounded" value={userForm.role} onChange={(e) => setUserForm({ ...userForm, role: e.target.value })}>
@@ -3705,7 +3740,12 @@ export default function AdminView({
                     <option value="parent">Parent</option>
                   </select>
                 )}
-                {userToEdit.role === 'teacher' && hasSchoolAdminWorkspace ? (
+                {isTeacherProfileEdit ? (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">
+                    {schoolsList.find((school) => school.id === teacherProfileToEdit?.schoolId)?.name
+                      || `Établissement #${teacherProfileToEdit?.schoolId}`}
+                  </div>
+                ) : userToEdit.role === 'teacher' && hasSchoolAdminWorkspace ? (
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">
                     {autoAssignedSchoolName}
                   </div>
@@ -3931,6 +3971,7 @@ export default function AdminView({
                         setResetCredentialCopyStatus(null);
                         setEditUserOpen(false);
                         setUserToEdit(null);
+                        setTeacherProfileToEdit(null);
                         setEditUserError(null);
                       } catch (error: any) {
                         setEditUserError(error?.message || 'Échec de la réinitialisation du mot de passe');
@@ -3938,13 +3979,17 @@ export default function AdminView({
                     }}>Réinitialiser le mot de passe</button>
                   )}
                   <div className="ml-auto flex gap-2">
-                    <button className="px-3 py-2 rounded bg-slate-100" onClick={() => { setEditUserOpen(false); setUserToEdit(null); setEditUserError(null); }}>Annuler</button>
+                    <button className="px-3 py-2 rounded bg-slate-100" onClick={() => { setEditUserOpen(false); setUserToEdit(null); setTeacherProfileToEdit(null); setEditUserError(null); }}>Annuler</button>
                   <button className="px-3 py-2 rounded bg-indigo-600 text-white" onClick={async () => {
                     try {
-                      if (!onUpdateUser || !userToEdit) return;
+                      if (!userToEdit || (!isTeacherProfileEdit && !onUpdateUser)) return;
+                      if (isTeacherProfileEdit && (!teacherProfileToEdit || !onUpdateTeacherProfile)) {
+                        throw new Error('La mise à jour pédagogique dédiée est indisponible.');
+                      }
                       setEditUserError(null);
                       const email = String(userForm.email ?? '').trim();
-                      const isTeacher = userToEdit.role === 'teacher';
+                      const isTeacher = isTeacherProfileEdit || userToEdit.role === 'teacher';
+                      const updatesTeacherAccount = isTeacherProfileEdit && !hasProtectedTeacherAccount;
                       if (isTeacher && (editTeacherClassesLoading || editTeacherClasses == null || editTeacherClassesError)) {
                         setEditUserError('Attendez le chargement réussi des classes autorisées avant d’enregistrer.');
                         return;
@@ -3952,18 +3997,26 @@ export default function AdminView({
                       const editableTeacherClasses = editTeacherClasses ?? [];
                       const lastName = String(userForm.lastName ?? '').trim();
                       const firstNames = String(userForm.firstNames ?? '').trim();
-                      const name = isTeacher
+                      const teacherName = lastName || firstNames
                         ? `${lastName} ${firstNames}`.trim()
-                        : String(userForm.name ?? '').trim();
-                      if (userForm.role !== 'parent' && !email) {
+                        : String(userForm.name ?? userToEdit.name ?? '').trim();
+                      const name = isTeacher ? teacherName : String(userForm.name ?? '').trim();
+                      if ((!isTeacherProfileEdit && userForm.role !== 'parent' && !email)
+                        || (updatesTeacherAccount && userToEdit.role !== 'parent' && !email)) {
                         setEditUserError("L'email est requis");
                         return;
                       }
-                      if (!name) {
+                      if ((!isTeacherProfileEdit || updatesTeacherAccount) && !name) {
                         setEditUserError('Le nom complet est requis');
                         return;
                       }
-                      if (isTeacher && (!lastName || !firstNames)) {
+                      if (isTeacher && (lastName || firstNames)
+                        && (!lastName || !firstNames)) {
+                        setEditUserError('Le nom et les prénoms de l’enseignant sont requis.');
+                        return;
+                      }
+                      if (isTeacher && (!isTeacherProfileEdit || userToEdit.role === 'teacher')
+                        && (!lastName || !firstNames)) {
                         setEditUserError('Le nom et les prénoms de l’enseignant sont requis.');
                         return;
                       }
@@ -3987,40 +4040,68 @@ export default function AdminView({
                         setEditUserError('Le numéro de téléphone doit contenir exactement 8 chiffres');
                         return;
                       }
-                      const updatedRole = userToEdit.role === 'teacher' ? 'teacher' : userForm.role;
+                      const updatedRole = isTeacherProfileEdit
+                        ? userToEdit.role
+                        : userToEdit.role === 'teacher' ? 'teacher' : userForm.role;
                       const teachingAssignments = getCompleteTeachingAssignments(userForm.teachingAssignments);
                       if (isTeacher && hasIncompleteTeachingAssignments(userForm.teachingAssignments)) {
                         setEditUserError('Complétez ou supprimez chaque ligne d’affectation classe–matière.');
                         return;
                       }
-                      await onUpdateUser(userToEdit.id, {
-                        email,
-                        name,
-                        ...(isTeacher ? { lastName, firstNames } : {}),
-                        role: updatedRole,
-                        schoolId: userForm.schoolId ? parseInt(userForm.schoolId) : undefined,
-                        academicYearId: updatedRole === 'school_admin' && userForm.academicYearId ? parseInt(userForm.academicYearId) : undefined,
-                        phone: userForm.phone ? (updatedRole === 'parent'
-                          ? `${userParentPhonePrefix} ${rawPhoneDigits}`
-                          : `+228${normalizedPhoneDigits}`) : undefined,
-                        specialization: userForm.specialization,
-                        subjectIds: updatedRole === 'teacher'
-                          && (userForm.specializationSubjectIdsTouched || (userForm.specializationSubjectIds?.length ?? 0) > 0)
-                          ? userForm.specializationSubjectIds
-                          : undefined,
-                        address: updatedRole === 'parent' ? String(userForm.address || '').trim() : undefined,
-                        studentId: updatedRole === 'parent' && userForm.studentId ? parseInt(userForm.studentId) : undefined,
-                        classIds: updatedRole === 'teacher'
-                          ? userForm.assignedClassIds.filter((classId) => selectableTeacherClassIds.has(classId))
-                          : undefined,
-                        classSelectionScopeIds: updatedRole === 'teacher'
-                          ? editableTeacherClasses.map((klass) => klass.id)
-                          : undefined,
-                        teachingAssignments: updatedRole === 'teacher' ? teachingAssignments : undefined,
-                        teachingAssignmentScope: updatedRole === 'teacher' ? userForm.teachingAssignmentScope ?? [] : undefined,
-                      });
+                      if (isTeacherProfileEdit && teacherProfileToEdit) {
+                        await onUpdateTeacherProfile!(teacherProfileToEdit.id, {
+                          ...(updatesTeacherAccount ? {
+                            account: {
+                              email,
+                              name,
+                              lastName,
+                              firstNames,
+                              gender: userToEdit.gender ?? teacherProfileToEdit.gender ?? '',
+                            },
+                          } : {}),
+                          profile: {
+                            phone: userForm.phone ? `+228${normalizedPhoneDigits}` : '',
+                            specialization: userForm.specialization,
+                          },
+                          assignments: {
+                            subjectIds: userForm.specializationSubjectIds ?? [],
+                            classIds: userForm.assignedClassIds.filter((classId) => selectableTeacherClassIds.has(classId)),
+                            classSelectionScopeIds: editableTeacherClasses.map((klass) => klass.id),
+                            teachingAssignments,
+                            teachingAssignmentScope: userForm.teachingAssignmentScope ?? [],
+                          },
+                        });
+                      } else {
+                        await onUpdateUser!(userToEdit.id, {
+                          email,
+                          name,
+                          ...(isTeacher ? { lastName, firstNames } : {}),
+                          role: updatedRole,
+                          schoolId: userForm.schoolId ? parseInt(userForm.schoolId) : undefined,
+                          academicYearId: updatedRole === 'school_admin' && userForm.academicYearId ? parseInt(userForm.academicYearId) : undefined,
+                          phone: userForm.phone ? (updatedRole === 'parent'
+                            ? `${userParentPhonePrefix} ${rawPhoneDigits}`
+                            : `+228${normalizedPhoneDigits}`) : undefined,
+                          specialization: userForm.specialization,
+                          subjectIds: updatedRole === 'teacher'
+                            && (userForm.specializationSubjectIdsTouched || (userForm.specializationSubjectIds?.length ?? 0) > 0)
+                            ? userForm.specializationSubjectIds
+                            : undefined,
+                          address: updatedRole === 'parent' ? String(userForm.address || '').trim() : undefined,
+                          studentId: updatedRole === 'parent' && userForm.studentId ? parseInt(userForm.studentId) : undefined,
+                          classIds: updatedRole === 'teacher'
+                            ? userForm.assignedClassIds.filter((classId) => selectableTeacherClassIds.has(classId))
+                            : undefined,
+                          classSelectionScopeIds: updatedRole === 'teacher'
+                            ? editableTeacherClasses.map((klass) => klass.id)
+                            : undefined,
+                          teachingAssignments: updatedRole === 'teacher' ? teachingAssignments : undefined,
+                          teachingAssignmentScope: updatedRole === 'teacher' ? userForm.teachingAssignmentScope ?? [] : undefined,
+                        });
+                      }
                       setEditUserOpen(false);
                       setUserToEdit(null);
+                      setTeacherProfileToEdit(null);
                     } catch (e: any) {
                       setEditUserError(e?.message || 'Échec de la mise à jour');
                     }
@@ -6344,16 +6425,17 @@ export default function AdminView({
                                   .map((assignment) => ({ classId: assignment.classId, subjectId: assignment.subjectId }));
                                 const specializationSubjectIds = getTeacherAssignedSubjectIds(tc);
                                 setUserToEdit(user);
+                                setTeacherProfileToEdit(tc);
                                 setUserForm({
                                   email: user.email ?? '',
-                                  name: user.name,
+                                  name: user.name || tc.name || '',
                                   lastName: user.lastName ?? tc.lastName ?? '',
                                   firstNames: user.firstNames ?? tc.firstNames ?? '',
                                   role: 'teacher',
                                   schoolId: String(tc.schoolId),
                                   schoolSearch: '',
                                   academicYearId: '',
-                                  phone: (user as any).phone || '',
+                                  phone: String(tc.phone || user.phone || '').replace(/^\+?228/, '').replace(/\D/g, ''),
                                   specialization: specializationSubjectIds.length > 0
                                     ? getTeacherAssignedSubjectNames(tc)
                                     : (user as any).specialization || '',
@@ -6856,6 +6938,7 @@ export default function AdminView({
                             const parentPhoneParts = splitStoredParentPhone(pt.phone);
                             setUserParentPhonePrefix(parentPhoneParts.phonePrefix);
                             setUserToEdit(user);
+                            setTeacherProfileToEdit(null);
                             setUserForm({
                               email: user.email ?? '',
                               name: user.name,
@@ -7055,6 +7138,7 @@ export default function AdminView({
                               : { phonePrefix: '', phone: String(rawPhone || '').replace(/\D/g, '') };
                             setUserParentPhonePrefix(parentPhoneParts.phonePrefix);
                             setUserToEdit(user);
+                            setTeacherProfileToEdit(null);
                             setUserForm({
                               email: user.email ?? '',
                               name: user.name,

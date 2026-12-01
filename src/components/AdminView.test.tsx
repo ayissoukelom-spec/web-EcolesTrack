@@ -1184,6 +1184,7 @@ describe('AdminView create-user teacher form', () => {
 
   it('sends updated teacher family and given names separately when editing', async () => {
     const onUpdateUser = vi.fn().mockResolvedValue({});
+    const onUpdateTeacherProfile = vi.fn().mockResolvedValue({});
     const user: User = {
       id: 702,
       uid: 'teacher_702',
@@ -1230,6 +1231,7 @@ describe('AdminView create-user teacher form', () => {
           onDeleteClass={() => undefined}
           onDeleteSchool={() => undefined}
           onUpdateUser={onUpdateUser}
+          onUpdateTeacherProfile={onUpdateTeacherProfile}
           currentSchoolId={1}
         />,
       );
@@ -1243,10 +1245,13 @@ describe('AdminView create-user teacher form', () => {
       fireEvent.click(within(editDialog).getByRole('button', { name: 'Enregistrer' }));
 
       await waitFor(() => {
-        expect(onUpdateUser).toHaveBeenCalledWith(702, expect.objectContaining({
-          name: 'KANGNI-SOUKPE Parfait',
-          lastName: 'KANGNI-SOUKPE',
-          firstNames: 'Parfait',
+        expect(onUpdateTeacherProfile).toHaveBeenCalledWith(32, expect.objectContaining({
+          account: expect.objectContaining({
+            name: 'KANGNI-SOUKPE Parfait',
+            lastName: 'KANGNI-SOUKPE',
+            firstNames: 'Parfait',
+          }),
+          assignments: expect.objectContaining({ classIds: [], teachingAssignments: [] }),
         }));
       });
     } finally {
@@ -1254,8 +1259,90 @@ describe('AdminView create-user teacher form', () => {
     }
   });
 
+  it('updates a teacher profile for an administrative account without sending role or account fields', async () => {
+    const onUpdateTeacherProfile = vi.fn().mockResolvedValue({});
+    const user: User = {
+      id: 800,
+      uid: 'school-admin-teacher',
+      email: 'admin-teacher@example.test',
+      name: 'School Administrator',
+      role: 'school_admin',
+      schoolId: 1,
+      functions: [
+        { role: 'school_admin', schoolId: 1 },
+        { role: 'teacher', schoolId: 1 },
+      ],
+    };
+    const teacher: Teacher = {
+      id: 77,
+      userId: 800,
+      email: user.email!,
+      name: user.name,
+      schoolId: 1,
+      phone: '+22890000000',
+      teachingAssignments: [],
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => (
+      new Response(JSON.stringify([]), { status: 200 })
+    ));
+
+    try {
+      renderWithAuth(
+        <AdminView
+          userRole="super_admin"
+          schoolsList={[{ id: 1, name: 'École du Lac', address: '', phone: '' }]}
+          yearsList={[]}
+          classesList={[]}
+          teachersList={[teacher]}
+          studentsList={[]}
+          parentsList={[]}
+          usersList={[user]}
+          onAddSchool={async () => ({})}
+          onAddYear={() => undefined}
+          onAddClass={async () => undefined}
+          onAddTeacher={async () => ({})}
+          onAddParent={async () => ({})}
+          onAddStudent={() => undefined}
+          onDeleteClass={() => undefined}
+          onDeleteSchool={() => undefined}
+          onUpdateUser={vi.fn()}
+          onUpdateTeacherProfile={onUpdateTeacherProfile}
+          currentSchoolId={1}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Enseignants/i }));
+      fireEvent.click(screen.getByRole('button', { name: 'Modifier' }));
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByPlaceholderText('Email')).toBeDisabled();
+      expect(within(dialog).queryByRole('option', { name: 'Admin École' })).toBeNull();
+      await waitFor(() => expect(within(dialog).getByText('Aucune classe disponible pour cette école.')).toBeInTheDocument());
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Enregistrer' }));
+
+      await waitFor(() => {
+        expect(onUpdateTeacherProfile).toHaveBeenCalledWith(77, expect.objectContaining({
+          profile: { phone: '+22890000000', specialization: '' },
+          assignments: {
+            subjectIds: [],
+            classIds: [],
+            classSelectionScopeIds: [],
+            teachingAssignments: [],
+            teachingAssignmentScope: [],
+          },
+        }));
+      });
+      const payload = onUpdateTeacherProfile.mock.calls[0][1];
+      expect(payload).not.toHaveProperty('role');
+      expect(payload).not.toHaveProperty('schoolId');
+      expect(payload).not.toHaveProperty('account');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it('deduplicates repeated subject IDs and selects same-name subjects independently by ID', async () => {
     const onUpdateUser = vi.fn().mockResolvedValue({});
+    const onUpdateTeacherProfile = vi.fn().mockResolvedValue({});
     const user: User = {
       id: 703,
       uid: 'teacher_703',
@@ -1325,6 +1412,7 @@ describe('AdminView create-user teacher form', () => {
           onDeleteClass={() => undefined}
           onDeleteSchool={() => undefined}
           onUpdateUser={onUpdateUser}
+          onUpdateTeacherProfile={onUpdateTeacherProfile}
           currentSchoolId={1}
         />,
       );
@@ -1351,12 +1439,14 @@ describe('AdminView create-user teacher form', () => {
       fireEvent.click(within(dialog).getByRole('button', { name: 'Enregistrer' }));
 
       await waitFor(() => {
-        expect(onUpdateUser).toHaveBeenCalledWith(703, expect.objectContaining({
-          classIds: [11, 12, 13],
-          classSelectionScopeIds: [11, 12, 13],
-          subjectIds: [],
-          teachingAssignments: [{ classId: 11, subjectId: 6 }],
-          teachingAssignmentScope: [{ classId: 11, subjectId: 6 }],
+        expect(onUpdateTeacherProfile).toHaveBeenCalledWith(33, expect.objectContaining({
+          assignments: {
+            classIds: [11, 12, 13],
+            classSelectionScopeIds: [11, 12, 13],
+            subjectIds: [],
+            teachingAssignments: [{ classId: 11, subjectId: 6 }],
+            teachingAssignmentScope: [{ classId: 11, subjectId: 6 }],
+          },
         }));
       });
 
@@ -1443,6 +1533,7 @@ describe('AdminView create-user teacher form', () => {
 
   it('keeps unavailable historical classes out of selections and distinguishes them in teacher details and edit', async () => {
     const onUpdateUser = vi.fn().mockResolvedValue({});
+    const onUpdateTeacherProfile = vi.fn().mockResolvedValue({});
     const user: User = {
       id: 704,
       uid: 'teacher_704',
@@ -1499,6 +1590,7 @@ describe('AdminView create-user teacher form', () => {
           onDeleteClass={() => undefined}
           onDeleteSchool={() => undefined}
           onUpdateUser={onUpdateUser}
+          onUpdateTeacherProfile={onUpdateTeacherProfile}
           currentSchoolId={1}
         />,
       );
@@ -1521,13 +1613,15 @@ describe('AdminView create-user teacher form', () => {
       fireEvent.click(within(editDialog).getByRole('checkbox', { name: 'Class B' }));
       fireEvent.click(within(editDialog).getByRole('button', { name: 'Enregistrer' }));
 
-      await waitFor(() => expect(onUpdateUser).toHaveBeenCalledWith(704, expect.objectContaining({
-        classIds: [11, 12],
-        classSelectionScopeIds: [11, 12],
-        teachingAssignments: [{ classId: 11, subjectId: 5 }],
-        teachingAssignmentScope: [{ classId: 11, subjectId: 5 }],
+      await waitFor(() => expect(onUpdateTeacherProfile).toHaveBeenCalledWith(34, expect.objectContaining({
+        assignments: expect.objectContaining({
+          classIds: [11, 12],
+          classSelectionScopeIds: [11, 12],
+          teachingAssignments: [{ classId: 11, subjectId: 5 }],
+          teachingAssignmentScope: [{ classId: 11, subjectId: 5 }],
+        }),
       })));
-      expect(JSON.stringify(onUpdateUser.mock.calls[0][1])).not.toContain('99');
+      expect(JSON.stringify(onUpdateTeacherProfile.mock.calls[0][1])).not.toContain('99');
     } finally {
       fetchSpy.mockRestore();
     }
