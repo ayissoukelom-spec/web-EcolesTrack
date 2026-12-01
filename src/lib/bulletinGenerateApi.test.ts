@@ -38,6 +38,8 @@ type MockSelectResponse = Record<string, unknown>[]
 const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], transactionSelectRows: any[] = []) => {
   let generationId = 700;
   const generationRows: any[] = [];
+  const transactionEvents: string[] = [];
+  let transactionCount = 0;
   const collectQueryValues = (value: any, strings: string[] = [], numbers: number[] = [], seen = new Set<object>()) => {
     if (typeof value === 'string') strings.push(value);
     if (typeof value === 'number') numbers.push(value);
@@ -62,6 +64,7 @@ const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], trans
   let transactionTail = Promise.resolve();
   let failNextTransaction = false;
   const transactionSpy = vi.spyOn(db, 'transaction').mockImplementation(async (run: any) => {
+    transactionCount += 1;
     let release!: () => void;
     const previous = transactionTail;
     transactionTail = new Promise<void>((resolve) => {
@@ -74,7 +77,10 @@ const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], trans
         throw new Error('mock transaction failure');
       }
       return await run({
-        execute: async () => ({ rows: [{ is_suspended: false }] }),
+        execute: async () => {
+          transactionEvents.push('advisory-lock');
+          return { rows: [{ is_suspended: false }] };
+        },
         select: () => ({
           from: (table: unknown) => ({
             where: (condition: any) => {
@@ -87,16 +93,22 @@ const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], trans
                 : transactionSelectRows;
               return {
                 limit: async (count: number) => rows.slice(0, count),
-                for: async () => rows.length
-                  ? rows
-                  : table === bulletinGenerations
-                    ? (generationRows[0] ? [generationRows[0]] : [{
-                      id: generationId,
-                      completedCount: 0,
-                      status: 'running',
-                    }])
-                    : [],
-                then: (resolve: any, reject: any) => Promise.resolve(rows).then(resolve, reject),
+                for: async () => {
+                  transactionEvents.push('for-update');
+                  return rows.length
+                    ? rows
+                    : table === bulletinGenerations
+                      ? (generationRows[0] ? [generationRows[0]] : [{
+                        id: generationId,
+                        completedCount: 0,
+                        status: 'running',
+                      }])
+                      : [];
+                },
+                then: (resolve: any, reject: any) => {
+                  transactionEvents.push('select');
+                  return Promise.resolve(rows).then(resolve, reject);
+                },
               };
             },
           }),
@@ -120,6 +132,7 @@ const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], trans
         insert: (table: unknown) => ({
           values: (values: any) => ({
             returning: async () => {
+              transactionEvents.push(table === bulletinGenerations ? 'insert-generation' : 'insert-source');
               const inserted = { id: ++generationId, ...values };
               if (table === bulletinGenerations) generationRows.push(inserted);
               return [inserted];
@@ -138,6 +151,8 @@ const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], trans
     transactionSpy.mockRestore();
   }, {
     generationRows,
+    transactionEvents,
+    getTransactionCount: () => transactionCount,
     failNextTransaction: () => {
       failNextTransaction = true;
     },
@@ -174,7 +189,7 @@ describe('registerBulletinGenerateRoute', () => {
     isApprovedClassForSchoolMock.mockReset().mockResolvedValue(true);
   });
 
-  it('locks source insertion and rejects a conflicting existing source snapshot', async () => {
+  it('takes the advisory source lock before lookup and rejects incompatible snapshots without a row lock', async () => {
     const calculationSnapshot = {
       calculationVersion: 1 as const,
       generationId: 701,
@@ -222,6 +237,8 @@ describe('registerBulletinGenerateRoute', () => {
       }))).rejects.toMatchObject({
         code: 'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
       });
+      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'select']);
+      expect(restoreDb.getTransactionCount()).toBe(1);
     } finally {
       restoreDb();
     }
@@ -272,6 +289,49 @@ describe('registerBulletinGenerateRoute', () => {
         code: 'OFFICIAL_BULLETIN_SOURCE_ALREADY_EXISTS',
         bulletinId: 1702,
       });
+      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'select']);
+      expect(restoreDb.getTransactionCount()).toBe(1);
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it('inserts a new official source after the advisory lock and lookup in the same transaction', async () => {
+    const calculationSnapshot = {
+      calculationVersion: 1 as const,
+      generationId: 701,
+      sourceFingerprint: 'f'.repeat(64),
+      interrogationBySubject: { 'subject:4': { mode: 'all' as const } },
+      candidateEvaluationIdsBySubject: { 'subject:4': [1] },
+      retainedEvaluationIdsBySubject: { 'subject:4': [1] },
+      evaluations: [],
+    };
+    const restoreDb = mockAutomaticGenerationDatabase([]);
+    const persistence = createDbBulletinSnapshotPersistence();
+
+    try {
+      await expect(persistence.transaction((ctx) => ctx.insertBulletin({
+        studentId: 10,
+        classId: 53,
+        schoolYearId: 4,
+        termId: 2,
+        termStartDateSnapshot: '2025-01-01',
+        termEndDateSnapshot: '2025-03-31',
+        unjustifiedAbsencesCount: 0,
+        unjustifiedLateArrivalMinutes: 0,
+        generationId: 701,
+        officialOperationKey: 'f'.repeat(64),
+        calculationSnapshot,
+        average: 12,
+        totalPoints: 12,
+        totalCoefficients: 1,
+        rank: 1,
+        mention: null,
+        appreciation: null,
+        generatedAt: new Date('2025-03-31T00:00:00.000Z'),
+      }))).resolves.toMatchObject({ id: 701 });
+      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'select', 'insert-source']);
+      expect(restoreDb.getTransactionCount()).toBe(1);
     } finally {
       restoreDb();
     }
@@ -1885,6 +1945,107 @@ describe('registerBulletinGenerateRoute', () => {
       expect(body.bulletins).toHaveLength(13);
       expect(generateHandler).toHaveBeenCalledTimes(13);
       expect(issueOfficialAutomatically).toHaveBeenCalledTimes(13);
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it('reuses a failed collective generation and its immutable snapshot on retry with the same key', async () => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const app = express();
+    app.use(express.json());
+    const routeRows = [
+      [{ id: 80, academicYearId: 2, schoolId: 10 }],
+      [{ startDate: '2025-01-01', endDate: '2025-03-31' }],
+      [],
+    ];
+    const restoreDb = mockAutomaticGenerationDatabase([...routeRows, ...routeRows]);
+    studentAccessMock.getAuthorizedStudents.mockResolvedValue([{
+      id: 101,
+      classId: 80,
+      schoolId: 10,
+      firstName: 'Student',
+      lastName: 'Test',
+    }]);
+    let sourceAttempts = 0;
+    const generateHandler = vi.fn(async (studentId: number, termId: number) => {
+      sourceAttempts += 1;
+      if (sourceAttempts === 1) {
+        throw Object.assign(new Error('simulated source loading failure'), { code: '42501' });
+      }
+      return { bulletinId: 1101, studentId, termId } as any;
+    });
+    const issueOfficialAutomatically = vi.fn(async (input: any) => ({
+      decision: 'first_issuance_reserved',
+      preparationId: `prep-${input.studentId}`,
+      officialBulletinId: input.studentId + 5000,
+      issuance: {
+        id: 41,
+        state: 'completed',
+        versionId: 9041,
+        copyKind: 'first' as const,
+        copyNumber: 1,
+      },
+      resumed: false,
+    }));
+    const requestKey = '00000000-0000-4000-8000-000000000014';
+
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: ((req: any, _res: any, next: any) => {
+          req.user = { id: 1, uid: 'admin-1', role: 'super_admin', appRole: 'admin' };
+          next();
+        }) as any,
+        resolveAvailableTerm: resolveTestTerm,
+        generateHandler,
+        readOfficialHistory: async () => ({ issuances: [], versions: [], preparations: [] }),
+        issueOfficialAutomatically,
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const url = `http://127.0.0.1:${port}/api/bulletins/generate-class`;
+      const sendRequest = () => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ classId: 80, termId: 2, idempotencyKey: requestKey }),
+      });
+
+      const firstResponse = await sendRequest();
+      const firstBody = await firstResponse.json();
+      expect(firstResponse.status).toBe(409);
+      expect(firstBody).toMatchObject({
+        status: 'failed',
+        expectedCount: 1,
+        completedCount: 0,
+      });
+      const failedGeneration = (restoreDb as any).generationRows[0];
+      expect(failedGeneration).toMatchObject({
+        id: firstBody.generationId,
+        status: 'failed',
+        completedCount: 0,
+      });
+      const storedSnapshot = JSON.stringify(failedGeneration.calculationSnapshot);
+
+      const retryResponse = await sendRequest();
+      const retryBody = await retryResponse.json();
+
+      expect(retryResponse.status, JSON.stringify(retryBody)).toBe(201);
+      expect(retryBody).toMatchObject({
+        generationId: firstBody.generationId,
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+      });
+      expect((restoreDb as any).generationRows).toHaveLength(1);
+      expect(JSON.stringify(failedGeneration.calculationSnapshot)).toBe(storedSnapshot);
+      expect((restoreDb as any).transactionEvents.filter((event: string) => event === 'for-update'))
+        .toHaveLength(2);
+      expect(generateHandler).toHaveBeenCalledTimes(2);
+      expect(issueOfficialAutomatically).toHaveBeenCalledTimes(1);
     } finally {
       restoreDb();
     }

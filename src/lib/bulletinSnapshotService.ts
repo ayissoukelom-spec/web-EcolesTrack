@@ -1063,7 +1063,7 @@ export const createDbBulletinSnapshotPersistence = (): BulletinSnapshotPersisten
             }).from(bulletins).where(and(
               eq(bulletins.generationId, payload.generationId),
               eq(bulletins.studentId, payload.studentId),
-            )).for('update');
+            ));
             if (existing) {
               const existingSnapshot = existing.calculationSnapshot;
               if (
