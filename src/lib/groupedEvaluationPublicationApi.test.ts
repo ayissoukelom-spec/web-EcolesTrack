@@ -85,6 +85,28 @@ describe('grouped evaluation publication API', () => {
     });
   });
 
+  it('transmits monthly type and coefficient without a configurable score scale', async () => {
+    apiFetchMock.mockResolvedValue({ publicationId: 7 });
+
+    await submitGroupedEvaluationPublication({
+      kind: 'devoir',
+      evaluationType: 'evaluation_mensuelle',
+      startDate: '2026-11-12',
+      endDate: '2026-11-15',
+      classIds: [1],
+      subjectIds: [10],
+      coefficientsByPair: { '1:10': 2 },
+      idempotencyKey: 'key-12345678',
+    }, 'key-12345678');
+
+    expect(JSON.parse(apiFetchMock.mock.calls[0][1].body)).toMatchObject({
+      kind: 'devoir',
+      evaluationType: 'evaluation_mensuelle',
+      coefficientsByPair: { '1:10': 2 },
+    });
+    expect(JSON.parse(apiFetchMock.mock.calls[0][1].body)).not.toHaveProperty('maxScoresByPair');
+  });
+
   it('includes an explicit school only for a super-admin scoped submission', async () => {
     apiFetchMock.mockResolvedValue({ publicationId: 7 });
 

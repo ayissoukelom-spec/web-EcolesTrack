@@ -3,7 +3,6 @@ import { CalendarDays, LoaderCircle } from 'lucide-react';
 import {
   formatGroupedEvaluationParentMessage,
   validateGroupedEvaluationPublication,
-  type GroupedEvaluationKind,
   type GroupedEvaluationPublicationRequest,
   type GroupedEvaluationPublicationResponse,
 } from '../lib/groupedEvaluationPublication.ts';
@@ -27,6 +26,7 @@ const randomIdempotencyKey = () => {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 };
 const idempotencyStorageKey = 'ecoletrack:grouped-evaluation-publication-idempotency';
+type GroupedEvaluationMode = 'devoir' | 'examen' | 'evaluation_mensuelle';
 
 const describeApiError = (error: unknown): string => {
   if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
@@ -46,7 +46,7 @@ export default function GroupedEvaluationPublicationForm({
   const [selectedSchoolId, setSelectedSchoolId] = useState<number | null>(null);
   const [loadError, setLoadError] = useState('');
   const [availabilityError, setAvailabilityError] = useState('');
-  const [kind, setKind] = useState<GroupedEvaluationKind>('devoir');
+  const [evaluationMode, setEvaluationMode] = useState<GroupedEvaluationMode>('devoir');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [classIds, setClassIds] = useState<number[]>([]);
@@ -104,7 +104,7 @@ export default function GroupedEvaluationPublicationForm({
     const normalized = { ...coefficientsByPair };
     for (const { classId, subjectId, key } of selectedCoefficientPairs) {
       const current = normalized[key];
-      if (kind === 'examen') {
+      if (evaluationMode !== 'devoir') {
         normalized[key] = current ?? '1';
       } else {
         const numeric = Number(current);
@@ -112,7 +112,7 @@ export default function GroupedEvaluationPublicationForm({
       }
     }
     return normalized;
-  }, [coefficientsByPair, kind, selectedCoefficientPairs]);
+  }, [coefficientsByPair, evaluationMode, selectedCoefficientPairs]);
   const selectedCoefficientsByPair = useMemo(() => Object.fromEntries(
     selectedCoefficientPairs.map(({ key }) => [
       key,
@@ -136,7 +136,8 @@ export default function GroupedEvaluationPublicationForm({
   const validation = useMemo(() => {
     if (!options) return null;
     const request: GroupedEvaluationPublicationRequest = {
-      kind,
+      kind: evaluationMode === 'examen' ? 'examen' : 'devoir',
+      ...(evaluationMode === 'evaluation_mensuelle' ? { evaluationType: 'evaluation_mensuelle' as const } : {}),
       startDate,
       endDate,
       classIds,
@@ -145,12 +146,18 @@ export default function GroupedEvaluationPublicationForm({
       coefficientsByPair: selectedCoefficientsByPair,
     };
     return validateGroupedEvaluationPublication(request, getGroupedEvaluationValidationContext(options));
-  }, [options, kind, startDate, endDate, classIds, subjectIds, selectedCoefficientsByPair]);
+  }, [options, evaluationMode, startDate, endDate, classIds, subjectIds, selectedCoefficientsByPair]);
   const previewSubjects = subjectIds.map((id) =>
     subjects.find((subject) => subject.id === id)?.name ?? '',
   );
   const previewMessage = startDate && endDate
-    ? formatGroupedEvaluationParentMessage({ kind, startDate, endDate, subjects: previewSubjects })
+    ? formatGroupedEvaluationParentMessage({
+        kind: evaluationMode === 'examen' ? 'examen' : 'devoir',
+        ...(evaluationMode === 'evaluation_mensuelle' ? { evaluationType: 'evaluation_mensuelle' as const } : {}),
+        startDate,
+        endDate,
+        subjects: previewSubjects,
+      })
     : '';
   const toggleSelection = (selected: number[], value: number, update: (next: number[]) => void) => {
     update(selected.includes(value)
@@ -163,7 +170,7 @@ export default function GroupedEvaluationPublicationForm({
   const updateCoefficient = (classId: number, subjectId: number, nextValue: string) => {
     const trimmed = nextValue.trim();
     const parsed = trimmed === '' ? 1 : Number(trimmed);
-    const normalized = kind === 'examen'
+    const normalized = evaluationMode !== 'devoir'
       ? nextValue
       : String(Number.isInteger(parsed) && parsed > 0 ? parsed : 1);
     setCoefficientsByPair((previous) => ({
@@ -196,7 +203,8 @@ export default function GroupedEvaluationPublicationForm({
 
     const fingerprint = JSON.stringify({
       schoolId: role === 'super_admin' ? selectedSchoolId : null,
-      kind,
+      kind: evaluationMode === 'examen' ? 'examen' : 'devoir',
+      ...(evaluationMode === 'evaluation_mensuelle' ? { evaluationType: 'evaluation_mensuelle' } : {}),
       startDate,
       endDate,
       classIds: [...classIds].sort((a, b) => a - b),
@@ -227,7 +235,8 @@ export default function GroupedEvaluationPublicationForm({
     setSuccess(null);
     try {
       const publication = {
-        kind,
+        kind: evaluationMode === 'examen' ? 'examen' as const : 'devoir' as const,
+        ...(evaluationMode === 'evaluation_mensuelle' ? { evaluationType: 'evaluation_mensuelle' as const } : {}),
         startDate,
         endDate,
         classIds,
@@ -267,7 +276,7 @@ export default function GroupedEvaluationPublicationForm({
           <CalendarDays className="h-5 w-5" aria-hidden="true" />
         </div>
         <div>
-          <h3 className="text-base font-bold text-slate-800">Programme groupé de devoirs ou d’examens</h3>
+          <h3 className="text-base font-bold text-slate-800">Programme groupé d’évaluations</h3>
           <p className="mt-1 text-xs text-slate-500">
             Une évaluation sera créée pour chaque combinaison valide de classe et de matière.
           </p>
@@ -334,14 +343,15 @@ export default function GroupedEvaluationPublicationForm({
             {([
               ['devoir', 'Devoir'],
               ['examen', 'Examen'],
+              ['evaluation_mensuelle', 'Évaluation mensuelle'],
             ] as const).map(([value, label]) => (
               <label key={value} className="flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm">
                 <input
                   type="radio"
                   name="grouped-evaluation-kind"
                   value={value}
-                  checked={kind === value}
-                  onChange={() => { setKind(value); setSuccess(null); }}
+                  checked={evaluationMode === value}
+                  onChange={() => { setEvaluationMode(value); setSuccess(null); }}
                 />
                 {label}
                 {value === 'examen' && <span className="text-xs text-slate-500">(composition)</span>}
@@ -451,7 +461,7 @@ export default function GroupedEvaluationPublicationForm({
                     <input
                       type="number"
                       min={1}
-                      max={kind === 'examen' ? 9 : 2147483647}
+                      max={evaluationMode === 'devoir' ? 2147483647 : 9}
                       step={1}
                       required
                       value={effectiveCoefficientsByPair[pairKey(classId, subjectId)] ?? 1}

@@ -1,9 +1,10 @@
 export type GroupedEvaluationKind = 'devoir' | 'examen';
-export type GroupedEvaluationType = 'devoir' | 'composition';
+export type GroupedEvaluationType = 'devoir' | 'composition' | 'evaluation_mensuelle';
 export type GroupedEvaluationPeriodType = 'trimester' | 'semester';
 
 export interface GroupedEvaluationPublicationRequest {
   kind: GroupedEvaluationKind;
+  evaluationType?: GroupedEvaluationType;
   startDate: string;
   endDate: string;
   classIds: number[];
@@ -109,6 +110,12 @@ const isPositiveIntegerList = (values: number[]): boolean =>
 const MAX_EVALUATION_COEFFICIENT = 2_147_483_647;
 const coefficientPairKey = (classId: number, subjectId: number): string => `${classId}:${subjectId}`;
 
+export function getGroupedEvaluationType(
+  request: GroupedEvaluationPublicationRequest,
+): GroupedEvaluationType {
+  return request.evaluationType ?? (request.kind === 'examen' ? 'composition' : 'devoir');
+}
+
 export function getGroupedEvaluationCoefficient(
   request: GroupedEvaluationPublicationRequest,
   classId: number,
@@ -125,6 +132,13 @@ export function validateGroupedEvaluationPublicationRequest(
 ): GroupedEvaluationValidationError | null {
   if (request.kind !== 'devoir' && request.kind !== 'examen') {
     return { code: 'invalid_kind', message: 'Le type doit être « devoir » ou « examen ».' };
+  }
+  const evaluationType = getGroupedEvaluationType(request);
+  if (
+    (request.kind === 'examen' && evaluationType !== 'composition')
+    || (request.kind === 'devoir' && evaluationType !== 'devoir' && evaluationType !== 'evaluation_mensuelle')
+  ) {
+    return { code: 'invalid_kind', message: 'Le type d’évaluation ne correspond pas au programme sélectionné.' };
   }
   if (!isDateOnly(request.startDate) || !isDateOnly(request.endDate)) {
     return { code: 'invalid_date', message: 'Les dates doivent être valides au format AAAA-MM-JJ, sans heure.' };
@@ -169,13 +183,13 @@ export function validateGroupedEvaluationPublicationRequest(
       return !selectedPairs.has(pairKey)
         || !Number.isInteger(value)
         || Number(value) <= 0
-        || Number(value) > (request.kind === 'examen' ? 9 : MAX_EVALUATION_COEFFICIENT);
+        || Number(value) > (evaluationType === 'devoir' ? MAX_EVALUATION_COEFFICIENT : 9);
     });
     if (invalid) {
       return {
         code: 'invalid_coefficient',
-        message: request.kind === 'examen'
-          ? 'Chaque coefficient de composition doit être un entier compris entre 1 et 9.'
+        message: evaluationType !== 'devoir'
+          ? 'Chaque coefficient doit être un entier compris entre 1 et 9.'
           : 'Chaque coefficient doit être un entier strictement positif.',
       };
     }
@@ -305,7 +319,7 @@ export function validateGroupedEvaluationPublication(
   return {
     value: {
       ...request,
-      evaluationType: request.kind === 'examen' ? 'composition' : 'devoir',
+      evaluationType: getGroupedEvaluationType(request),
       termIdByClass,
       evaluationDate: request.startDate,
     },
@@ -314,6 +328,7 @@ export function validateGroupedEvaluationPublication(
 
 export function formatGroupedEvaluationParentMessage(params: {
   kind: GroupedEvaluationKind;
+  evaluationType?: GroupedEvaluationType;
   startDate: string;
   endDate: string;
   subjects: string[];
@@ -324,7 +339,9 @@ export function formatGroupedEvaluationParentMessage(params: {
     year: 'numeric',
     timeZone: 'UTC',
   }).format(new Date(`${date}T00:00:00.000Z`));
-  const label = params.kind === 'examen' ? 'd’examens' : 'de devoirs';
+  const label = params.evaluationType === 'evaluation_mensuelle'
+    ? 'd’évaluations mensuelles'
+    : params.kind === 'examen' ? 'd’examens' : 'de devoirs';
   const period = params.startDate === params.endDate
     ? `le ${formatDate(params.startDate)}`
     : `du ${formatDate(params.startDate)} au ${formatDate(params.endDate)}`;

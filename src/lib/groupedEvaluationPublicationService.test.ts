@@ -65,6 +65,7 @@ class FakeRepository implements GroupedEvaluationPublicationRepository {
     termId: number;
     sequenceNumber: number;
     coefficient: number;
+    maxScore: number;
     countInBulletin: boolean;
     date: string;
     type: string;
@@ -115,6 +116,7 @@ class FakeRepository implements GroupedEvaluationPublicationRepository {
             termId: input.termId,
             sequenceNumber: input.sequenceNumber,
             coefficient: input.coefficient,
+            maxScore: 20,
             countInBulletin: input.countInBulletin,
             date: input.date,
             type: input.type,
@@ -182,6 +184,15 @@ describe('grouped evaluation publication service', () => {
     })).not.toBe(hashGroupedEvaluationRequest(examRequest));
   });
 
+  it('includes monthly type in the idempotency hash', () => {
+    const monthlyRequest = {
+      ...request,
+      evaluationType: 'evaluation_mensuelle' as const,
+    };
+
+    expect(hashGroupedEvaluationRequest(monthlyRequest)).not.toBe(hashGroupedEvaluationRequest(request));
+  });
+
   it('requires an active school-admin membership matching the verified actor context', () => {
     const actor = { id: 8, role: 'school_admin', schoolId: 4 };
     const membership = { userId: 8, schoolId: 4, role: 'school_admin', isActive: true };
@@ -238,6 +249,7 @@ describe('grouped evaluation publication service', () => {
     expect(repository.evaluations.map((evaluation) => evaluation.type)).toEqual(Array(4).fill('composition'));
     expect(repository.evaluations.map((evaluation) => evaluation.coefficient)).toEqual([2, 3, 4, 5]);
     expect(repository.evaluations.map((evaluation) => evaluation.countInBulletin)).toEqual(Array(4).fill(false));
+    expect(repository.evaluations.map((evaluation) => evaluation.maxScore)).toEqual(Array(4).fill(20));
     expect(repository.evaluations.map((evaluation) => evaluation.date)).toEqual(Array(4).fill(request.startDate));
     expect(repository.evaluations.map((evaluation) => evaluation.termId)).toEqual([100, 100, 101, 101]);
     expect(repository.evaluations.map((evaluation) => evaluation.subject)).toEqual([
@@ -260,10 +272,61 @@ describe('grouped evaluation publication service', () => {
       authorUserId: 8,
       request: { ...request, kind: 'devoir', classIds: [10], subjectIds: [20] },
     });
-
     expect(result.evaluationCount).toBe(1);
     expect(repository.evaluations[0].coefficient).toBe(1);
+    expect(repository.evaluations[0].maxScore).toBe(20);
     expect(repository.evaluations[0].countInBulletin).toBe(true);
+  });
+
+  it('publishes monthly evaluations with a fixed score scale and excludes them from classic bulletins', async () => {
+    const repository = new FakeRepository();
+    const result = await publishGroupedEvaluations(repository, {
+      schoolId: 4,
+      authorUserId: 8,
+      request: {
+        ...request,
+        classIds: [10],
+        subjectIds: [20],
+        evaluationType: 'evaluation_mensuelle',
+        coefficientsByPair: { '10:20': 2 },
+      },
+    });
+
+    expect(result.evaluationCount).toBe(1);
+    expect(repository.evaluations[0]).toMatchObject({
+      type: 'evaluation_mensuelle',
+      coefficient: 2,
+      maxScore: 20,
+      countInBulletin: false,
+      generatedName: 'Évaluation mensuelle T1.1',
+      date: request.startDate,
+    });
+  });
+
+  it('keeps same-date devoir and monthly requests as distinct publications', async () => {
+    const repository = new FakeRepository();
+    const shared = { ...request, classIds: [10], subjectIds: [20] };
+    const homework = await publishGroupedEvaluations(repository, {
+      schoolId: 4,
+      authorUserId: 8,
+      request: { ...shared, idempotencyKey: 'homework-request-001' },
+    });
+    const monthly = await publishGroupedEvaluations(repository, {
+      schoolId: 4,
+      authorUserId: 8,
+      request: {
+        ...shared,
+        evaluationType: 'evaluation_mensuelle',
+        idempotencyKey: 'monthly-request-001',
+      },
+    });
+
+    expect(homework.publicationId).not.toBe(monthly.publicationId);
+    expect(repository.records.size).toBe(2);
+    expect(repository.evaluations.map((evaluation) => evaluation.type)).toEqual([
+      'devoir',
+      'evaluation_mensuelle',
+    ]);
   });
 
   it('persists per class-subject coefficients and rejects invalid values', async () => {
@@ -553,6 +616,25 @@ describe('grouped evaluation publication service', () => {
     expect(onPublished).not.toHaveBeenCalled();
   });
 
+  it('uses monthly labels in parent notifications', async () => {
+    const repository = new FakeRepository();
+    const onPublished = vi.fn(async () => {});
+
+    await publishGroupedEvaluations(repository, {
+      schoolId: 4,
+      authorUserId: 8,
+      request: {
+        ...request,
+        evaluationType: 'evaluation_mensuelle',
+      },
+    }, onPublished);
+
+    expect(onPublished).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Nouveau programme d’évaluations mensuelles',
+      body: expect.stringContaining('programme d’évaluations mensuelles'),
+    }));
+  });
+
   it('returns the original result for the same key and rejects a different payload', async () => {
     const repository = new FakeRepository();
     const first = await publishGroupedEvaluations(repository, { schoolId: 4, authorUserId: 8, request });
@@ -569,6 +651,11 @@ describe('grouped evaluation publication service', () => {
       schoolId: 4,
       authorUserId: 8,
       request: { ...request, coefficientsByPair: { '10:20': 2 } },
+    })).rejects.toBeInstanceOf(GroupedEvaluationIdempotencyConflictError);
+    await expect(publishGroupedEvaluations(repository, {
+      schoolId: 4,
+      authorUserId: 8,
+      request: { ...request, evaluationType: 'evaluation_mensuelle' },
     })).rejects.toBeInstanceOf(GroupedEvaluationIdempotencyConflictError);
   });
 

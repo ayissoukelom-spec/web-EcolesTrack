@@ -84,6 +84,7 @@ export const submitGroupedEvaluationPublication = (
   body: JSON.stringify({
     ...(schoolId == null ? {} : { schoolId }),
     kind: publication.kind,
+    ...(publication.evaluationType == null ? {} : { evaluationType: publication.evaluationType }),
     startDate: publication.startDate,
     endDate: publication.endDate,
     classIds: publication.classIds,

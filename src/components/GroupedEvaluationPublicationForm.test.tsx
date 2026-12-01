@@ -248,4 +248,33 @@ describe('GroupedEvaluationPublicationForm', () => {
     expect(retryKey).toBe(firstKey);
     expect(screen.queryByText(/Notifications locales|Push :/)).toBeNull();
   });
+
+  it('publishes monthly evaluations with per-pair coefficients and no barème input', async () => {
+    api.getAvailability.mockResolvedValue({ available: true });
+    api.getOptions.mockResolvedValue(options);
+    api.submit.mockResolvedValue(successfulResponse);
+    render(<GroupedEvaluationPublicationForm role="school_admin" />);
+
+    await screen.findByTestId('grouped-evaluation-publication-form');
+    fireEvent.click(screen.getByRole('radio', { name: /Évaluation mensuelle/ }));
+    fireEvent.change(screen.getByLabelText('Date de début'), { target: { value: '2026-11-12' } });
+    fireEvent.change(screen.getByLabelText('Date de fin'), { target: { value: '2026-11-15' } });
+    fireEvent.click(screen.getByLabelText(/6ème A/));
+    fireEvent.click(screen.getByLabelText('Mathématiques'));
+    expect(screen.queryByLabelText(/Barème/)).toBeNull();
+    fireEvent.change(screen.getByLabelText('Coefficient — 6ème A — Mathématiques'), { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('button', { name: /Vérifier et publier/i }));
+
+    await screen.findByText(/Programme enregistré/);
+    expect(api.submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'devoir',
+        evaluationType: 'evaluation_mensuelle',
+        classIds: [1],
+        subjectIds: [10],
+        coefficientsByPair: { '1:10': 2 },
+      }),
+      expect.any(String),
+    );
+  });
 });

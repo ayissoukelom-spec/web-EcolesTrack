@@ -18345,6 +18345,7 @@ export async function createApp() {
           },
           request: {
             kind: body.kind,
+            evaluationType: body.evaluationType,
             startDate: body.startDate,
             endDate: body.endDate,
             classIds: body.classIds,

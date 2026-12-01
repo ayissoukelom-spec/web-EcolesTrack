@@ -37,6 +37,42 @@ describe('grouped evaluation publication contracts', () => {
     expect('value' in result && result.value.evaluationType).toBe('composition');
   });
 
+  it('accepts monthly evaluations with per-pair coefficients', () => {
+    const result = validateGroupedEvaluationPublication({
+      ...request,
+      classIds: [10],
+      subjectIds: [20],
+      evaluationType: 'evaluation_mensuelle',
+      coefficientsByPair: { '10:20': 2 },
+    }, context);
+
+    expect(result).toMatchObject({
+      value: {
+        kind: 'devoir',
+        evaluationType: 'evaluation_mensuelle',
+        coefficientsByPair: { '10:20': 2 },
+      },
+    });
+  });
+
+  it('rejects invalid monthly coefficients and mismatched publication kinds', () => {
+    const monthlyRequest = {
+      ...request,
+      classIds: [10],
+      subjectIds: [20],
+      evaluationType: 'evaluation_mensuelle' as const,
+    };
+
+    expect(validateGroupedEvaluationPublication({
+      ...monthlyRequest,
+      coefficientsByPair: { '10:20': 10 },
+    }, context)).toMatchObject({ error: { code: 'invalid_coefficient' } });
+    expect(validateGroupedEvaluationPublication({
+      ...monthlyRequest,
+      kind: 'examen',
+    }, context)).toMatchObject({ error: { code: 'invalid_kind' } });
+  });
+
   it('accepts composition coefficients up to the individual-evaluation limit and rejects higher values', () => {
     const withCoefficient = {
       ...request,
@@ -197,6 +233,18 @@ describe('grouped evaluation publication contracts', () => {
     expect(message).toContain('du 12 novembre 2026 au 15 novembre 2026');
     expect(message).toContain('Mathématiques, Physique');
     expect(message).not.toMatch(/\b\d{1,2}:\d{2}\b/);
+  });
+
+  it('labels monthly grouped publication notifications as monthly evaluations', () => {
+    const message = formatGroupedEvaluationParentMessage({
+      kind: 'devoir',
+      evaluationType: 'evaluation_mensuelle',
+      startDate: '2026-11-12',
+      endDate: '2026-11-12',
+      subjects: ['Mathématiques'],
+    });
+
+    expect(message).toContain('programme d’évaluations mensuelles');
   });
 
   it('adds the existing teacher encouragement to devoir and exam messages', () => {

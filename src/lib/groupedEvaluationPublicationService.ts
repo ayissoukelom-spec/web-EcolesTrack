@@ -3,6 +3,7 @@ import {
   formatGroupedEvaluationParentMessage,
   validateGroupedEvaluationPublication,
   getGroupedEvaluationCoefficient,
+  getGroupedEvaluationType,
   validateGroupedEvaluationPublicationRequest,
   type GroupedEvaluationPeriodType,
   type GroupedEvaluationPublicationRequest,
@@ -60,7 +61,7 @@ export interface GroupedEvaluationPublicationTransaction {
     subjectId: number;
     subject: string;
     termId: number;
-    type: 'devoir' | 'composition';
+    type: 'devoir' | 'composition' | 'evaluation_mensuelle';
     coefficient: number;
     countInBulletin: boolean;
     date: string;
@@ -185,6 +186,9 @@ export function hashGroupedEvaluationRequest(
     endDate: request.endDate,
     classIds: [...request.classIds].sort((a, b) => a - b),
     subjectIds: [...request.subjectIds].sort((a, b) => a - b),
+    ...(getGroupedEvaluationType(request) === 'evaluation_mensuelle'
+      ? { evaluationType: 'evaluation_mensuelle' as const }
+      : {}),
     ...(Object.keys(customCoefficientsByPair).length > 0
       ? { coefficientsByPair: customCoefficientsByPair }
       : {}),
@@ -332,16 +336,23 @@ export async function publishGroupedEvaluations(
           countInBulletin: value.evaluationType === 'devoir',
           date: value.evaluationDate,
           sequenceNumber,
-          generatedName: `${value.evaluationType === 'composition' ? 'Composition' : 'Devoir'} ${context.periodType === 'trimester' ? 'T' : 'S'}${context.periodOrderIndex}.${sequenceNumber}`,
+          generatedName: `${
+            value.evaluationType === 'evaluation_mensuelle'
+              ? 'Évaluation mensuelle'
+              : value.evaluationType === 'composition' ? 'Composition' : 'Devoir'
+          } ${context.periodType === 'trimester' ? 'T' : 'S'}${context.periodOrderIndex}.${sequenceNumber}`,
         });
         evaluationIds.push(evaluation.id);
       }
     }
 
     const recipientUserIds = [...new Set(await tx.getParentUserIds(schoolId, value.classIds))];
-    const title = value.kind === 'examen' ? 'Nouveau programme d’examens' : 'Nouveau programme de devoirs';
+    const title = value.evaluationType === 'evaluation_mensuelle'
+      ? 'Nouveau programme d’évaluations mensuelles'
+      : value.kind === 'examen' ? 'Nouveau programme d’examens' : 'Nouveau programme de devoirs';
     const body = formatGroupedEvaluationParentMessage({
       kind: value.kind,
+      evaluationType: value.evaluationType,
       startDate: value.startDate,
       endDate: value.endDate,
       subjects: value.subjectIds.map((subjectId) => context.subjectNamesById[subjectId] ?? ''),
@@ -365,12 +376,13 @@ export async function publishGroupedEvaluations(
         resourceId: publication.id,
         afterValues: createAuditSnapshot({
           kind: value.kind,
+          evaluationType: value.evaluationType,
           startDate: value.startDate,
           endDate: value.endDate,
           evaluationCount: evaluationIds.length,
           classCount: value.classIds.length,
           subjectCount: value.subjectIds.length,
-        }, ['kind', 'startDate', 'endDate', 'evaluationCount', 'classCount', 'subjectCount']),
+        }, ['kind', 'evaluationType', 'startDate', 'endDate', 'evaluationCount', 'classCount', 'subjectCount']),
         result: 'success',
         source: 'web',
         description: 'Grouped evaluations published.',
