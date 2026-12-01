@@ -36,7 +36,12 @@ if (typeof globalThis.localStorage === 'undefined') {
   });
 }
 
-function renderWithAuth(ui: React.ReactElement, role: 'teacher' | 'school_admin' | 'super_admin', schoolId?: number | null) {
+function renderWithAuth(
+  ui: React.ReactElement,
+  role: 'teacher' | 'school_admin' | 'super_admin',
+  schoolId?: number | null,
+  accountRole: 'teacher' | 'school_admin' | 'super_admin' = role,
+) {
   const storage = typeof globalThis.localStorage !== 'undefined'
     ? globalThis.localStorage
     : (() => {
@@ -61,7 +66,7 @@ function renderWithAuth(ui: React.ReactElement, role: 'teacher' | 'school_admin'
     storage.clear();
   }
   storage.setItem(AUTH_ROLE_KEY, role);
-  storage.setItem(AUTH_USER_KEY, JSON.stringify({ uid: `sim_${role}_1`, email: `${role}@example.test`, name: `${role} simulé`, schoolId: schoolId ?? null }));
+  storage.setItem(AUTH_USER_KEY, JSON.stringify({ uid: `sim_${accountRole}_1`, email: `${accountRole}@example.test`, name: `${accountRole} simulé`, role: accountRole, schoolId: schoolId ?? null }));
   if (schoolId != null) {
     storage.setItem(AUTH_ACTIVE_SCHOOL_KEY, String(schoolId));
   } else {
@@ -110,6 +115,10 @@ vi.mock('../../lib/evaluationUtils', async (importOriginal) => {
   };
 });
 
+vi.mock('../GroupedEvaluationPublicationForm', () => ({
+  default: ({ role }: { role: string }) => <div data-testid="grouped-publication-form">{role}</div>,
+}));
+
 import NotesView from '../NotesView';
 
 const baseProps = {
@@ -140,6 +149,50 @@ const evaluationFilterProps = {
     { id: 4, classId: 85, teacherId: 10, subjectId: 10, subject: 'Mathématiques', title: 'Composition de maths', type: 'composition', date: '2026-04-01', maxScore: 20, coefficient: 1 },
   ],
 };
+
+test('hides individual evaluation publication for the active School Admin and keeps grouped publication available', () => {
+  renderWithAuth(<NotesView {...baseProps} /> as any, 'school_admin', 1);
+
+  expect(screen.queryByRole('button', { name: /Créer un Devoir \/ Évaluation/i })).toBeNull();
+  const groupedPublicationButton = screen.getByRole('button', { name: 'Publication des évaluations' });
+  fireEvent.click(groupedPublicationButton);
+  expect(screen.getByTestId('grouped-publication-form')).toHaveTextContent('school_admin');
+  expect(screen.getByRole('button', { name: 'Fermer la publication des évaluations' })).toBeInTheDocument();
+});
+
+test('keeps individual evaluation publication available to an active teacher', () => {
+  renderWithAuth(
+    <NotesView
+      {...baseProps}
+      teacherTeachingAssignments={[{ classId: 85, subjectId: 10, isActive: true }]}
+    /> as any,
+    'teacher',
+    1,
+  );
+
+  expect(screen.getByRole('button', { name: /Créer un Devoir \/ Évaluation/i })).toBeEnabled();
+});
+
+test('uses the active School Admin role, not the historical role, for a multifunction account', () => {
+  renderWithAuth(<NotesView {...baseProps} /> as any, 'school_admin', 1, 'teacher');
+
+  expect(screen.queryByRole('button', { name: /Créer un Devoir \/ Évaluation/i })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Publication des évaluations' })).toBeInTheDocument();
+});
+
+test('shows individual publication when a multifunction account switches to its active teacher role', () => {
+  renderWithAuth(
+    <NotesView
+      {...baseProps}
+      teacherTeachingAssignments={[{ classId: 85, subjectId: 10, isActive: true }]}
+    /> as any,
+    'teacher',
+    1,
+    'school_admin',
+  );
+
+  expect(screen.getByRole('button', { name: /Créer un Devoir \/ Évaluation/i })).toBeEnabled();
+});
 
 test('shows evaluation type and subject filters before the scheduled evaluation and keeps all options by default', () => {
   renderWithAuth(<NotesView {...evaluationFilterProps} /> as any, 'school_admin', 1);
@@ -401,7 +454,7 @@ test('allows creating an evaluation with the monthly evaluation type', () => {
       approvedSubjectsList={[{ id: 10, name: 'Math' }]}
       onAddEvaluation={onAddEvaluation}
     /> as any,
-    'school_admin',
+    'super_admin',
     1,
   );
 
@@ -437,7 +490,7 @@ test('requires an explicitly entered coefficient and leaves it empty initially',
   const onAddEvaluation = vi.fn();
   renderWithAuth(
     <NotesView {...baseProps} approvedSubjectsList={[{ id: 10, name: 'Math' }]} onAddEvaluation={onAddEvaluation} /> as any,
-    'school_admin',
+    'super_admin',
     1,
   );
   fireEvent.click(screen.getByRole('button', { name: /Créer un Devoir \/ Évaluation/i }));
@@ -465,7 +518,7 @@ test('keeps entered evaluation data when returning from publication confirmation
   const onAddEvaluation = vi.fn();
   renderWithAuth(
     <NotesView {...baseProps} approvedSubjectsList={[{ id: 10, name: 'Math' }]} onAddEvaluation={onAddEvaluation} /> as any,
-    'school_admin',
+    'super_admin',
     1,
   );
   fireEvent.click(screen.getByRole('button', { name: /Créer un Devoir \/ Évaluation/i }));

@@ -777,13 +777,14 @@ export default function NotesView({
               aria-expanded={isGroupedPublicationFormOpen}
               aria-controls="grouped-evaluation-publication-panel"
               onClick={() => setIsGroupedPublicationFormOpen((isOpen) => !isOpen)}
-              className="flex items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-white px-4 py-2.5 text-xs font-semibold text-indigo-700 shadow-sm transition-colors hover:bg-indigo-50 sm:text-sm"
+              className="flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-md transition-colors hover:bg-indigo-700 sm:text-sm cursor-pointer"
               data-testid="btn-grouped-evaluation-publication"
             >
-              {isGroupedPublicationFormOpen ? 'Fermer Publication groupée' : 'Publication groupée'}
+              <Plus className="h-4.5 w-4.5" />
+              {isGroupedPublicationFormOpen ? 'Fermer la publication des évaluations' : 'Publication des évaluations'}
             </button>
           )}
-          {['super_admin', 'school_admin', 'school_accountant', 'teacher'].includes(userRole) && (
+          {['super_admin', 'school_accountant', 'teacher'].includes(userRole) && (
             <button
               type="button"
               onClick={() => {
