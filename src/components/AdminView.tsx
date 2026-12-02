@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { apiFetch, apiFetchBlob, deleteClassExamConfiguration, deleteExamResult, fetchClassExamConfigurations, fetchExamResults, fetchStudentExamHistory, getSimulatedSchoolId, findTeacherProfileFromSimulatedUser, saveClassExamConfiguration, saveExamResultsBatch } from '../lib/api';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import AdminModal from './AdminModal';
@@ -28,6 +28,7 @@ import {
 
 import { sortClasses } from '../lib/classOrdering';
 import { sortTeachersAlphabetically } from '../lib/teacherOrdering';
+import { getTeachersAssignedToSchoolClass } from '../lib/studentTeacherAssignments.ts';
 import { getClassGroupsVisibleToSchool, isClassVisibleToSchool } from '../lib/classVisibility.ts';
 import { normalizeClassProgressionCode } from '../lib/classProgression.ts';
 import { STUDENT_ACADEMIC_YEAR_STATUSES, isStudentAcademicYearStatus } from '../lib/studentAcademicYearStatus.ts';
@@ -2759,6 +2760,45 @@ export default function AdminView({
   const [studentToEdit, setStudentToEdit] = useState<Student | null>(null);
   const [editStudentForm, setEditStudentForm] = useState({ firstName: '', lastName: '', birthDate: '', schoolId: '', classId: '', parentId: '', academicYearId: '', teacherIds: [] as number[], schoolAdminId: '', gender: '', studentStatus: '' });
   const [editStudentError, setEditStudentError] = useState<string | null>(null);
+  const [schoolScopedEditTeachers, setSchoolScopedEditTeachers] = useState<Teacher[] | null>(null);
+  const [schoolScopedEditTeachersLoadError, setSchoolScopedEditTeachersLoadError] = useState(false);
+  const editStudentSchoolId = editStudentForm.schoolId ? Number(editStudentForm.schoolId) : null;
+  const editStudentClassId = editStudentForm.classId ? Number(editStudentForm.classId) : null;
+
+  useEffect(() => {
+    if (userRole !== 'super_admin' || !editStudentOpen || editStudentSchoolId == null) {
+      setSchoolScopedEditTeachers(null);
+      setSchoolScopedEditTeachersLoadError(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSchoolScopedEditTeachers(null);
+    setSchoolScopedEditTeachersLoadError(false);
+    apiFetch(`/api/teachers?schoolId=${editStudentSchoolId}`)
+      .then((payload) => {
+        if (!Array.isArray(payload)) throw new Error('Invalid teachers response');
+        if (!cancelled) setSchoolScopedEditTeachers(payload);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSchoolScopedEditTeachers([]);
+          setSchoolScopedEditTeachersLoadError(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userRole, editStudentOpen, editStudentSchoolId]);
+
+  const editStudentTeachersSource = userRole === 'super_admin'
+    ? schoolScopedEditTeachers ?? []
+    : teachersList;
+  const editClassTeachers = useMemo(
+    () => getTeachersAssignedToSchoolClass(editStudentTeachersSource, editStudentSchoolId, editStudentClassId),
+    [editStudentTeachersSource, editStudentSchoolId, editStudentClassId],
+  );
 
   // treat any open modal/panel as blocking the global search input
   const anyModalOpen = (
@@ -3487,7 +3527,7 @@ export default function AdminView({
                   <select
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-800 focus:outline-indigo-500 mb-2"
                     value={editStudentForm.schoolId}
-                    onChange={(e) => setEditStudentForm({ ...editStudentForm, schoolId: e.target.value, classId: '' })}
+                    onChange={(e) => setEditStudentForm({ ...editStudentForm, schoolId: e.target.value, classId: '', teacherIds: [] })}
                   >
                     <option value="">-- Sélectionner une école --</option>
                     {schoolsList.map((s) => (
@@ -3516,10 +3556,13 @@ export default function AdminView({
                     {(() => {
                       const selectedClassId = editStudentForm.classId ? parseInt(editStudentForm.classId) : null;
                       if (!selectedClassId) return <p className="text-xs text-slate-500 italic">Veuillez d'abord sélectionner une classe</p>;
-                      const classTeachers = sortTeachersAlphabetically(teachersList.filter((t) =>
-                        (!editStudentForm.schoolId || t.schoolId === parseInt(editStudentForm.schoolId)) &&
-                        [...(t.classIds || []), ...(t.homeroomClassIds || [])].includes(selectedClassId)
-                      ));
+                      if (userRole === 'super_admin' && schoolScopedEditTeachers == null) {
+                        return <p className="text-xs text-slate-500 italic">Chargement des enseignants de l’établissement…</p>;
+                      }
+                      if (userRole === 'super_admin' && schoolScopedEditTeachersLoadError) {
+                        return <p className="text-xs text-rose-600 italic">Impossible de charger les enseignants de cet établissement.</p>;
+                      }
+                      const classTeachers = editClassTeachers;
                       if (classTeachers.length === 0) return <p className="text-xs text-slate-500 italic">Aucun enseignant assigné à cette classe</p>;
                       return (
                         <>
@@ -3561,7 +3604,19 @@ export default function AdminView({
                   <select
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-800 focus:outline-indigo-500"
                     value={editStudentForm.classId}
-                    onChange={(e) => setEditStudentForm({ ...editStudentForm, classId: e.target.value })}
+                    onChange={(e) => {
+                      const classId = e.target.value;
+                      const validTeacherIds = new Set(getTeachersAssignedToSchoolClass(
+                        editStudentTeachersSource,
+                        editStudentSchoolId,
+                        classId ? Number(classId) : null,
+                      ).map((teacher) => teacher.id));
+                      setEditStudentForm({
+                        ...editStudentForm,
+                        classId,
+                        teacherIds: (editStudentForm.teacherIds || []).filter((id) => validTeacherIds.has(id)),
+                      });
+                    }}
                   >
                     <option value="">-- Sélectionner une classe --</option>
                     {sortedClasses.map((c) => (

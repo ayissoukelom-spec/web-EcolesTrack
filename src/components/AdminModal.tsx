@@ -1,7 +1,8 @@
-import React, { useState, useRef, useEffect } from 'react';
-import type { Parent } from '../types.ts';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import type { Parent, Teacher } from '../types.ts';
 import { getSimulatedSchoolId, apiFetch } from '../lib/api.ts';
 import { isClassVisibleToSchool } from '../lib/classVisibility.ts';
+import { getTeachersAssignedToSchoolClass } from '../lib/studentTeacherAssignments.ts';
 import RequiredLabel from './RequiredLabel';
 import ModalSurface from './ModalSurface';
 import PortalCustomDropdown from './CustomDropdown';
@@ -113,6 +114,8 @@ export default function AdminModal(props: any) {
   const currentStudentSchoolId = hasSchoolAdminWorkspace ? (currentSchoolId ?? selectedStudentSchoolId) : selectedStudentSchoolId;
   const selectedStudentClassId = studentForm.classId ? parseInt(studentForm.classId, 10) : undefined;
   const [schoolScopedStudentClasses, setSchoolScopedStudentClasses] = useState<any[] | null>(null);
+  const [schoolScopedStudentTeachers, setSchoolScopedStudentTeachers] = useState<Teacher[] | null>(null);
+  const [schoolScopedStudentTeachersLoadError, setSchoolScopedStudentTeachersLoadError] = useState(false);
   useEffect(() => {
     if (activeTab !== 'students' || userRole !== 'super_admin' || currentStudentSchoolId == null) {
       setSchoolScopedStudentClasses(null);
@@ -134,16 +137,57 @@ export default function AdminModal(props: any) {
     };
   }, [activeTab, userRole, currentStudentSchoolId]);
 
+  useEffect(() => {
+    if (activeTab !== 'students' || userRole !== 'super_admin' || currentStudentSchoolId == null) {
+      setSchoolScopedStudentTeachers(null);
+      setSchoolScopedStudentTeachersLoadError(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSchoolScopedStudentTeachers(null);
+    setSchoolScopedStudentTeachersLoadError(false);
+    apiFetch(`/api/teachers?schoolId=${currentStudentSchoolId}`)
+      .then((payload) => {
+        if (!Array.isArray(payload)) throw new Error('Invalid teachers response');
+        if (!cancelled) setSchoolScopedStudentTeachers(payload);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSchoolScopedStudentTeachers([]);
+          setSchoolScopedStudentTeachersLoadError(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, userRole, currentStudentSchoolId]);
+
   const studentClassesSource = schoolScopedStudentClasses ?? sortedClasses;
   const selectedStudentClass = studentClassesSource.find((c: any) => c.id === selectedStudentClassId);
   const filteredStudentClasses = studentClassesSource.filter((c: any) => !currentStudentSchoolId || isClassVisibleToSchool(c, currentStudentSchoolId));
-  // Get all teachers assigned to the selected class (via classIds, not just teacherId)
-  const teachersInSelectedClass = selectedStudentClass
-    ? sortTeachersAlphabetically(teachersList.filter((t: any) => (t.classIds || []).includes(selectedStudentClass.id)))
-    : [];
-  const filteredTeachers = selectedStudentClassId && teachersInSelectedClass.length > 0
-    ? teachersInSelectedClass
-    : sortTeachersAlphabetically(teachersList.filter((t: any) => !currentStudentSchoolId || t.schoolId === currentStudentSchoolId));
+  const studentTeachersSource = userRole === 'super_admin'
+    ? schoolScopedStudentTeachers ?? []
+    : teachersList;
+  const teachersInSelectedClass = useMemo(
+    () => selectedStudentClass && currentStudentSchoolId != null
+      ? getTeachersAssignedToSchoolClass(studentTeachersSource, currentStudentSchoolId, selectedStudentClass.id)
+      : [],
+    [studentTeachersSource, currentStudentSchoolId, selectedStudentClass],
+  );
+  const autoSelectedTeacherIds = teachersInSelectedClass.map((teacher) => teacher.id);
+  useEffect(() => {
+    if (activeTab !== 'students' || !selectedStudentClassId) return;
+    setStudentForm((previous: any) => {
+      const currentIds = previous.teacherIds || [];
+      if (currentIds.length === autoSelectedTeacherIds.length
+        && currentIds.every((id: number, index: number) => id === autoSelectedTeacherIds[index])) {
+        return previous;
+      }
+      return { ...previous, teacherIds: autoSelectedTeacherIds };
+    });
+  }, [activeTab, selectedStudentClassId, autoSelectedTeacherIds.join(',')]);
   const disableStudentSchoolSelection = hasSchoolAdminWorkspace && currentSchoolId != null;
   const selectedStudentParentId = studentForm.parentId ? parseInt(studentForm.parentId, 10) : undefined;
   const [localParents, setLocalParents] = useState<Parent[] | null>(null);
@@ -1251,7 +1295,7 @@ export default function AdminModal(props: any) {
                       required
                       disabled={disableStudentSchoolSelection}
                       value={currentStudentSchoolId ? String(currentStudentSchoolId) : studentForm.schoolId}
-                      onChange={e => setStudentForm({ ...studentForm, schoolId: e.target.value, classId: '', parentId: '' })}
+                      onChange={e => setStudentForm({ ...studentForm, schoolId: e.target.value, classId: '', parentId: '', teacherIds: [] })}
                       className="w-full px-3 py-2 bg-slate-50 border border-slate-200 text-xs sm:text-sm rounded-xl"
                     >
                       <option value="">-- Choisissez l'école --</option>
@@ -1273,10 +1317,10 @@ export default function AdminModal(props: any) {
                       onChange={(e) => {
                         const selectedClassId = e.target.value;
                         const selectedClass = studentClassesSource.find((c: any) => String(c.id) === selectedClassId);
-                        const classTeachers = selectedClass
-                          ? sortTeachersAlphabetically(teachersList.filter((t: any) => (t.classIds || []).includes(selectedClass.id)))
+                        const classTeachers = selectedClass && currentStudentSchoolId != null
+                          ? getTeachersAssignedToSchoolClass(studentTeachersSource, currentStudentSchoolId, selectedClass.id)
                           : [];
-                        const autoSelectedTeacherIds = classTeachers.map((t: any) => t.id);
+                        const nextTeacherIds = classTeachers.map((teacher) => teacher.id);
                         const previousClassId = studentForm.classId;
                         const keepParent = previousClassId && previousClassId === selectedClassId;
 
@@ -1284,7 +1328,7 @@ export default function AdminModal(props: any) {
                           ...studentForm,
                           classId: selectedClassId,
                           schoolId: selectedClass?.schoolId ? String(selectedClass.schoolId) : studentForm.schoolId,
-                          teacherIds: autoSelectedTeacherIds.length > 0 ? autoSelectedTeacherIds : [],
+                          teacherIds: nextTeacherIds,
                           parentId: keepParent ? studentForm.parentId : '',
                         });
                       }}
@@ -1417,8 +1461,14 @@ export default function AdminModal(props: any) {
                   <div>
                     <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Enseignants de la classe (assignés automatiquement)</label>
                     <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                      {teachersInSelectedClass.length === 0 ? (
+                      {userRole === 'super_admin' && currentStudentSchoolId != null && schoolScopedStudentTeachers == null ? (
+                        <p className="text-xs text-slate-500 italic">Chargement des enseignants de l’établissement…</p>
+                      ) : schoolScopedStudentTeachersLoadError && userRole === 'super_admin' ? (
+                        <p className="text-xs text-rose-600 italic">Impossible de charger les enseignants de cet établissement.</p>
+                      ) : !selectedStudentClassId ? (
                         <p className="text-xs text-slate-500 italic">Sélectionnez une classe pour voir les enseignants assignés</p>
+                      ) : teachersInSelectedClass.length === 0 ? (
+                        <p className="text-xs text-slate-500 italic">Aucun enseignant affecté à cette classe dans cet établissement.</p>
                       ) : (
                         <div className="flex flex-wrap gap-2">
                           {teachersInSelectedClass.map((t: any) => (
