@@ -46,6 +46,48 @@ export async function getParentChildStudentIds(
   return Array.from(childIds);
 }
 
+export async function getParentSchoolLinkedStudentIds(
+  userId: number | null | undefined,
+  schoolId: number | null | undefined,
+  executor: Pick<typeof db, 'select'> = db,
+): Promise<number[]> {
+  if (userId == null || schoolId == null) return [];
+
+  const [school] = await executor.select({ id: schools.id })
+    .from(schools)
+    .where(eq(schools.id, schoolId))
+    .limit(1);
+  if (!school) return [];
+
+  const [membership] = await executor.select({ id: userSchools.id })
+    .from(userSchools)
+    .where(and(
+      eq(userSchools.userId, userId),
+      eq(userSchools.schoolId, schoolId),
+      eq(userSchools.role, 'parent'),
+      sql`${userSchools.isActive} IS DISTINCT FROM FALSE`,
+    ));
+  if (!membership) return [];
+
+  const parentRows = await executor.select({ id: parents.id })
+    .from(parents)
+    .where(and(
+      eq(parents.userId, userId),
+      eq(parents.schoolId, schoolId),
+    ));
+  const childIds = new Set<number>();
+
+  for (const parent of parentRows) {
+    const linkedStudents = await executor.select({ id: students.id })
+      .from(students)
+      .where(eq(students.parentId, parent.id));
+
+    for (const student of linkedStudents) childIds.add(student.id);
+  }
+
+  return Array.from(childIds);
+}
+
 export async function getParentLinkedStudentIds(
   userId: number | null | undefined,
 ): Promise<number[]> {

@@ -2619,7 +2619,7 @@ export const registerBulletinGenerateRoute = (
       });
     } catch (err: any) {
       if (autoIssuance) {
-        logAutomaticGenerationError(automaticGenerationStep, err);
+        logAutomaticGenerationError(automaticGenerationStep, err, null, null);
         return res.status(automaticErrorStatus(err)).json(automaticErrorBody(err));
       }
       if (err instanceof SchoolSuspendedError) {
@@ -2898,7 +2898,7 @@ export const registerBulletinGenerateRoute = (
       });
     } catch (err: any) {
       if (automaticIssuanceEnabled()) {
-        logAutomaticGenerationError(automaticGenerationStep, err);
+        logAutomaticGenerationError(automaticGenerationStep, err, null, null);
         return res.status(automaticErrorStatus(err)).json(automaticErrorBody(err));
       }
       if (err instanceof SchoolSuspendedError) {

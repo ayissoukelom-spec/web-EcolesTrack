@@ -1038,7 +1038,7 @@ export default function SimulatorHeader({
                   </div>
                   <div>
                     <label className="block text-xs">
-                      <RequiredLabel label="Année scolaire" required />
+                      <RequiredLabel label="Année scolaire (facultative)" />
                     </label>
                     <select className="w-full p-2 border rounded" value={createAcademicYearId} onChange={(e) => setCreateAcademicYearId(e.target.value)}>
                       <option value="">-- Choisir une année --</option>
@@ -1387,10 +1387,6 @@ export default function SimulatorHeader({
                     setCreateError('Une école est requise pour un Admin École');
                     return;
                   }
-                  if (createRole === 'school_admin' && !createAcademicYearId) {
-                    setCreateError('Une année scolaire est requise pour un Admin École');
-                    return;
-                  }
                   if (createRole === 'school_accountant' && (
                     currentRole === 'school_admin' ? activeSchoolId == null : !createSchoolId
                   )) {
@@ -1497,7 +1493,9 @@ export default function SimulatorHeader({
                   };
                   if (createRole === 'school_admin') {
                     payload.schoolId = parseInt(createSchoolId);
-                    payload.academicYearId = parseInt(createAcademicYearId);
+                    if (createAcademicYearId) {
+                      payload.academicYearId = parseInt(createAcademicYearId, 10);
+                    }
                   } else if (createRole === 'school_accountant') {
                     payload.schoolId = currentRole === 'school_admin'
                       ? activeSchoolId

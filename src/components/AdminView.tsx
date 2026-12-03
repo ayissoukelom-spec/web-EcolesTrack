@@ -466,7 +466,7 @@ interface AdminViewProps {
   importResult?: any | null;
   onClearImportResult?: () => void;
   onCreateUser?: (data: { uid?: string; email: string; name: string; role: string; schoolId?: number; academicYearId?: number; phone?: string; specialization?: string | string[]; subjectIds?: number[]; gender?: string; password?: string; classIds?: number[]; teachingAssignments?: Array<{ classId: number; subjectId: number }> }) => Promise<any>;
-  onUpdateUser?: (id: number, data: { email: string; name: string; role: string; schoolId?: number; academicYearId?: number; phone?: string; specialization?: string | string[]; subjectIds?: number[]; gender?: string; address?: string; studentId?: number; classIds?: number[]; classSelectionScopeIds?: number[]; teachingAssignments?: Array<{ classId: number; subjectId: number }>; teachingAssignmentScope?: Array<{ classId: number; subjectId: number }> }) => Promise<any>;
+  onUpdateUser?: (id: number, data: { email: string; name?: string; lastName?: string; firstNames?: string; role?: string; schoolId?: number; academicYearId?: number; profileScope?: { role: 'teacher' | 'parent' | 'school_admin'; schoolId: number }; phone?: string; specialization?: string | string[]; subjectIds?: number[]; gender?: string; address?: string; studentId?: number; classIds?: number[]; classSelectionScopeIds?: number[]; teachingAssignments?: Array<{ classId: number; subjectId: number }>; teachingAssignmentScope?: Array<{ classId: number; subjectId: number }> }) => Promise<any>;
   onUpdateTeacherProfile?: (teacherProfileId: number, data: TeacherProfileUpdatePayload) => Promise<any>;
   onSetPassword?: (userId: number) => Promise<{ temporaryPassword?: string }>;
   onDeleteUser?: (id: number) => Promise<void>;
@@ -1434,7 +1434,9 @@ export default function AdminView({
 
   const accountsForDisplay = userRole === 'super_admin'
     ? [...usersList.filter((user) => !user.isDeleted), ...disabledUsersList]
-    : usersList.filter((user) => !user.isDeleted);
+    : (accountStatusFilter === 'disabled'
+      ? disabledUsersList
+      : usersList.filter((user) => !user.isDeleted));
   const latestDeactivationByUserId = new Map<number, AuditEventDeactivationSummary>();
   auditEvents.forEach((event) => {
     if (!['delete', 'deactivate'].includes(event.action)
@@ -1462,23 +1464,31 @@ export default function AdminView({
     if (userRole === 'super_admin' && (u.isDeleted === true) !== (accountStatusFilter === 'disabled')) {
       return false;
     }
-    if (userRole === 'school_admin' && (
-      u.role === 'super_admin'
-      || hasLocalFunction(u, 'school_admin')
-      || hasLocalFunction(u, 'school_accountant')
-    )) {
+    if (u.role === 'super_admin') {
       return false;
+    }
+    if (userRole === 'school_admin' && currentSchoolId != null) {
+      if (!accountBelongsToSchool(u, currentSchoolId)) {
+        return false;
+      }
+      if (u.functions && u.functions.length > 0
+        && !u.functions.some((membership) => membership.schoolId === currentSchoolId)) {
+        return false;
+      }
     }
     if (userRole === 'super_admin' && superAdminSchoolFilterId && !accountBelongsToSchool(u, superAdminSchoolFilterId)) {
       return false;
     }
     if (accountRoleFilter) {
       if (accountRoleFilter === 'super_admin') {
-        if (u.role !== 'super_admin') return false;
-      } else if (isLocalFunctionRole(accountRoleFilter) && !hasLocalFunction(u, accountRoleFilter)) {
-        return false;
-      } else if (!isLocalFunctionRole(accountRoleFilter)) {
-        return false;
+        if (String(u.role) !== 'super_admin') return false;
+      } else if (accountRoleFilter !== 'super_admin'
+        && (accountRoleFilter === 'school_admin'
+        || accountRoleFilter === 'school_accountant'
+        || accountRoleFilter === 'teacher'
+        || accountRoleFilter === 'parent'
+        || accountRoleFilter === 'surveillant')) {
+        if (!hasLocalFunction(u, accountRoleFilter, currentSchoolId)) return false;
       }
     }
     if (!matchesCreationDateFilter(u.createdAt, accountCreationDateFilter)) {
@@ -1493,6 +1503,8 @@ export default function AdminView({
 
   const selectedStudentSchoolId = studentForm.schoolId ? parseInt(studentForm.schoolId) : undefined;
   const defaultAcademicYearId = yearsList.find((y) => y.isActive)?.id || yearsList[0]?.id;
+  const globallyActiveYears = yearsList.filter((year) => year.isActive && year.schoolId == null);
+  const defaultStudentAcademicYearId = globallyActiveYears.length === 1 ? globallyActiveYears[0].id : undefined;
   const getYearsForSchool = (schoolId?: string | number | undefined) => {
     const sid = schoolId !== undefined && schoolId !== '' ? Number(schoolId) : (hasSchoolAdminWorkspace ? currentSchoolId : undefined);
     return yearsList.filter((y) => y.schoolId == null || (sid !== undefined && sid !== null && y.schoolId === sid));
@@ -2115,6 +2127,13 @@ export default function AdminView({
         setStudentError('Un compte Admin École doit être sélectionné pour chaque élève.');
         return;
       }
+      const selectedClass = studentForm.classId
+        ? classesList.find((classRecord) => String(classRecord.id) === studentForm.classId)
+        : undefined;
+      if (!selectedClass) {
+        setStudentError('Veuillez sélectionner une classe.');
+        return;
+      }
       if (!studentForm.gender || !studentForm.gender.trim()) {
         setStudentError('Veuillez sélectionner le sexe de l’élève avant de l’enregistrer.');
         return;
@@ -2130,9 +2149,9 @@ export default function AdminView({
           lastName: studentForm.lastName,
           birthDate: studentForm.birthDate,
           schoolId: targetSchoolId,
-          classId: parseInt(studentForm.classId) || classesList[0]?.id,
+          classId: selectedClass.id,
           parentId: resolvedParentId,
-          academicYearId: parseInt(studentForm.academicYearId) || yearsList[0]?.id,
+          academicYearId: selectedClass.academicYearId,
           teacherIds: resolvedTeacherIds,
           schoolAdminId: selectedSchoolAdminId,
           gender: studentForm.gender,
@@ -2562,11 +2581,29 @@ export default function AdminView({
   const [teacherProfileToEdit, setTeacherProfileToEdit] = useState<Teacher | null>(null);
   const isTeacherProfileEdit = teacherProfileToEdit !== null;
   const hasProtectedTeacherAccount = Boolean(userToEdit && (
+    isTeacherProfileEdit
+    && (
     ['super_admin', 'school_admin', 'school_accountant'].includes(userToEdit.role)
-    || userToEdit.functions?.some((userFunction) => (
-      userFunction.role === 'school_admin' || userFunction.role === 'school_accountant'
-    ))
+      || userToEdit.functions?.some((userFunction) => (
+        userFunction.role === 'school_admin' || userFunction.role === 'school_accountant'
+      ))
+    )
   ));
+  const schoolAdminIdentityProtected = Boolean(
+    userRole === 'school_admin'
+    && userToEdit
+    && (
+      userToEdit.isDeleted
+      || userToEdit.role === 'super_admin'
+      || userToEdit.role === 'school_admin'
+      || userToEdit.functions?.some((userFunction) => (
+        userFunction.role === 'school_admin'
+        && (currentSchoolId == null || userFunction.schoolId !== currentSchoolId)
+      ))
+      || (userToEdit.functions?.length ?? 0) > 1
+      && !userToEdit.functions?.every((userFunction) => userFunction.schoolId === currentSchoolId)
+    )
+  );
   const [manageMultiSchoolOpen, setManageMultiSchoolOpen] = useState(false);
   const [multiSchoolTargetUser, setMultiSchoolTargetUser] = useState<User | null>(null);
   const [multiSchoolSelectedSchoolId, setMultiSchoolSelectedSchoolId] = useState<number | ''>('');
@@ -2994,8 +3031,15 @@ export default function AdminView({
                   // Pre-fill default selectors in forms
                   if (schoolsList.length > 0) {
                     setYearForm({ ...yearForm, schoolId: String(schoolsList[0].id) });
-                    // Only preselect the academic year by default. Do not auto-select school/class/parent.
-                    setStudentForm((prev) => ({ ...prev, academicYearId: String(yearsList[0]?.id || '') }));
+                    setStudentForm((prev) => {
+                      const selectedClass = classesList.find((classRecord) => String(classRecord.id) === prev.classId);
+                      return {
+                        ...prev,
+                        academicYearId: selectedClass
+                          ? String(selectedClass.academicYearId)
+                          : String(defaultStudentAcademicYearId ?? ''),
+                      };
+                    });
                   }
                   setStudentError(null);
                   setIsModalOpen(true);
@@ -3139,7 +3183,7 @@ export default function AdminView({
                           <option value="F">Féminin</option>
                         </select>
                       </label>
-                      {userRole === 'super_admin' && (
+                      {(userRole === 'super_admin' || userRole === 'school_admin') && (
                         <label className="text-xs font-semibold text-slate-600">
                           Fuseau horaire
                           <input
@@ -3756,7 +3800,7 @@ export default function AdminView({
             <div className="w-full max-h-[90vh] overflow-auto">
               <h3 className="font-bold mb-3">{isTeacherProfileEdit ? 'Modifier le profil enseignant' : 'Modifier le compte'}</h3>
               <div className="space-y-3 text-sm">
-                <input className="w-full p-2 border rounded" placeholder="Email" value={userForm.email || teacherProfileToEdit?.email || ''} disabled={hasProtectedTeacherAccount} onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} />
+                <input className="w-full p-2 border rounded" placeholder="Email" value={userForm.email || teacherProfileToEdit?.email || ''} disabled={hasProtectedTeacherAccount || schoolAdminIdentityProtected} onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} />
                 {(isTeacherProfileEdit || userToEdit.role === 'teacher')
                   && (userToEdit.role === 'teacher' || Boolean(userForm.lastName?.trim() && userForm.firstNames?.trim())) ? (
                   <>
@@ -3764,36 +3808,67 @@ export default function AdminView({
                       className="w-full p-2 border rounded"
                       placeholder="Nom de famille"
                       value={userForm.lastName ?? ''}
-                      disabled={hasProtectedTeacherAccount}
+                      disabled={hasProtectedTeacherAccount || schoolAdminIdentityProtected}
                       onChange={(e) => setUserForm({ ...userForm, lastName: e.target.value })}
                     />
                     <input
                       className="w-full p-2 border rounded"
                       placeholder="Prénoms"
                       value={userForm.firstNames ?? ''}
-                      disabled={hasProtectedTeacherAccount}
+                      disabled={hasProtectedTeacherAccount || schoolAdminIdentityProtected}
                       onChange={(e) => setUserForm({ ...userForm, firstNames: e.target.value })}
                     />
                   </>
                 ) : (
-                  <input className="w-full p-2 border rounded" placeholder={isTeacherProfileEdit ? 'Nom complet' : 'M. Koffi'} value={userForm.name || teacherProfileToEdit?.name || ''} disabled={hasProtectedTeacherAccount} onChange={(e) => setUserForm({ ...userForm, name: e.target.value })} />
+                  <input className="w-full p-2 border rounded" placeholder={isTeacherProfileEdit ? 'Nom complet' : 'M. Koffi'} value={userForm.name || teacherProfileToEdit?.name || ''} disabled={hasProtectedTeacherAccount || schoolAdminIdentityProtected} onChange={(e) => setUserForm({ ...userForm, name: e.target.value })} />
                 )}
-                {isTeacherProfileEdit || userToEdit.role === 'teacher' ? (
+                {isTeacherProfileEdit ? (
                   <div className="w-full p-2 border rounded bg-slate-50 text-slate-700">Enseignant</div>
                 ) : (
-                  <select className="w-full p-2 border rounded" value={userForm.role} onChange={(e) => setUserForm({ ...userForm, role: e.target.value })}>
-                    {userRole === 'super_admin' && (
-                      <>
-                        <option value="super_admin">Super Admin</option>
-                        <option value="school_admin">Admin École</option>
-                        {userToEdit.role === 'school_accountant' && (
-                          <option value="school_accountant">Secrétaire comptable</option>
-                        )}
-                      </>
-                    )}
-                    <option value="teacher">Enseignant</option>
-                    <option value="parent">Parent</option>
-                  </select>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-500 uppercase">Fonctions locales</label>
+                    <div className="flex flex-wrap gap-2" aria-label="Fonctions locales du compte">
+                      {Array.from(new Map(
+                        (userToEdit.functions ?? []).filter((membership) =>
+                          membership.schoolId === (currentSchoolId ?? userToEdit.schoolId)
+                        ).map((membership) => [membership.role, membership.role]),
+                      ).values()).map((role) => (
+                        <span
+                          key={role}
+                          className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-sm text-slate-700"
+                        >
+                          {role === 'school_admin'
+                            ? 'Admin École'
+                            : role === 'school_accountant'
+                              ? 'Secrétaire comptable'
+                              : role === 'teacher'
+                                ? 'Enseignant'
+                                : role === 'parent'
+                                  ? 'Parent'
+                                  : role === 'surveillant'
+                                    ? 'Surveillant'
+                                    : role}
+                        </span>
+                      ))}
+                      {(userToEdit.functions ?? []).filter((membership) =>
+                        membership.schoolId === (currentSchoolId ?? userToEdit.schoolId)
+                      ).length === 0 && (
+                        <span className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-sm text-slate-700">
+                          {userToEdit.role === 'school_accountant'
+                            ? 'Secrétaire comptable'
+                            : userToEdit.role === 'school_admin'
+                              ? 'Admin École'
+                              : userToEdit.role === 'teacher'
+                                ? 'Enseignant'
+                                : userToEdit.role === 'parent'
+                                  ? 'Parent'
+                                  : userToEdit.role === 'surveillant'
+                                    ? 'Surveillant'
+                                    : 'Aucune fonction locale'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 )}
                 {isTeacherProfileEdit ? (
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">
@@ -3897,7 +3972,7 @@ export default function AdminView({
                 )}
                 {userForm.role === 'school_admin' && (
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-bold text-slate-500 uppercase mb-2">Année scolaire</label>
+                    <label className="block text-xs font-bold text-slate-500 uppercase mb-2">Année scolaire (facultative)</label>
                     <select
                       className="w-full p-2 border rounded"
                       value={userForm.academicYearId}
@@ -3946,6 +4021,7 @@ export default function AdminView({
                       className="flex-1 p-2 border-0 outline-none"
                       type="tel"
                       value={userForm.phone}
+                      disabled={schoolAdminIdentityProtected}
                       onChange={(e) => setUserForm({ ...userForm, phone: e.target.value.replace(/\D/g, '').slice(0, 8) })}
                       placeholder="90000000"
                       maxLength={8}
@@ -4043,7 +4119,7 @@ export default function AdminView({
                       }
                       setEditUserError(null);
                       const email = String(userForm.email ?? '').trim();
-                      const isTeacher = isTeacherProfileEdit || userToEdit.role === 'teacher';
+                      const isTeacher = isTeacherProfileEdit || userForm.role === 'teacher';
                       const updatesTeacherAccount = isTeacherProfileEdit && !hasProtectedTeacherAccount;
                       if (isTeacher && (editTeacherClassesLoading || editTeacherClasses == null || editTeacherClassesError)) {
                         setEditUserError('Attendez le chargement réussi des classes autorisées avant d’enregistrer.');
@@ -4095,9 +4171,10 @@ export default function AdminView({
                         setEditUserError('Le numéro de téléphone doit contenir exactement 8 chiffres');
                         return;
                       }
-                      const updatedRole = isTeacherProfileEdit
-                        ? userToEdit.role
-                        : userToEdit.role === 'teacher' ? 'teacher' : userForm.role;
+                      const updatedRole = isTeacherProfileEdit ? 'teacher' : userForm.role;
+                      const profileRole = updatedRole === 'teacher' || updatedRole === 'parent' || updatedRole === 'school_admin'
+                        ? updatedRole
+                        : null;
                       const teachingAssignments = getCompleteTeachingAssignments(userForm.teachingAssignments);
                       if (isTeacher && hasIncompleteTeachingAssignments(userForm.teachingAssignments)) {
                         setEditUserError('Complétez ou supprimez chaque ligne d’affectation classe–matière.');
@@ -4127,23 +4204,32 @@ export default function AdminView({
                           },
                         });
                       } else {
+                        const profileSchoolId = Number(userForm.schoolId);
+                        if (profileRole
+                          && (!Number.isSafeInteger(profileSchoolId) || profileSchoolId <= 0)) {
+                          setEditUserError('Sélectionnez un établissement valide pour ce profil.');
+                          return;
+                        }
                         await onUpdateUser!(userToEdit.id, {
                           email,
                           name,
+                          ...(profileRole
+                            ? { profileScope: { role: profileRole, schoolId: profileSchoolId } }
+                            : {}),
                           ...(isTeacher ? { lastName, firstNames } : {}),
-                          role: updatedRole,
-                          schoolId: userForm.schoolId ? parseInt(userForm.schoolId) : undefined,
-                          academicYearId: updatedRole === 'school_admin' && userForm.academicYearId ? parseInt(userForm.academicYearId) : undefined,
                           phone: userForm.phone ? (updatedRole === 'parent'
                             ? `${userParentPhonePrefix} ${rawPhoneDigits}`
                             : `+228${normalizedPhoneDigits}`) : undefined,
-                          specialization: userForm.specialization,
+                          specialization: updatedRole === 'teacher' ? userForm.specialization : undefined,
                           subjectIds: updatedRole === 'teacher'
                             && (userForm.specializationSubjectIdsTouched || (userForm.specializationSubjectIds?.length ?? 0) > 0)
                             ? userForm.specializationSubjectIds
                             : undefined,
                           address: updatedRole === 'parent' ? String(userForm.address || '').trim() : undefined,
                           studentId: updatedRole === 'parent' && userForm.studentId ? parseInt(userForm.studentId) : undefined,
+                          ...(updatedRole === 'school_admin' && userForm.academicYearId
+                            ? { academicYearId: parseInt(userForm.academicYearId, 10) }
+                            : {}),
                           classIds: updatedRole === 'teacher'
                             ? userForm.assignedClassIds.filter((classId) => selectableTeacherClassIds.has(classId))
                             : undefined,
@@ -4986,9 +5072,7 @@ export default function AdminView({
                       </select>
                     </div>
                     <div>
-                      <label className="block text-xs font-bold text-slate-500 uppercase mb-2">
-                        <RequiredLabel label="Année scolaire" required />
-                      </label>
+                      <label className="block text-xs font-bold text-slate-500 uppercase mb-2">Année scolaire (facultative)</label>
                       <select
                         className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-lg text-sm focus:outline-indigo-500"
                         value={newUserForm.academicYearId}
@@ -5124,10 +5208,6 @@ export default function AdminView({
                         setCreateUserError('Un établissement est requis pour cette fonction');
                         return;
                       }
-                      if (newUserForm.role === 'school_admin' && !newUserForm.academicYearId) {
-                        setCreateUserError('Une année scolaire est requise pour un Admin École');
-                        return;
-                      }
                       if (newUserForm.role === 'parent' && userRole !== 'school_admin' && !newUserForm.schoolId) {
                         setCreateUserError('Une école est requise pour un parent');
                         return;
@@ -5173,7 +5253,9 @@ export default function AdminView({
                           name: newUserForm.name.trim(),
                           role: newUserForm.role,
                           schoolId: resolvedSchoolId,
-                          academicYearId: newUserForm.role === 'school_admin' ? parseInt(newUserForm.academicYearId) : undefined,
+                          academicYearId: newUserForm.role === 'school_admin' && newUserForm.academicYearId
+                            ? parseInt(newUserForm.academicYearId, 10)
+                            : undefined,
                           phone: phoneValue,
                           specialization: resolvedSpecialization,
                           subjectIds: resolvedSubjectIds,
@@ -6792,7 +6874,7 @@ export default function AdminView({
                         schoolId: String(currentSchoolId || schoolsList[0]?.id || ''),
                         classId: '',
                         parentId: '',
-                        academicYearId: String(yearsList.length === 1 ? yearsList[0]?.id : (defaultAcademicYearId || '')),
+                        academicYearId: String(defaultStudentAcademicYearId ?? ''),
                         teacherIds: [],
                         schoolAdminId: userRole === 'school_admin' ? String(currentUserId || '') : '',
                         gender: '',
@@ -6998,7 +7080,7 @@ export default function AdminView({
                               email: user.email ?? '',
                               name: user.name,
                               role: 'parent',
-                              schoolId: user.schoolId ? String(user.schoolId) : String(pt.schoolId || ''),
+                              schoolId: String(pt.schoolId),
                               schoolSearch: '',
                               academicYearId: '',
                               phone: parentPhoneParts.phone,
@@ -7087,14 +7169,13 @@ export default function AdminView({
                   >
                     <option value="">Tous les rôles</option>
                     {userRole === 'super_admin' && (
-                      <>
-                        <option value="super_admin">Super Admin</option>
-                        <option value="school_admin">Admin École</option>
-                        <option value="school_accountant">Secrétaire comptable</option>
-                      </>
+                      <option value="super_admin">Super Admin</option>
                     )}
+                    <option value="school_admin">Admin École</option>
+                    <option value="school_accountant">Secrétaire comptable</option>
                     <option value="teacher">Enseignant</option>
                     <option value="parent">Parent</option>
+                    <option value="surveillant">Surveillant</option>
                   </select>
                 </div>
                 <div className="flex flex-col sm:flex-row sm:items-center gap-3">
@@ -7185,8 +7266,9 @@ export default function AdminView({
                             const teachingAssignments = (teacherProfile?.teachingAssignments ?? [])
                               .filter((assignment) => assignment.isActive)
                               .map((assignment) => ({ classId: assignment.classId, subjectId: assignment.subjectId }));
+                            const parentProfile = user.role === 'parent' ? getParentProfileForUser(user.id) : undefined;
                             const rawPhone = user.role === 'parent'
-                              ? getParentProfileForUser(user.id)?.phone ?? (user as any).phone
+                              ? parentProfile?.phone ?? (user as any).phone
                               : (user as any).phone;
                             const parentPhoneParts = user.role === 'parent'
                               ? splitStoredParentPhone(rawPhone)
@@ -7202,7 +7284,9 @@ export default function AdminView({
                               role: user.role,
                               schoolId: user.role === 'teacher' && teacherProfile
                                 ? String(teacherProfile.schoolId)
-                                : user.schoolId ? String(user.schoolId) : '',
+                                : user.role === 'parent' && parentProfile
+                                  ? String(parentProfile.schoolId)
+                                  : user.schoolId ? String(user.schoolId) : '',
                               schoolSearch: '',
                               academicYearId: (user as any).academicYearId ? String((user as any).academicYearId) : '',
                               phone: parentPhoneParts.phone,
@@ -7212,8 +7296,8 @@ export default function AdminView({
                               specializationSubjectIds,
                               specializationSubjectIdsTouched: false,
                               gender: (user as any).gender || '',
-                              address: '',
-                              studentId: '',
+                              address: parentProfile?.address ?? '',
+                              studentId: parentProfile?.studentId ? String(parentProfile.studentId) : '',
                               assignedClassIds,
                               teachingAssignments,
                               teachingAssignmentScope: teachingAssignments,
@@ -7534,6 +7618,7 @@ export default function AdminView({
         availableSchoolAdmins={availableSchoolAdmins}
         sortedClasses={sortedClasses}
         defaultAcademicYearId={defaultAcademicYearId}
+        defaultStudentAcademicYearId={defaultStudentAcademicYearId}
         handleSaveNewParent={handleSaveNewParent}
         handleSaveNewTeacher={handleSaveNewTeacher}
         userRole={userRole}

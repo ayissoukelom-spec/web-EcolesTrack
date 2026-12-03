@@ -40,7 +40,7 @@ function makeSession(sessionId = 'device-session-a'): AccessLifecycleSession {
 
 function makeLocalContext(
   schoolId = membership.schoolId,
-  role: 'parent' | 'teacher' | 'school_admin' | 'surveillant' = membership.role,
+  role: 'parent' | 'teacher' | 'school_admin' | 'surveillant' = 'teacher',
   membershipId = membership.membershipId,
   userId: number = identity.userId,
 ): VerifiedLocalAccessContext {

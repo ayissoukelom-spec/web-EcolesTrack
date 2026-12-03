@@ -57,6 +57,10 @@ interface NotesViewProps {
   onGroupedEvaluationPublication?: () => void | Promise<void>;
 }
 
+const getEvaluationSubjectValue = (evaluation: Evaluation) => evaluation.subjectId != null
+  ? `id:${evaluation.subjectId}`
+  : `name:${String(evaluation.subject || '').trim().toLocaleLowerCase('fr-FR')}`;
+
 export default function NotesView({
   evaluationsList: allEvaluationsList,
   gradesList: allGradesList,
@@ -114,6 +118,7 @@ export default function NotesView({
 
   const isTeacherEvaluationVisible = (evaluation: Evaluation) => {
     if (userRole !== 'teacher') return true;
+    if (currentSchoolId == null || evaluation.schoolId !== currentSchoolId) return false;
     const evaluationClass = classesList.find((klass) => Number(klass.id) === Number(evaluation.classId));
     if (!evaluationClass || !isClassVisibleToSchool(evaluationClass, currentSchoolId)) return false;
     return evaluation.subjectId != null && activeTeacherAssignments.some((assignment) =>
@@ -130,9 +135,10 @@ export default function NotesView({
   const [selectedEvaluationType, setSelectedEvaluationType] = useState('');
   const [selectedEvaluationSubject, setSelectedEvaluationSubject] = useState('');
   const selectedClassIdNumber = selectedClassId ? Number(selectedClassId) : null;
-  const selectedEvalIdNumber = selectedEvalId ? Number(selectedEvalId) : null;
   const [isNewEvalFormOpen, setIsNewEvalFormOpen] = useState(false);
   const [gradeInputValues, setGradeInputValues] = useState<{ [studentId: number]: { score: string; remarks: string } }>({});
+  const teacherGradeDrafts = useRef(new Map<string, Record<number, { score: string; remarks: string }>>());
+  const suppressTeacherAutoSelection = useRef(false);
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [gradeValidationErrors, setGradeValidationErrors] = useState<Record<number, string>>({});
   const [isSavingAllGrades, setIsSavingAllGrades] = useState(false);
@@ -187,16 +193,46 @@ export default function NotesView({
     ))
     : approvedSubjectsList.map((subject) => ({ id: subject.id, name: String(subject.name || '').trim() }));
 
-  const currentEvaluation = approvedEvaluations.find((ev) => String(ev.id) === selectedEvalId) || null;
-
   const isGradeModified = (grade: Grade) => {
     return grade.isModified ?? ((grade.editCount ?? 0) > 0);
+  };
+
+  const teacherGradeDraftKey = (evaluationId: string) => `${currentSchoolId ?? 'none'}:${evaluationId}`;
+
+  const updateGradeInputValue = (
+    studentId: number,
+    value: { score: string; remarks: string },
+  ) => {
+    const nextValues = { ...gradeInputValues, [studentId]: value };
+    setGradeInputValues(nextValues);
+    if (userRole === 'teacher' && selectedEvalId) {
+      teacherGradeDrafts.current.set(teacherGradeDraftKey(selectedEvalId), nextValues);
+    }
+  };
+
+  const clearTeacherGradeDraft = (evaluationId: string, studentId: number) => {
+    if (userRole !== 'teacher') return;
+    const key = teacherGradeDraftKey(evaluationId);
+    const draft = teacherGradeDrafts.current.get(key);
+    if (!draft || !(studentId in draft)) return;
+    const remaining = { ...draft };
+    delete remaining[studentId];
+    if (Object.keys(remaining).length === 0) teacherGradeDrafts.current.delete(key);
+    else teacherGradeDrafts.current.set(key, remaining);
   };
 
   const populateGradeInputsForEvaluation = (evaluationId: string | null) => {
     if (!evaluationId) {
       setGradeInputValues({});
       return;
+    }
+
+    if (userRole === 'teacher') {
+      const draft = teacherGradeDrafts.current.get(teacherGradeDraftKey(evaluationId));
+      if (draft) {
+        setGradeInputValues({ ...draft });
+        return;
+      }
     }
 
     const matchedGrades = gradesList.filter((g) => String(g.evaluationId) === evaluationId);
@@ -264,12 +300,13 @@ export default function NotesView({
   const handleReturnToEvaluationForm = () => setPendingEvaluation(null);
 
   const handleSaveStudentGrade = async (studentId: number) => {
-    if (!selectedEvalId) return;
+    const evaluationId = activeSelectedEvalId;
+    if (!evaluationId) return;
     const input = gradeInputValues[studentId];
     if (!input || input.score === undefined) return;
 
     const existingGrade = gradesList.find(
-      (g) => String(g.evaluationId) === selectedEvalId && g.studentId === studentId
+      (g) => String(g.evaluationId) === evaluationId && g.studentId === studentId
     );
 
     if (existingGrade) {
@@ -291,11 +328,12 @@ export default function NotesView({
           try {
             await onUpdateGrade({
               gradeId: existingGrade.id,
-              evaluationId: parseInt(selectedEvalId),
+              evaluationId: parseInt(evaluationId),
               studentId,
               score: input.score,
               remarks: input.remarks || '',
             });
+            clearTeacherGradeDraft(evaluationId, studentId);
             setSaveStatus('Note mise à jour.');
           } catch (err: any) {
             setSaveStatus(err?.message || 'Erreur lors de la mise à jour de la note');
@@ -307,11 +345,12 @@ export default function NotesView({
 
         try {
           await onAddGrade({
-            evaluationId: parseInt(selectedEvalId),
+            evaluationId: parseInt(evaluationId),
             studentId,
             score: input.score,
             remarks: input.remarks || '',
           });
+          clearTeacherGradeDraft(evaluationId, studentId);
           setSaveStatus('Note mise à jour.');
         } catch (err: any) {
           setSaveStatus(err?.message || 'Erreur lors de la mise à jour de la note');
@@ -331,11 +370,12 @@ export default function NotesView({
 
     try {
       await onAddGrade({
-        evaluationId: parseInt(selectedEvalId),
+        evaluationId: parseInt(evaluationId),
         studentId,
         score: input.score,
         remarks: input.remarks || '',
       });
+      clearTeacherGradeDraft(evaluationId, studentId);
       setSaveStatus(`Note sauvegardée pour l’élève !`);
     } catch (err: any) {
       setSaveStatus(err?.message || 'Erreur lors de l’enregistrement de la note');
@@ -351,7 +391,8 @@ export default function NotesView({
   };
 
   const handleSaveAllGrades = async () => {
-    if (!selectedEvalId || isSavingAllGradesRef.current) return;
+    const evaluationId = activeSelectedEvalId;
+    if (!evaluationId || isSavingAllGradesRef.current) return;
 
     const saveableGrades: Array<{
       gradeId?: number;
@@ -365,7 +406,7 @@ export default function NotesView({
 
     for (const student of currentClassStudents) {
       const existingGrade = gradesList.find(
-        (g) => String(g.evaluationId) === selectedEvalId && g.studentId === student.id
+        (g) => String(g.evaluationId) === evaluationId && g.studentId === student.id
       );
       const input = gradeInputValues[student.id];
       if (!input || input.score === undefined || input.score === '') continue;
@@ -383,14 +424,14 @@ export default function NotesView({
       saveableGrades.push(existingGrade
         ? {
             gradeId: existingGrade.id,
-            evaluationId: parseInt(selectedEvalId),
+            evaluationId: parseInt(evaluationId),
             studentId: student.id,
             score: input.score,
             remarks: input.remarks || '',
             isUpdate: true,
           }
         : {
-            evaluationId: parseInt(selectedEvalId),
+            evaluationId: parseInt(evaluationId),
             studentId: student.id,
             score: input.score,
             remarks: input.remarks || '',
@@ -416,21 +457,22 @@ export default function NotesView({
     try {
       await Promise.all(saveableGrades.map(async (grade) => {
         if (grade.isUpdate && grade.gradeId != null && onUpdateGrade) {
-          return onUpdateGrade({
+          await onUpdateGrade({
             gradeId: grade.gradeId,
             evaluationId: grade.evaluationId,
             studentId: grade.studentId,
             score: grade.score,
             remarks: grade.remarks,
           });
+        } else {
+          await onAddGrade({
+            evaluationId: grade.evaluationId,
+            studentId: grade.studentId,
+            score: grade.score,
+            remarks: grade.remarks,
+          });
         }
-
-        return onAddGrade({
-          evaluationId: grade.evaluationId,
-          studentId: grade.studentId,
-          score: grade.score,
-          remarks: grade.remarks,
-        });
+        clearTeacherGradeDraft(String(grade.evaluationId), grade.studentId);
       }));
       setSaveStatus(`Toutes les notes ont été enregistrées.`);
     } catch (err: any) {
@@ -457,17 +499,6 @@ export default function NotesView({
 
   const getEligibleStudentsWithHistoryForEvaluation = (evaluation: Evaluation | null): Student[] =>
     getEligibleStudentsWithHistoryForEvaluationUtil(evaluation, currentClassStudents, gradesList);
-
-  const scoreScaleSuffix = currentEvaluation?.maxScore != null ? `/${currentEvaluation.maxScore}` : '/20';
-  const gradeMaximumScore = currentEvaluation?.maxScore ?? 20;
-  const classAverageScaleSuffix = currentEvaluation?.maxScore != null ? `/${currentEvaluation.maxScore}` : '/20';
-  const eligibleStudentsForSelectedEval = getEligibleStudentsForEvaluationWithGradesUtil(currentEvaluation, currentClassStudents, gradesList);
-  const selectedEvalGrades = gradesList.filter((g) => String(g.evaluationId) === selectedEvalId);
-  const ineligibleStudentsForSelectedEval = currentClassStudents.filter(
-    (st) => !eligibleStudentsForSelectedEval.includes(st) && !selectedEvalGrades.some((g) => g.studentId === st.id)
-  );
-
-  const displayStudentsForSelectedEval = eligibleStudentsForSelectedEval;
 
   const isEvaluationFullyGraded = (ev: Evaluation) =>
     isEvaluationFullyGradedUtil(ev, studentsList, gradesList);
@@ -512,29 +543,56 @@ export default function NotesView({
 
   const evaluationSubjectOptions = useMemo(() => {
     const options = new Map<string, string>();
-    for (const evaluation of selectableEvaluations) {
-      const label = String(evaluation.subject || '').trim();
-      if (!label) continue;
-      const value = evaluation.subjectId != null
-        ? `id:${evaluation.subjectId}`
-        : `name:${label.toLocaleLowerCase('fr-FR')}`;
-      if (!options.has(value)) options.set(value, label);
+    if (userRole === 'teacher' && selectedClassIdNumber != null) {
+      const assignedSubjectIds = new Set(activeTeacherAssignments
+        .filter((assignment) => Number(assignment.classId) === selectedClassIdNumber)
+        .map((assignment) => Number(assignment.subjectId)));
+      for (const subjectId of assignedSubjectIds) {
+        const label = approvedSubjectsList.find((subject) => Number(subject.id) === subjectId)?.name
+          || selectableEvaluations.find((evaluation) => Number(evaluation.subjectId) === subjectId)?.subject;
+        if (label?.trim()) options.set(`id:${subjectId}`, label.trim());
+      }
+    } else {
+      for (const evaluation of selectableEvaluations) {
+        const label = String(evaluation.subject || '').trim();
+        if (!label) continue;
+        const value = evaluation.subjectId != null
+          ? `id:${evaluation.subjectId}`
+          : `name:${label.toLocaleLowerCase('fr-FR')}`;
+        if (!options.has(value)) options.set(value, label);
+      }
     }
     return [...options.entries()]
       .map(([value, label]) => ({ value, label }))
       .sort((left, right) => left.label.localeCompare(right.label, 'fr', { sensitivity: 'base' }));
-  }, [selectableEvaluations]);
+  }, [activeTeacherAssignments, approvedSubjectsList, selectableEvaluations, selectedClassIdNumber, userRole]);
 
   const filteredSelectableEvaluations = useMemo(() => selectableEvaluations.filter((evaluation) => {
     if (selectedEvaluationType && evaluation.type !== selectedEvaluationType) return false;
     if (selectedEvaluationSubject) {
-      const subjectValue = evaluation.subjectId != null
-        ? `id:${evaluation.subjectId}`
-        : `name:${String(evaluation.subject || '').trim().toLocaleLowerCase('fr-FR')}`;
-      if (subjectValue !== selectedEvaluationSubject) return false;
+      if (getEvaluationSubjectValue(evaluation) !== selectedEvaluationSubject) return false;
     }
     return true;
   }), [selectableEvaluations, selectedEvaluationType, selectedEvaluationSubject]);
+
+  const activeSelectedEvaluation = filteredSelectableEvaluations.find(
+    (evaluation) => String(evaluation.id) === selectedEvalId,
+  ) || null;
+  const activeSelectedEvalId = userRole === 'teacher'
+    ? (activeSelectedEvaluation ? selectedEvalId : '')
+    : selectedEvalId;
+  const currentEvaluation = userRole === 'teacher'
+    ? activeSelectedEvaluation
+    : approvedEvaluations.find((evaluation) => String(evaluation.id) === selectedEvalId) || null;
+  const scoreScaleSuffix = currentEvaluation?.maxScore != null ? `/${currentEvaluation.maxScore}` : '/20';
+  const gradeMaximumScore = currentEvaluation?.maxScore ?? 20;
+  const classAverageScaleSuffix = currentEvaluation?.maxScore != null ? `/${currentEvaluation.maxScore}` : '/20';
+  const eligibleStudentsForSelectedEval = getEligibleStudentsForEvaluationWithGradesUtil(currentEvaluation, currentClassStudents, gradesList);
+  const selectedEvalGrades = gradesList.filter((g) => String(g.evaluationId) === activeSelectedEvalId);
+  const ineligibleStudentsForSelectedEval = currentClassStudents.filter(
+    (st) => !eligibleStudentsForSelectedEval.includes(st) && !selectedEvalGrades.some((g) => g.studentId === st.id)
+  );
+  const displayStudentsForSelectedEval = eligibleStudentsForSelectedEval;
 
   useEffect(() => {
     if (pendingScrollTarget) {
@@ -550,6 +608,7 @@ export default function NotesView({
     if (!dataReady) return;
 
     if (!filteredClasses.length) {
+      if (userRole === 'teacher') suppressTeacherAutoSelection.current = true;
       if (selectedClassId) setSelectedClassId('');
       if (selectedEvalId) setSelectedEvalId('');
       if (Object.keys(gradeInputValues).length > 0) setGradeInputValues({});
@@ -557,6 +616,7 @@ export default function NotesView({
     }
 
     if (selectedClassId && !filteredClasses.some((c) => String(c.id) === selectedClassId)) {
+      if (userRole === 'teacher') suppressTeacherAutoSelection.current = true;
       setSelectedClassId('');
       setSelectedEvalId('');
       setGradeInputValues({});
@@ -592,6 +652,13 @@ export default function NotesView({
     const selectedEvaluationIsValid = selectedEvalId
       && filteredSelectableEvaluations.some((evaluation) => String(evaluation.id) === selectedEvalId);
     if (selectedEvalId && !selectedEvaluationIsValid) {
+      if (userRole === 'teacher') {
+        suppressTeacherAutoSelection.current = true;
+        setSelectedEvalId('');
+        setGradeInputValues({});
+        setGradeValidationErrors({});
+        return;
+      }
       const firstSelectableEval = filteredSelectableEvaluations.find((ev) => String(ev.classId) === selectedClassId);
       setSelectedEvalId(firstSelectableEval ? String(firstSelectableEval.id) : '');
       setGradeInputValues({});
@@ -601,6 +668,10 @@ export default function NotesView({
     }
 
     if (!selectedEvalId) {
+      if (userRole === 'teacher' && suppressTeacherAutoSelection.current) {
+        if (Object.keys(gradeInputValues).length > 0) setGradeInputValues({});
+        return;
+      }
       const firstSelectableEval = filteredSelectableEvaluations.find((ev) => String(ev.classId) === selectedClassId);
       if (firstSelectableEval) {
         if (initialSelectedEvalId != null) {
@@ -629,6 +700,7 @@ export default function NotesView({
     selectedEvaluationType,
     selectedEvaluationSubject,
     gradeInputValues,
+    userRole,
   ]);
 
   const archivedEvaluations = approvedEvaluations
@@ -666,7 +738,7 @@ export default function NotesView({
       return bCreated - aCreated;
     });
 
-  const gradesForSelectedEval = gradesList.filter((g) => String(g.evaluationId) === selectedEvalId);
+  const gradesForSelectedEval = gradesList.filter((g) => String(g.evaluationId) === activeSelectedEvalId);
   const eligibleStudentsWithHistory = getEligibleStudentsForEvaluationWithGradesUtil(currentEvaluation, currentClassStudents, gradesList);
   const eligibleGradesForSelectedEval = getEligibleGradesForEvaluation(currentEvaluation, currentClassStudents, gradesList);
   const saveableStudentCount = eligibleStudentsWithHistory.filter((student) => {
@@ -753,8 +825,8 @@ export default function NotesView({
   };
 
   const getClassAverage = () => {
-    if (!selectedEvalId) return '—';
-    const evalGrades = gradesList.filter((g) => String(g.evaluationId) === selectedEvalId);
+    if (!activeSelectedEvalId) return '—';
+    const evalGrades = gradesList.filter((g) => String(g.evaluationId) === activeSelectedEvalId);
     const validScores = evalGrades.map((g) => parseFloat(g.score)).filter((s) => !isNaN(s));
     
     if (validScores.length === 0) return '—';
@@ -1087,6 +1159,15 @@ export default function NotesView({
             value={selectedClassId}
             onChange={(e) => {
               const nextClassId = e.target.value;
+              if (userRole === 'teacher') {
+                suppressTeacherAutoSelection.current = true;
+                const subjectMatch = /^id:(\d+)$/.exec(selectedEvaluationSubject);
+                const subjectRemainsAssigned = subjectMatch != null && activeTeacherAssignments.some((assignment) =>
+                  Number(assignment.classId) === Number(nextClassId)
+                    && Number(assignment.subjectId) === Number(subjectMatch[1]),
+                );
+                if (!subjectRemainsAssigned) setSelectedEvaluationSubject('');
+              }
               setSelectedClassId(nextClassId);
               setGradeValidationErrors({});
               setSelectedEvalId('');
@@ -1121,7 +1202,16 @@ export default function NotesView({
             id="notes-evaluation-type-filter"
             value={selectedEvaluationType}
             onChange={(e) => {
-              setSelectedEvaluationType(e.target.value);
+              const nextType = e.target.value;
+              if (userRole === 'teacher') {
+                suppressTeacherAutoSelection.current = true;
+                const selectedEvaluation = selectableEvaluations.find((evaluation) => String(evaluation.id) === selectedEvalId);
+                if (selectedEvaluation && nextType && selectedEvaluation.type !== nextType) {
+                  setSelectedEvalId('');
+                  setGradeInputValues({});
+                }
+              }
+              setSelectedEvaluationType(nextType);
               setGradeValidationErrors({});
             }}
             disabled={!selectedClassId}
@@ -1140,7 +1230,17 @@ export default function NotesView({
             id="notes-evaluation-subject-filter"
             value={selectedEvaluationSubject}
             onChange={(e) => {
-              setSelectedEvaluationSubject(e.target.value);
+              const nextSubject = e.target.value;
+              if (userRole === 'teacher') {
+                suppressTeacherAutoSelection.current = true;
+                const selectedEvaluation = selectableEvaluations.find((evaluation) => String(evaluation.id) === selectedEvalId);
+                if (selectedEvaluation && nextSubject
+                  && getEvaluationSubjectValue(selectedEvaluation) !== nextSubject) {
+                  setSelectedEvalId('');
+                  setGradeInputValues({});
+                }
+              }
+              setSelectedEvaluationSubject(nextSubject);
               setGradeValidationErrors({});
             }}
             disabled={!selectedClassId}
@@ -1157,9 +1257,10 @@ export default function NotesView({
           <label htmlFor="notes-evaluation-select" className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Évaluation (Devoir de la classe)</label>
           <select
             id="notes-evaluation-select"
-            value={selectedEvalId}
+            value={activeSelectedEvalId}
             onChange={(e) => {
               const evId = e.target.value;
+              if (userRole === 'teacher') suppressTeacherAutoSelection.current = true;
               setSelectedEvalId(evId);
               setGradeValidationErrors({});
               populateGradeInputsForEvaluation(evId);
@@ -1280,7 +1381,7 @@ export default function NotesView({
         {selectedClassId ? (
           <div>
             {/* Header statistics block */}
-            {selectedEvalId && (
+            {activeSelectedEvalId && (
               <div className="bg-indigo-600 p-5 text-white flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                 <div className="space-y-1">
                   <span className="text-[10px] font-bold text-indigo-200 uppercase tracking-wider">Statistiques du devoir</span>
@@ -1316,7 +1417,7 @@ export default function NotesView({
                   <tr>
                     <th className="px-6 py-4">Nom de l'Élève</th>
                     <th className="px-6 py-4">Moyenne Générale de la Période</th>
-                    {selectedEvalId && (
+                    {activeSelectedEvalId && (
                       <>
                         <th className="px-6 py-4">Note au devoir ({scoreScaleSuffix})</th>
                         <th className="px-6 py-4">Appréciation / Remarques</th>
@@ -1331,9 +1432,9 @@ export default function NotesView({
                   {displayStudentsForSelectedEval.length > 0 ? (
                     displayStudentsForSelectedEval.map((st) => {
                       const studentAverage = getStudentAverage(st.id);
-                      const isEvaluationSelected = !!selectedEvalId;
+                      const isEvaluationSelected = !!activeSelectedEvalId;
                       const existingGrade = gradesList.find(
-                        (g) => String(g.evaluationId) === selectedEvalId && g.studentId === st.id
+                        (g) => String(g.evaluationId) === activeSelectedEvalId && g.studentId === st.id
                       );
                       const canEditGrade = ['super_admin', 'school_admin', 'school_accountant', 'teacher'].includes(userRole);
                       const isLockedBySchoolAdmin = isSchoolOperationsRole ? (existingGrade ? isGradeModified(existingGrade) : false) : false;
@@ -1375,12 +1476,9 @@ export default function NotesView({
                                         onChange={(e) => {
                                           if (!canEditGrade) return;
                                           const val = e.target.value;
-                                          setGradeInputValues({
-                                            ...gradeInputValues,
-                                            [st.id]: {
-                                              score: val,
-                                              remarks: gradeInputValues[st.id]?.remarks || '',
-                                            },
+                                          updateGradeInputValue(st.id, {
+                                            score: val,
+                                            remarks: gradeInputValues[st.id]?.remarks || '',
                                           });
                                           setGradeValidationErrors((previous) => {
                                             if (!(st.id in previous)) return previous;
@@ -1427,12 +1525,9 @@ export default function NotesView({
                                     onChange={(e) => {
                                       if (!canEditGrade) return;
                                       const val = e.target.value;
-                                      setGradeInputValues({
-                                        ...gradeInputValues,
-                                        [st.id]: {
-                                          score: gradeInputValues[st.id]?.score || '',
-                                          remarks: val,
-                                        },
+                                      updateGradeInputValue(st.id, {
+                                        score: gradeInputValues[st.id]?.score || '',
+                                        remarks: val,
                                       });
                                     }}
                                     placeholder="Entrez vos remarques..."
@@ -1507,7 +1602,7 @@ export default function NotesView({
               </table>
               
               {/* Ineligible students notice */}
-              {selectedEvalId && ineligibleStudentsForSelectedEval.length > 0 && (
+              {activeSelectedEvalId && ineligibleStudentsForSelectedEval.length > 0 && (
                 <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3">
                   <p className="text-xs font-semibold text-amber-900 mb-2">
                     ⚠️ {ineligibleStudentsForSelectedEval.length} élève(s) non éligible(s) pour cette évaluation (inscrit(s) après la date du devoir)

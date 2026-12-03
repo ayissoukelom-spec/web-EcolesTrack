@@ -568,6 +568,42 @@ describe('GET /api/students (scope)', () => {
       expect(mockState.students).toHaveLength(2);
     });
 
+    it('rejects an academic year that differs from the selected class before any write', async () => {
+      const insertedTables = setupExistingStudent();
+      const response = await postStudent(studentPayload({
+        firstName: 'New',
+        lastName: 'Student',
+        birthDate: '2015-05-01',
+        academicYearId: 3,
+      }));
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toContain('does not match');
+      expect(insertedTables).toEqual([]);
+      expect(mockState.students).toHaveLength(1);
+      expect(mockState.studentStatuses).toHaveLength(0);
+    });
+
+    it.each([
+      ['provided', { academicYearId: 2 }],
+      ['omitted', { academicYearId: undefined }],
+    ])('creates a student using the class year when the year is %s', async (_description, annualYear) => {
+      const insertedTables = setupExistingStudent();
+      const response = await postStudent(studentPayload({
+        firstName: 'New',
+        lastName: 'Student',
+        birthDate: '2015-05-01',
+        ...annualYear,
+      }));
+
+      expect(response.status).toBe(201);
+      expect(insertedTables).toContain(students);
+      expect(mockState.studentStatuses).toContainEqual(expect.objectContaining({
+        academicYearId: 2,
+        status: null,
+      }));
+    });
+
     it('allows creation when only the parent name differs', async () => {
       setupExistingStudent();
       mockState.users.push({ id: 100, name: 'Ama Diallo', gender: 'F', role: 'parent' });

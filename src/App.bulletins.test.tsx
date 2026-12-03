@@ -1546,6 +1546,18 @@ describe('App navigation', () => {
     });
   });
 
+  it('surfaces a rejected dashboard summary instead of treating it as empty data', async () => {
+    mockApiFetch.mockImplementation((url: string) => {
+      if (url === '/api/auth/register-or-login') return Promise.resolve({});
+      if (url === '/api/dashboard/summary') return Promise.reject('Dashboard summary unavailable');
+      return Promise.resolve([]);
+    });
+
+    render(<AuthProvider><App /></AuthProvider>);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Dashboard summary unavailable');
+  });
+
   it.each(['school_admin', 'super_admin', 'surveillant', 'teacher'])(
     'keeps the existing dashboard refresh on focus for %s',
     async (role) => {

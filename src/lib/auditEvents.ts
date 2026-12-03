@@ -99,11 +99,17 @@ export function createAuditSnapshot<T extends object, K extends keyof T>(
     const name = String(field);
     if (name === '$auditContext' || isSensitiveAuditField(name)) continue;
 
-    const value = source[field];
+    const value: unknown = source[field];
     if (value instanceof Date) {
       if (!Number.isNaN(value.getTime())) values[name] = value.toISOString();
-    } else if (value === null || typeof value === 'string' || typeof value === 'boolean') {
-      values[name] = value;
+    } else if (value === null) {
+      values[name] = null;
+    } else if (typeof value === 'string') {
+      const serializedValue: string = value;
+      values[name] = serializedValue;
+    } else if (typeof value === 'boolean') {
+      const serializedValue: boolean = value;
+      values[name] = serializedValue;
     } else if (typeof value === 'number' && Number.isFinite(value)) {
       values[name] = value;
     }
@@ -116,11 +122,18 @@ export function createAuditSnapshot<T extends object, K extends keyof T>(
   });
 }
 
+interface AuditContextSnapshot {
+  actorActiveSchoolId: number | null;
+  actorActiveSchoolName: string | null;
+}
+
 function serializeSnapshot(
   snapshot: AuditSnapshot | null | undefined,
   activeSchool: AuditEventActor['activeSchool'],
 ): Record<string, unknown> | null {
-  const values = snapshot ? { ...snapshot.values } : {};
+  const values: Record<string, AuditSnapshotValue | AuditContextSnapshot> = snapshot
+    ? { ...snapshot.values }
+    : {};
   if (activeSchool && (activeSchool.id != null || activeSchool.name != null)) {
     values.$auditContext = {
       actorActiveSchoolId: activeSchool.id ?? null,

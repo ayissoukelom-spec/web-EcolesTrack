@@ -21,7 +21,12 @@ describe('multi-school Parent and Teacher profile schema', () => {
         .filter(({ config: indexConfig }) => indexConfig.unique)
         .map(({ config: indexConfig }) => ({
           name: indexConfig.name,
-          columns: indexConfig.columns.map((column) => column.name),
+          columns: indexConfig.columns.map((column) => {
+            if (!('name' in column) || typeof column.name !== 'string') {
+              throw new TypeError('Expected a named column in a profile uniqueness index.');
+            }
+            return column.name;
+          }),
         }));
 
     expect(parents.schoolId.notNull).toBe(false);

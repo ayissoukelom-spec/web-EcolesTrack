@@ -941,6 +941,24 @@ describe('accounting API', () => {
     expect(audit.description).toContain('amount=60000');
     expect(audit.description).toContain('Bourse accordée');
     expect(audit.description).toContain('"amount":30000');
+    expect(audit).toMatchObject({
+      actorUserId: 7,
+      actorRole: 'school_admin',
+      action: 'create',
+      resourceType: 'financial_obligation',
+      schoolId: 1,
+      reason: 'Bourse accordée',
+      afterValues: {
+        referenceAmount: 71000,
+        discountAmount: 11000,
+        individualizationReason: 'Bourse accordée',
+        installmentScheduleSnapshot: JSON.stringify([
+          { label: 'Première tranche', dueDate: '2026-10-01', amount: 30000, orderIndex: 1 },
+          { label: 'Deuxième tranche', dueDate: '2027-01-01', amount: 20000, orderIndex: 2 },
+          { label: 'Troisième tranche', dueDate: '2027-04-01', amount: 10000, orderIndex: 3 },
+        ]),
+      },
+    });
   });
 
   it('refuses batch confirmation when the obligation source key was created after preview', async () => {
@@ -1589,7 +1607,9 @@ describe('accounting API', () => {
   it('accepts the school admin assigned global year and returns approved global-class balances', async () => {
     mockState.actor = { ...mockState.actor, role: 'school_admin', schoolId: 2, academicYearId: 2 };
     mockState.approvedClasses.add('2:53');
-    setSelectResults(academicYears, [{ id: 2, schoolId: null }], [{ id: 2, schoolId: null }]);
+    setSelectResults(academicYears,
+      [{ id: 2, schoolId: null, isActive: true }],
+      [{ id: 2, schoolId: null, isActive: true }]);
     setSelectResults(classes, [{ id: 53, schoolId: null, academicYearId: 2, name: '5ème' }]);
     const overviewRow = {
       studentId: 10,
@@ -1642,6 +1662,176 @@ describe('accounting API', () => {
     expect(query.sql).toContain("THEN 'unconfigured'");
     expect(query.params).toContain(2);
     expect(query.params).not.toContain(99);
+  });
+
+  it('accepts an approved historical global year when the school admin account points to another year', async () => {
+    mockState.actor = { ...mockState.actor, role: 'school_admin', schoolId: 2, academicYearId: 3 };
+    mockState.approvedClasses.add('2:53');
+    setSelectResults(academicYears,
+      [{ id: 2, schoolId: null, isActive: false }],
+      [{ id: 2, schoolId: null, isActive: false }]);
+    setSelectResults(classes, [{
+      id: 53,
+      schoolId: null,
+      academicYearId: 2,
+      name: '5ème',
+    }]);
+    const expectedRow = {
+      studentId: 10,
+      firstName: 'Afi',
+      lastName: 'Doe',
+      classId: 53,
+      className: '5ème',
+      categoryId: 2,
+      due: 54000,
+      paid: 19000,
+      remaining: 35000,
+      status: 'partial',
+    };
+    mockDb.execute.mockImplementationOnce((statement: any) => {
+      mockState.executedSql.push(statement);
+      return Promise.resolve({ rows: [expectedRow] });
+    });
+
+    const response = await request(app)
+      .get('/api/accounting/situation?schoolId=99&academicYearId=2&classId=53');
+
+    expect(response.status, response.body.error).toBe(200);
+    expect(response.body.academicYearId).toBe(2);
+    expect(response.body.rows).toEqual([expectedRow]);
+    const query = new PgDialect().sqlToQuery(mockState.executedSql[0]);
+    expect(query.params).toContain(2);
+    expect(query.params).toContain(53);
+    expect(query.params).not.toContain(99);
+  });
+
+  it('preserves accounting situation read access for a school accountant on an approved historical year', async () => {
+    mockState.actor = { ...mockState.actor, role: 'school_accountant', schoolId: 2, academicYearId: null };
+    mockState.approvedClasses.add('2:53');
+    setSelectResults(academicYears,
+      [{ id: 2, schoolId: null, isActive: false }],
+      [{ id: 2, schoolId: null, isActive: false }]);
+    setSelectResults(classes, [{
+      id: 53,
+      schoolId: null,
+      academicYearId: 2,
+      name: '5ème',
+    }]);
+    const expectedRow = {
+      studentId: 10,
+      firstName: 'Afi',
+      lastName: 'Doe',
+      classId: 53,
+      categoryId: 2,
+      due: 54000,
+      paid: 19000,
+      remaining: 35000,
+      status: 'partial',
+    };
+    mockDb.execute.mockImplementationOnce((statement: any) => {
+      mockState.executedSql.push(statement);
+      return Promise.resolve({ rows: [expectedRow] });
+    });
+
+    const response = await request(app)
+      .get('/api/accounting/situation?schoolId=2&academicYearId=2&classId=53');
+
+    expect(response.status, response.body.error).toBe(200);
+    expect(response.body.rows).toEqual([expectedRow]);
+    const query = new PgDialect().sqlToQuery(mockState.executedSql[0]);
+    expect(query.params).toContain(2);
+    expect(query.params).toContain(53);
+  });
+
+  it('preserves super admin accounting access within the explicitly selected school', async () => {
+    mockState.actor = { ...mockState.actor, role: 'super_admin', schoolId: null, academicYearId: null };
+    mockState.approvedClasses.add('2:53');
+    setSelectResults(schools, [{ id: 2 }]);
+    setSelectResults(academicYears,
+      [{ id: 2, schoolId: null, isActive: false }],
+      [{ id: 2, schoolId: null, isActive: false }]);
+    setSelectResults(classes, [{
+      id: 53,
+      schoolId: null,
+      academicYearId: 2,
+      name: '5ème',
+    }]);
+    const expectedRow = {
+      studentId: 10,
+      firstName: 'Afi',
+      lastName: 'Doe',
+      classId: 53,
+      categoryId: 2,
+      due: 54000,
+      paid: 19000,
+      remaining: 35000,
+      status: 'partial',
+    };
+    mockDb.execute.mockImplementationOnce((statement: any) => {
+      mockState.executedSql.push(statement);
+      return Promise.resolve({ rows: [expectedRow] });
+    });
+
+    const response = await request(app)
+      .get('/api/accounting/situation?schoolId=2&academicYearId=2&classId=53');
+
+    expect(response.status, response.body.error).toBe(200);
+    expect(response.body.rows).toEqual([expectedRow]);
+    const query = new PgDialect().sqlToQuery(mockState.executedSql[0]);
+    expect(query.params).toContain(2);
+    expect(query.params).toContain(53);
+  });
+
+  it('rejects a school-specific academic year owned by another school', async () => {
+    mockState.actor = { ...mockState.actor, role: 'school_admin', schoolId: 2, academicYearId: 4 };
+    setSelectResults(academicYears, [{ id: 4, schoolId: 3 }]);
+
+    const response = await request(app)
+      .get('/api/accounting/situation?academicYearId=4');
+
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe('Academic year not found in this school');
+    expect(mockDb.execute).not.toHaveBeenCalled();
+  });
+
+  it('rejects a global class that is not approved for the requesting school', async () => {
+    mockState.actor = { ...mockState.actor, role: 'school_admin', schoolId: 2, academicYearId: 2 };
+    setSelectResults(academicYears,
+      [{ id: 2, schoolId: null }],
+      [{ id: 2, schoolId: null }]);
+    setSelectResults(classes, [{
+      id: 54,
+      schoolId: null,
+      academicYearId: 2,
+      name: '6ème',
+    }]);
+
+    const response = await request(app)
+      .get('/api/accounting/situation?academicYearId=2&classId=54');
+
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe('Class not found in this school and academic year');
+    expect(mockDb.execute).not.toHaveBeenCalled();
+  });
+
+  it('rejects a class owned by another school in the accounting situation', async () => {
+    mockState.actor = { ...mockState.actor, role: 'school_admin', schoolId: 2, academicYearId: 2 };
+    setSelectResults(academicYears,
+      [{ id: 2, schoolId: null }],
+      [{ id: 2, schoolId: null }]);
+    setSelectResults(classes, [{
+      id: 55,
+      schoolId: 3,
+      academicYearId: 2,
+      name: 'Classe étrangère',
+    }]);
+
+    const response = await request(app)
+      .get('/api/accounting/situation?academicYearId=2&classId=55');
+
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe('Class not found in this school and academic year');
+    expect(mockDb.execute).not.toHaveBeenCalled();
   });
 
   it('keeps the enabled-category filter for unscoped student situations', async () => {
@@ -1976,16 +2166,59 @@ describe('accounting API', () => {
     expect(query.params).toContain(53);
   });
 
-  it('requires a selected class for an aggregated student situation', async () => {
-    mockState.actor = { ...mockState.actor, role: 'school_admin', schoolId: 2, academicYearId: 2 };
-    setSelectResults(academicYears, [{ id: 2, schoolId: null }]);
+  it('aggregates student situations across all classes within the authorized school and year', async () => {
+    mockState.actor = { ...mockState.actor, role: 'school_admin', schoolId: 2, academicYearId: 3 };
+    mockState.approvedClasses.add('2:53');
+    mockState.approvedClasses.add('2:54');
+    setSelectResults(academicYears, [{ id: 2, schoolId: null, isActive: false }]);
+    mockDb.execute.mockImplementationOnce((statement: any) => {
+      mockState.executedSql.push(statement);
+      return Promise.resolve({ rows: [
+        { studentId: 10, firstName: 'Afi', lastName: 'Doe', classId: 53, className: '5ème', categoryId: 1, due: 100, paid: 60 },
+        { studentId: 10, firstName: 'Afi', lastName: 'Doe', classId: 53, className: '5ème', categoryId: 2, due: 50, paid: 20 },
+        { studentId: 11, firstName: 'Ama', lastName: 'Doe', classId: 54, className: '6ème', categoryId: 1, due: 200, paid: 0 },
+        { studentId: 11, firstName: 'Ama', lastName: 'Doe', classId: 54, className: '6ème', categoryId: 2, due: 25, paid: 0 },
+      ] });
+    });
 
     const response = await request(app)
-      .get('/api/accounting/situation?academicYearId=2&aggregate=student');
+      .get('/api/accounting/situation?schoolId=99&academicYearId=2&aggregate=student&includeInactive=true');
 
-    expect(response.status).toBe(400);
-    expect(response.body.error).toBe('A classId is required for student aggregate situations');
-    expect(mockDb.execute).not.toHaveBeenCalled();
+    expect(response.status, response.body.error).toBe(200);
+    expect(response.body.academicYearId).toBe(2);
+    expect(response.body.rows).toHaveLength(2);
+    expect(response.body.rows.map((row: any) => row.studentId).sort((left: number, right: number) => left - right))
+      .toEqual([10, 11]);
+    expect(response.body.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        studentId: 10,
+        classId: 53,
+        studentDue: 150,
+        studentPaid: 80,
+        studentRemaining: 70,
+        studentStatus: 'partial',
+      }),
+      expect.objectContaining({
+        studentId: 11,
+        classId: 54,
+        studentDue: 225,
+        studentPaid: 0,
+        studentRemaining: 225,
+        studentStatus: 'unpaid',
+      }),
+    ]));
+    const query = new PgDialect().sqlToQuery(mockState.executedSql[0]);
+    expect(query.sql).toContain('student.school_id =');
+    expect(query.sql).toContain('class.academic_year_id =');
+    expect(query.sql).toContain('obligation.school_id =');
+    expect(query.sql).toContain('obligation.academic_year_id =');
+    expect(query.sql).toContain('payment.school_id =');
+    expect(query.sql).toContain('payment.academic_year_id =');
+    expect(query.sql).not.toContain('AND class.id =');
+    expect(query.params).toContain(2);
+    expect(query.params).not.toContain(99);
+    expect(query.params).not.toContain(53);
+    expect(query.params).not.toContain(54);
   });
 
   it.each(['paid', 'partial', 'unpaid'])('accepts the global student status filter %s', async (status) => {
@@ -2293,15 +2526,23 @@ describe('accounting API', () => {
     expect(mockState.updated).toHaveLength(0);
   });
 
-  it('rejects a global academic year that is not assigned to the school admin', async () => {
+  it('returns an empty scoped situation for a global year with no assigned classes', async () => {
     mockState.actor = { ...mockState.actor, role: 'school_admin', schoolId: 2, academicYearId: 3 };
     setSelectResults(academicYears, [{ id: 2, schoolId: null }]);
+    mockDb.execute.mockImplementationOnce((statement: any) => {
+      mockState.executedSql.push(statement);
+      return Promise.resolve({ rows: [] });
+    });
 
-    const response = await request(app).get('/api/accounting/situation?academicYearId=2');
+    const response = await request(app)
+      .get('/api/accounting/situation?academicYearId=2&aggregate=student&includeInactive=true');
 
-    expect(response.status).toBe(404);
-    expect(response.body.error).toBe('Academic year not found in this school');
-    expect(mockDb.execute).not.toHaveBeenCalled();
+    expect(response.status, response.body.error).toBe(200);
+    expect(response.body).toEqual({ academicYearId: 2, rows: [] });
+    const query = new PgDialect().sqlToQuery(mockState.executedSql[0]);
+    expect(query.sql).toContain('student.school_id =');
+    expect(query.sql).toContain("school_class.status = 'approved'");
+    expect(query.params).toContain(2);
   });
 
   it('rejects an invalid payment date without a server error', async () => {
@@ -2818,6 +3059,14 @@ describe('accounting API', () => {
     expect(audit.description).toContain('referenceAmount=100000 XOF');
     expect(audit.description).toContain('amount=60000 XOF');
     expect(audit.description).toContain('Arrivée en cours d’année');
+    expect(audit).toMatchObject({
+      reason: 'Arrivée en cours d’année',
+      afterValues: {
+        referenceAmount: 100000,
+        discountAmount: 40000,
+        individualizationReason: 'Arrivée en cours d’année',
+      },
+    });
   });
 
   it('rejects first-payment tuition individualization without a justification before recording payment', async () => {
@@ -3091,6 +3340,14 @@ describe('accounting API', () => {
     expect(audit.description).toContain('referenceAmount=120000 XOF');
     expect(audit.description).toContain('amount=60000 XOF');
     expect(audit.description).toContain('Arrivée en cours d’année');
+    expect(audit).toMatchObject({
+      reason: 'Arrivée en cours d’année',
+      afterValues: {
+        referenceAmount: 120000,
+        discountAmount: 60000,
+        individualizationReason: 'Arrivée en cours d’année',
+      },
+    });
     expect(mockState.inserted.some((item) => item.table === accountingCategories)).toBe(false);
   });
 

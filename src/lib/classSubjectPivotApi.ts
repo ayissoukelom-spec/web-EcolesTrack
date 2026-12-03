@@ -69,9 +69,6 @@ export const registerClassSubjectPivotRoute = (
         if (requestedSchoolId != null && requestedSchoolId !== actor.schoolId) {
           return res.status(403).json({ error: 'Forbidden' });
         }
-        if (actor.academicYearId != null && academicYearId !== actor.academicYearId) {
-          return res.status(403).json({ error: 'Academic year is outside the school admin scope' });
-        }
       }
 
       const schoolId = actor.role === 'school_admin' || actor.role === 'school_accountant' ? actor.schoolId! : requestedSchoolId;
@@ -82,6 +79,14 @@ export const registerClassSubjectPivotRoute = (
         name: schools.name,
       }).from(schools).where(eq(schools.id, schoolId));
       if (!school) return res.status(404).json({ error: 'School not found' });
+
+      const [academicYear] = await db.select({
+        id: academicYears.id,
+        schoolId: academicYears.schoolId,
+      }).from(academicYears).where(eq(academicYears.id, academicYearId));
+      if (!academicYear || (academicYear.schoolId !== null && academicYear.schoolId !== schoolId)) {
+        return res.status(404).json({ error: 'Academic year not found for this school' });
+      }
 
       const classRows = await db.select({
         id: classes.id,

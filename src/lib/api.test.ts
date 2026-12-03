@@ -105,7 +105,7 @@ describe('apiFetch', () => {
 
     await apiFetch('/api/test', { method: 'POST', body: JSON.stringify({ foo: 'bar' }) });
 
-    const fetchMock = globalThis.fetch as unknown as vi.Mock;
+    const fetchMock = vi.mocked(globalThis.fetch);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const options = fetchMock.mock.calls[0][1] as any;
     expect(options.headers.Authorization).toBe('Bearer jwt-token');
@@ -122,9 +122,7 @@ describe('apiFetch', () => {
       body: JSON.stringify({ action: 'start_session' }),
     });
 
-    const fetchMock = globalThis.fetch as unknown as {
-      mock: { calls: Array<[string, RequestInit]> };
-    };
+    const fetchMock = vi.mocked(globalThis.fetch);
     const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(`${window.location.origin}/api/teacher-control/gps-challenges`);
     expect((options.headers as Record<string, string>).Authorization).toBe('Bearer gps-access-token');
@@ -136,7 +134,7 @@ describe('apiFetch', () => {
 
     await apiFetch('/api/test', { method: 'POST', body: JSON.stringify({ foo: 'bar' }) });
 
-    const fetchMock = globalThis.fetch as unknown as vi.Mock;
+    const fetchMock = vi.mocked(globalThis.fetch);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const options = fetchMock.mock.calls[0][1] as any;
     expect(options.headers.Authorization).toBeUndefined();
@@ -146,7 +144,7 @@ describe('apiFetch', () => {
 
   it('returns response body unchanged for 200 responses', async () => {
     const expected = { success: true };
-    (globalThis.fetch as unknown as vi.Mock).mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve(expected) } as any);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve(expected) } as any);
 
     const result = await apiFetch('/api/test', { method: 'POST', body: JSON.stringify({ foo: 'bar' }) });
 
@@ -154,7 +152,7 @@ describe('apiFetch', () => {
   });
 
   it('detects 401 unauthorized responses centrally', async () => {
-    (globalThis.fetch as unknown as vi.Mock).mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({ error: 'Unauthorized access' }) } as any);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({ error: 'Unauthorized access' }) } as any);
 
     await expect(apiFetch('/api/test')).rejects.toMatchObject({ status: 401, isUnauthorized: true });
   });
@@ -166,7 +164,7 @@ describe('apiFetch', () => {
       distanceMeters: 32_000,
       geofenceRadiusMeters: 200,
     };
-    (globalThis.fetch as unknown as vi.Mock).mockResolvedValueOnce({
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
       ok: false,
       status: 400,
       json: () => Promise.resolve({
@@ -188,7 +186,7 @@ describe('apiFetch', () => {
       value: { origin: 'http://localhost', pathname: '/', replace: replaceMock },
     });
 
-    (globalThis.fetch as unknown as vi.Mock).mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({ error: 'Unauthorized: Invalid token' }) } as any);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({ error: 'Unauthorized: Invalid token' }) } as any);
     localStorage.setItem('ecoletrack_jwt_access', 'jwt-token');
     localStorage.setItem('ecoletrack_simulated_role', 'parent');
 
@@ -209,7 +207,7 @@ describe('apiFetch', () => {
     localStorage.setItem('ecoletrack_jwt_access', 'old-token');
     localStorage.setItem('ecoletrack_simulated_role', 'parent');
     let resolveResponse!: (response: unknown) => void;
-    (globalThis.fetch as unknown as vi.Mock).mockImplementationOnce(() => new Promise((resolve) => {
+    vi.mocked(globalThis.fetch).mockImplementationOnce(() => new Promise((resolve) => {
       resolveResponse = resolve;
     }));
 
@@ -238,7 +236,7 @@ describe('apiFetch', () => {
     });
     localStorage.setItem('ecoletrack_jwt_access', 'account-a-token');
     let resolveResponse!: (response: unknown) => void;
-    (globalThis.fetch as unknown as vi.Mock).mockImplementationOnce(() => new Promise((resolve) => {
+    vi.mocked(globalThis.fetch).mockImplementationOnce(() => new Promise((resolve) => {
       resolveResponse = resolve;
     }));
 
@@ -273,7 +271,7 @@ describe('apiFetch', () => {
       value: { origin: 'http://localhost', pathname: '/', replace: replaceMock },
     });
     localStorage.setItem('ecoletrack_jwt_access', 'account-b-token');
-    (globalThis.fetch as unknown as vi.Mock).mockResolvedValueOnce({
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
       ok: false,
       status: 409,
       json: () => Promise.resolve({
@@ -304,7 +302,7 @@ describe('apiFetch', () => {
     setSimulatedUser({ id: 1, uid: 'account-a', email: 'a@example.test' });
 
     let resolveResponse!: (response: unknown) => void;
-    (globalThis.fetch as unknown as vi.Mock).mockImplementationOnce(() => new Promise((resolve) => {
+    vi.mocked(globalThis.fetch).mockImplementationOnce(() => new Promise((resolve) => {
       resolveResponse = resolve;
     }));
     const request = apiFetch('/api/dashboard/summary').catch((error) => error);
@@ -341,7 +339,7 @@ describe('apiFetch', () => {
     localStorage.setItem('ecoletrack_jwt_access', 'account-b-token');
     setSimulatedRole('parent');
     setSimulatedUser({ id: 2, uid: 'account-b', email: 'b@example.test' });
-    (globalThis.fetch as unknown as vi.Mock).mockResolvedValueOnce({
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
       ok: false,
       status: 401,
       json: () => Promise.resolve({
@@ -372,7 +370,7 @@ describe('apiFetch', () => {
     localStorage.setItem('ecoletrack_jwt_access', 'old-token');
     localStorage.setItem('ecoletrack_simulated_role', 'teacher');
     let resolveResponse!: (response: unknown) => void;
-    (globalThis.fetch as unknown as vi.Mock).mockImplementationOnce(() => new Promise((resolve) => {
+    vi.mocked(globalThis.fetch).mockImplementationOnce(() => new Promise((resolve) => {
       resolveResponse = resolve;
     }));
 
@@ -402,7 +400,7 @@ describe('apiFetch', () => {
     });
     localStorage.setItem('ecoletrack_jwt_access', 'revoked-token');
     localStorage.setItem('ecoletrack_simulated_role', 'teacher');
-    (globalThis.fetch as unknown as vi.Mock).mockResolvedValueOnce({
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
       ok: false,
       status: 401,
       json: () => Promise.resolve({ error: 'Unauthorized: Token revoked' }),
@@ -511,7 +509,7 @@ describe('apiFetch', () => {
     });
     localStorage.setItem('ecoletrack_jwt_access', 'old-blob-token');
     let resolveResponse!: (response: unknown) => void;
-    (globalThis.fetch as unknown as vi.Mock).mockImplementationOnce(() => new Promise((resolve) => {
+    vi.mocked(globalThis.fetch).mockImplementationOnce(() => new Promise((resolve) => {
       resolveResponse = resolve;
     }));
 
@@ -561,7 +559,7 @@ describe('apiFetch', () => {
     localStorage.setItem('ecoletrack_jwt_access', 'jwt-token');
     localStorage.setItem('ecoletrack_simulated_role', 'parent');
 
-    (globalThis.fetch as unknown as vi.Mock).mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({ error: 'Unauthorized access' }) } as any);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({ ok: false, status: 401, json: () => Promise.resolve({ error: 'Unauthorized access' }) } as any);
 
     await expect(apiFetch('/api/test')).rejects.toMatchObject({ status: 401, isUnauthorized: true });
 

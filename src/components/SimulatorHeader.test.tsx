@@ -496,6 +496,29 @@ describe('SimulatorHeader Super Admin teacher account subjects', () => {
     expect(screen.queryByText(/sim_parent_80/)).toBeNull();
   });
 
+  it('creates a school_admin without an academic year when none is selected', async () => {
+    const requests = mockApi();
+    renderHeader();
+    openCreateAccount();
+    selectAccountRole('school_admin');
+    selectSchool(25);
+    fireEvent.change(screen.getByPlaceholderText('Dupont'), { target: { value: 'Admin' } });
+    fireEvent.change(screen.getByPlaceholderText('Jean'), { target: { value: 'École' } });
+    fireEvent.change(screen.getByPlaceholderText('email@exemple.fr'), { target: { value: 'admin@ecole.test' } });
+    fireEvent.change(screen.getByPlaceholderText('90000000'), { target: { value: '90000000' } });
+
+    const academicYearLabel = screen.getByText('Année scolaire (facultative)').closest('label');
+    expect(academicYearLabel).toBeTruthy();
+    expect(within(academicYearLabel as HTMLElement).queryByText('*')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Créer' }));
+
+    await waitFor(() => expect(requests.some(({ url }) => url.includes('/api/admin/users'))).toBe(true));
+    const createRequest = requests.find(({ url }) => url.includes('/api/admin/users'));
+    const payload = JSON.parse(String(createRequest?.init?.body));
+    expect(payload).toMatchObject({ role: 'school_admin', schoolId: 25 });
+    expect(payload).not.toHaveProperty('academicYearId');
+  });
+
   it.each([
     ['teacher', 'Enseignant'],
     ['school_admin', 'Administrateur'],

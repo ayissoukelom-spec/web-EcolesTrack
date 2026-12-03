@@ -123,8 +123,8 @@ import NotesView from '../NotesView';
 
 const baseProps = {
   evaluationsList: [
-    { id: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Math', title: 'Eval 1', date: '2026-07-01', maxScore: 20, coefficient: 1 },
-    { id: 2, classId: 85, teacherId: 10, subjectId: 10, subject: 'Math', title: 'Eval 2', date: '2026-06-01', maxScore: 20, coefficient: 1 },
+    { id: 1, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Math', title: 'Eval 1', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+    { id: 2, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Math', title: 'Eval 2', date: '2026-06-01', maxScore: 20, coefficient: 1 },
   ],
   gradesList: [
     { id: 11, evaluationId: 2, studentId: 201, score: '15', remarks: '' },
@@ -143,10 +143,10 @@ const baseProps = {
 const evaluationFilterProps = {
   ...baseProps,
   evaluationsList: [
-    { id: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Mathématiques', title: 'Devoir de maths', type: 'devoir', date: '2026-07-01', maxScore: 20, coefficient: 1 },
-    { id: 2, classId: 85, teacherId: 10, subjectId: 10, subject: 'Mathématiques', title: 'Interrogation de maths', type: 'interrogation', date: '2026-06-01', maxScore: 20, coefficient: 1 },
-    { id: 3, classId: 85, teacherId: 10, subjectId: 11, subject: 'Sciences', title: 'Devoir de sciences', type: 'devoir', date: '2026-05-01', maxScore: 20, coefficient: 1 },
-    { id: 4, classId: 85, teacherId: 10, subjectId: 10, subject: 'Mathématiques', title: 'Composition de maths', type: 'composition', date: '2026-04-01', maxScore: 20, coefficient: 1 },
+    { id: 1, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Mathématiques', title: 'Devoir de maths', type: 'devoir', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+    { id: 2, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Mathématiques', title: 'Interrogation de maths', type: 'interrogation', date: '2026-06-01', maxScore: 20, coefficient: 1 },
+    { id: 3, schoolId: 1, classId: 85, teacherId: 10, subjectId: 11, subject: 'Sciences', title: 'Devoir de sciences', type: 'devoir', date: '2026-05-01', maxScore: 20, coefficient: 1 },
+    { id: 4, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Mathématiques', title: 'Composition de maths', type: 'composition', date: '2026-04-01', maxScore: 20, coefficient: 1 },
   ],
 };
 
@@ -210,7 +210,7 @@ test('shows evaluation type and subject filters before the scheduled evaluation 
   expect(within(subject).getByRole('option', { name: 'Sciences' })).toBeDefined();
 });
 
-test('combines type and subject filters, preserving compatible selection and clearing an incompatible one', async () => {
+test('preserves compatible evaluations and clears an incompatible teacher selection until manual selection', async () => {
   renderWithAuth(
     <NotesView
       {...evaluationFilterProps}
@@ -242,13 +242,18 @@ test('combines type and subject filters, preserving compatible selection and cle
   await waitFor(() => expect(evaluation.value).toBe(''));
   expect(within(evaluation).getByRole('option', { name: /Devoir de sciences/ })).toBeDefined();
   expect(within(evaluation).queryByRole('option', { name: /Devoir de maths/ })).toBeNull();
+  expect(screen.queryByText('Note déjà enregistrée')).toBeNull();
+
+  fireEvent.change(evaluation, { target: { value: '3' } });
+  expect(evaluation.value).toBe('3');
 
   fireEvent.change(type, { target: { value: 'composition' } });
+  await waitFor(() => expect(evaluation.value).toBe(''));
   expect(within(evaluation).queryByRole('option', { name: /Composition de maths/ })).toBeNull();
   expect(screen.getByText('Aucune évaluation correspondante')).toBeDefined();
 });
 
-test('restores saved grades after an incompatible filter clears the current selection', async () => {
+test('does not restore an incompatible evaluation automatically and loads its saved grade after manual reselection', async () => {
   renderWithAuth(
     <NotesView
       {...evaluationFilterProps}
@@ -268,9 +273,203 @@ test('restores saved grades after an incompatible filter clears the current sele
   expect(screen.queryByText('Note déjà enregistrée')).toBeNull();
 
   fireEvent.change(type, { target: { value: '' } });
+  await waitFor(() => expect(evaluation.value).toBe(''));
+  expect(screen.queryByText('Note déjà enregistrée')).toBeNull();
+
+  fireEvent.change(evaluation, { target: { value: '1' } });
   await waitFor(() => expect(evaluation.value).toBe('1'));
   expect(screen.getByText('Note déjà enregistrée')).toBeDefined();
   expect(screen.getByText('15 /20')).toBeDefined();
+});
+
+test('preserves an unsaved teacher grade draft while an incompatible filter hides the evaluation', async () => {
+  const onAddGrade = vi.fn();
+  renderWithAuth(
+    <NotesView
+      {...evaluationFilterProps}
+      gradesList={[]}
+      approvedSubjectsList={[{ id: 10, name: 'Mathématiques' }, { id: 11, name: 'Sciences' }]}
+      initialSelectedEvalId={1}
+      teacherTeachingAssignments={[
+        { classId: 85, subjectId: 10, isActive: true },
+        { classId: 85, subjectId: 11, isActive: true },
+      ]}
+      onAddGrade={onAddGrade}
+    /> as any,
+    'teacher',
+    1,
+  );
+
+  const { subject, evaluation } = getEvaluationFilterSelects();
+  const scoreInput = screen.getByPlaceholderText('ex. 15.5 or Abs') as HTMLInputElement;
+  const remarksInput = screen.getByPlaceholderText('Entrez vos remarques...') as HTMLInputElement;
+  fireEvent.change(scoreInput, { target: { value: '17.5' } });
+  fireEvent.change(remarksInput, { target: { value: 'À vérifier' } });
+
+  fireEvent.change(subject, { target: { value: 'id:11' } });
+  await waitFor(() => expect(evaluation.value).toBe(''));
+  expect(screen.queryByPlaceholderText('ex. 15.5 or Abs')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Enregistrer tout' })).toBeNull();
+  expect(onAddGrade).not.toHaveBeenCalled();
+
+  fireEvent.change(subject, { target: { value: 'id:10' } });
+  expect(evaluation.value).toBe('');
+  fireEvent.change(evaluation, { target: { value: '1' } });
+  expect(screen.getByPlaceholderText('ex. 15.5 or Abs')).toHaveValue(17.5);
+  expect(screen.getByPlaceholderText('Entrez vos remarques...')).toHaveValue('À vérifier');
+  expect(onAddGrade).not.toHaveBeenCalled();
+});
+
+test('clears an incompatible teacher subject on class change and does not select another evaluation', async () => {
+  const evaluations = [
+    { id: 1, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Anglais', title: 'Anglais 5ème', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+    { id: 6, schoolId: 1, classId: 86, teacherId: 10, subjectId: 11, subject: 'Français', title: 'Français 4ème', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+  ];
+  renderWithAuth(
+    <NotesView
+      {...baseProps}
+      evaluationsList={evaluations}
+      classesList={[
+        ...baseProps.classesList,
+        { id: 86, schoolId: 1, academicYearId: 2026, name: '4ème' },
+      ]}
+      approvedSubjectsList={[{ id: 10, name: 'Anglais' }, { id: 11, name: 'Français' }]}
+      teacherTeachingAssignments={[
+        { classId: 85, subjectId: 10, isActive: true },
+        { classId: 86, subjectId: 11, isActive: true },
+      ]}
+    /> as any,
+    'teacher',
+    1,
+  );
+
+  const classSelect = screen.getByLabelText('Division (Classe)') as HTMLSelectElement;
+  const subject = screen.getByLabelText('Matière') as HTMLSelectElement;
+  const evaluation = findEvaluationSelect() as HTMLSelectElement;
+  fireEvent.change(classSelect, { target: { value: '85' } });
+  await waitFor(() => expect(classSelect.value).toBe('85'));
+  fireEvent.change(subject, { target: { value: 'id:10' } });
+  await waitFor(() => expect(within(evaluation).getByRole('option', { name: /Anglais 5ème/ })).toBeDefined());
+  fireEvent.change(evaluation, { target: { value: '1' } });
+  expect(evaluation.value).toBe('1');
+
+  fireEvent.change(classSelect, { target: { value: '86' } });
+  await waitFor(() => expect(subject.value).toBe(''));
+  expect(evaluation.value).toBe('');
+  expect(within(subject).getByRole('option', { name: 'Français' })).toBeDefined();
+  expect(within(evaluation).getByRole('option', { name: /Français 4ème/ })).toBeDefined();
+});
+
+test('keeps a teacher subject when the exact subject assignment also exists in the new class', async () => {
+  renderWithAuth(
+    <NotesView
+      {...baseProps}
+      evaluationsList={[
+        { id: 1, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Math', title: 'Math 5ème', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+        { id: 5, schoolId: 1, classId: 87, teacherId: 10, subjectId: 10, subject: 'Math', title: 'Math 4ème', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+      ]}
+      classesList={[
+        ...baseProps.classesList,
+        { id: 87, schoolId: 1, academicYearId: 2026, name: '4ème' },
+      ]}
+      approvedSubjectsList={[{ id: 10, name: 'Math' }]}
+      teacherTeachingAssignments={[
+        { classId: 85, subjectId: 10, isActive: true },
+        { classId: 87, subjectId: 10, isActive: true },
+      ]}
+    /> as any,
+    'teacher',
+    1,
+  );
+
+  const classSelect = screen.getByLabelText('Division (Classe)') as HTMLSelectElement;
+  const subject = screen.getByLabelText('Matière') as HTMLSelectElement;
+  const evaluation = findEvaluationSelect() as HTMLSelectElement;
+  fireEvent.change(classSelect, { target: { value: '85' } });
+  await waitFor(() => expect(classSelect.value).toBe('85'));
+  fireEvent.change(subject, { target: { value: 'id:10' } });
+  await waitFor(() => expect(within(evaluation).getByRole('option', { name: /Math 5ème/ })).toBeDefined());
+  fireEvent.change(evaluation, { target: { value: '1' } });
+  expect(evaluation.value).toBe('1');
+
+  fireEvent.change(classSelect, { target: { value: '87' } });
+  await waitFor(() => expect(subject.value).toBe('id:10'));
+  expect(evaluation.value).toBe('');
+  expect(within(evaluation).getByRole('option', { name: /Math 4ème/ })).toBeDefined();
+});
+
+test('keeps English in 5th and French in 4th without exposing cross-assigned evaluations', async () => {
+  renderWithAuth(
+    <NotesView
+      {...baseProps}
+      evaluationsList={[
+        { id: 1, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Anglais', title: 'Anglais 5ème', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+        { id: 6, schoolId: 1, classId: 86, teacherId: 10, subjectId: 11, subject: 'Français', title: 'Français 4ème', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+        { id: 3, schoolId: 1, classId: 85, teacherId: 10, subjectId: 11, subject: 'Français', title: 'Français interdit 5ème', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+        { id: 4, schoolId: 1, classId: 86, teacherId: 10, subjectId: 10, subject: 'Anglais', title: 'Anglais interdit 4ème', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+      ]}
+      classesList={[
+        ...baseProps.classesList,
+        { id: 86, schoolId: 1, academicYearId: 2026, name: '4ème' },
+      ]}
+      approvedSubjectsList={[{ id: 10, name: 'Anglais' }, { id: 11, name: 'Français' }]}
+      teacherTeachingAssignments={[
+        { classId: 85, subjectId: 10, isActive: true },
+        { classId: 86, subjectId: 11, isActive: true },
+      ]}
+    /> as any,
+    'teacher',
+    1,
+  );
+
+  const classSelect = screen.getByLabelText('Division (Classe)') as HTMLSelectElement;
+  const subject = screen.getByLabelText('Matière') as HTMLSelectElement;
+  const evaluation = findEvaluationSelect() as HTMLSelectElement;
+  fireEvent.change(classSelect, { target: { value: '85' } });
+  await waitFor(() => expect(classSelect.value).toBe('85'));
+  fireEvent.change(subject, { target: { value: 'id:10' } });
+  expect(within(evaluation).getByRole('option', { name: /Anglais 5ème/ })).toBeDefined();
+  expect(within(evaluation).queryByRole('option', { name: /Français interdit 5ème/ })).toBeNull();
+
+  fireEvent.change(classSelect, { target: { value: '86' } });
+  await waitFor(() => expect(subject.value).toBe(''));
+  expect(within(subject).getByRole('option', { name: 'Français' })).toBeDefined();
+  expect(within(subject).queryByRole('option', { name: 'Anglais' })).toBeNull();
+  expect(within(evaluation).getByRole('option', { name: /Français 4ème/ })).toBeDefined();
+  expect(within(evaluation).queryByRole('option', { name: /Anglais interdit 4ème/ })).toBeNull();
+});
+
+test('does not expose evaluations from another school to an exact teacher assignment', () => {
+  renderWithAuth(
+    <NotesView
+      {...baseProps}
+      evaluationsList={[
+        { id: 1, schoolId: 1, classId: 85, teacherId: 10, subjectId: 10, subject: 'Math', title: 'Évaluation école active', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+        { id: 99, schoolId: 2, classId: 85, teacherId: 10, subjectId: 10, subject: 'Math', title: 'Évaluation autre école', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+      ]}
+      gradesList={[{ id: 99, evaluationId: 99, studentId: 201, score: '19', remarks: '' }]}
+      teacherTeachingAssignments={[{ classId: 85, subjectId: 10, isActive: true }]}
+    /> as any,
+    'teacher',
+    1,
+  );
+
+  const evaluation = findEvaluationSelect();
+  within(evaluation).getByText(/Évaluation école active/);
+  expect(within(evaluation).queryByText(/Évaluation autre école/)).toBeNull();
+  expect(screen.queryByText('19')).toBeNull();
+});
+
+test('preserves automatic filter selection behavior for School Admin', async () => {
+  renderWithAuth(
+    <NotesView {...evaluationFilterProps} initialSelectedEvalId={1} /> as any,
+    'school_admin',
+    1,
+  );
+
+  const { subject, evaluation } = getEvaluationFilterSelects();
+  fireEvent.change(subject, { target: { value: 'id:11' } });
+  await waitFor(() => expect(evaluation.value).toBe('3'));
 });
 
 test('recalculates filter options when class, school, or evaluation period data changes', async () => {
@@ -279,7 +478,7 @@ test('recalculates filter options when class, school, or evaluation period data 
     ...evaluationFilterProps,
     evaluationsList: [
       ...evaluationFilterProps.evaluationsList,
-      { id: 5, classId: 86, teacherId: 10, subjectId: 12, subject: 'Histoire', title: 'Devoir classe B', type: 'devoir', date: '2026-07-01', maxScore: 20, coefficient: 1 },
+      { id: 5, schoolId: 2, classId: 86, teacherId: 10, subjectId: 12, subject: 'Histoire', title: 'Devoir classe B', type: 'devoir', date: '2026-07-01', maxScore: 20, coefficient: 1 },
     ],
     classesList: [
       ...baseProps.classesList,
@@ -316,7 +515,7 @@ test('recalculates filter options when class, school, or evaluation period data 
       <NotesView
         {...contextProps}
         evaluationsList={[
-          { id: 9, classId: 85, teacherId: 10, subjectId: 13, subject: 'Géographie', title: 'Évaluation nouvelle période', type: 'evaluation_mensuelle', date: '2026-09-01', maxScore: 20, coefficient: 1, termId: 2 },
+          { id: 9, schoolId: 1, classId: 85, teacherId: 10, subjectId: 13, subject: 'Géographie', title: 'Évaluation nouvelle période', type: 'evaluation_mensuelle', date: '2026-09-01', maxScore: 20, coefficient: 1, termId: 2 },
         ]}
         schoolFilterId={1}
         onSchoolFilterChange={schoolAdminChange}
@@ -361,8 +560,8 @@ test('a homeroom teacher does not see evaluations or grades without an exact tea
 
 test('teacher sees a same-class same-subject evaluation even when teacherId differs', () => {
   const evaluations = [
-    { id: 3, classId: 85, teacherId: 99, subjectId: 10, subject: 'Math', title: 'Admin-created Math', date: '2026-07-02', maxScore: 20, coefficient: 1 },
-    { id: 4, classId: 85, teacherId: 99, subject: 'Science', title: 'Other subject', date: '2026-07-02', maxScore: 20, coefficient: 1 },
+    { id: 3, schoolId: 1, classId: 85, teacherId: 99, subjectId: 10, subject: 'Math', title: 'Admin-created Math', date: '2026-07-02', maxScore: 20, coefficient: 1 },
+    { id: 4, schoolId: 1, classId: 85, teacherId: 99, subject: 'Science', title: 'Other subject', date: '2026-07-02', maxScore: 20, coefficient: 1 },
   ];
 
   renderWithAuth(
@@ -383,8 +582,8 @@ test('teacher sees a same-class same-subject evaluation even when teacherId diff
 
 test('teacher filters evaluations by subjectId when the stored subject name is stale', () => {
   const evaluations = [
-    { id: 7, classId: 85, teacherId: 99, subjectId: 10, subject: 'Ancien libellé', title: 'Current subject by ID', date: '2026-07-02', maxScore: 20, coefficient: 1 },
-    { id: 8, classId: 85, teacherId: 99, subjectId: 11, subject: 'Math', title: 'Other subject by ID', date: '2026-07-02', maxScore: 20, coefficient: 1 },
+    { id: 7, schoolId: 1, classId: 85, teacherId: 99, subjectId: 10, subject: 'Ancien libellé', title: 'Current subject by ID', date: '2026-07-02', maxScore: 20, coefficient: 1 },
+    { id: 8, schoolId: 1, classId: 85, teacherId: 99, subjectId: 11, subject: 'Math', title: 'Other subject by ID', date: '2026-07-02', maxScore: 20, coefficient: 1 },
   ];
 
   renderWithAuth(
@@ -416,7 +615,7 @@ test('teacher subject picker excludes approved subjects that are not assigned by
 
   fireEvent.click(screen.getByRole('button', { name: /Créer un Devoir \/ Évaluation/i }));
 
-  const createFormSelects = Array.from(document.querySelectorAll('#box-eval-form select'));
+  const createFormSelects = Array.from(document.querySelectorAll<HTMLSelectElement>('#box-eval-form select'));
   const createFormSubjectSelect = createFormSelects[1];
   if (!createFormSubjectSelect) throw new Error('Could not locate create evaluation subject selector');
   expect(within(createFormSubjectSelect).getByRole('option', { name: 'Math' })).toBeDefined();
@@ -459,7 +658,9 @@ test('allows creating an evaluation with the monthly evaluation type', () => {
   );
 
   fireEvent.click(screen.getByRole('button', { name: /Créer un Devoir \/ Évaluation/i }));
-  const [classSelect, subjectSelect, typeSelect] = Array.from(document.querySelectorAll('#box-eval-form select'));
+  const [classSelect, subjectSelect, typeSelect] = Array.from(
+    document.querySelectorAll<HTMLSelectElement>('#box-eval-form select'),
+  );
   if (!classSelect || !subjectSelect || !typeSelect) throw new Error('Could not locate evaluation form selectors');
   fireEvent.change(classSelect, { target: { value: '85' } });
   fireEvent.change(subjectSelect, { target: { value: 'Math' } });
@@ -564,8 +765,8 @@ test('sorts students in the grade-entry table by family name and first name', ()
 
 test('teacher sees an approved global class evaluation but not an unapproved global class evaluation', () => {
   const evaluations = [
-    { id: 5, classId: 85, teacherId: 99, subjectId: 10, subject: 'Math', title: 'Approved global class', date: '2026-07-02', maxScore: 20, coefficient: 1 },
-    { id: 6, classId: 86, teacherId: 99, subjectId: 10, subject: 'Math', title: 'Unapproved global class', date: '2026-07-02', maxScore: 20, coefficient: 1 },
+    { id: 5, schoolId: 1, classId: 85, teacherId: 99, subjectId: 10, subject: 'Math', title: 'Approved global class', date: '2026-07-02', maxScore: 20, coefficient: 1 },
+    { id: 6, schoolId: 1, classId: 86, teacherId: 99, subjectId: 10, subject: 'Math', title: 'Unapproved global class', date: '2026-07-02', maxScore: 20, coefficient: 1 },
   ];
   const classes = [
     { id: 85, schoolId: null, academicYearId: 2026, name: 'Global approved', status: 'approved' },

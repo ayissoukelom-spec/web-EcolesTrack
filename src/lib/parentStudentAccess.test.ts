@@ -46,7 +46,8 @@ const mockDb = {
           : builder.table === parents
           ? mockState.parents.filter((parent) => parent.userId === params[0] && parent.schoolId === params[1])
           : builder.table === students
-            ? mockState.students.filter((student) => student.parentId === params[0] && student.schoolId === params[1])
+            ? mockState.students.filter((student) => student.parentId === params[0]
+              && (params[1] == null || student.schoolId === params[1]))
             : builder.table === userSchools
               ? mockState.memberships.filter((membership) => membership.userId === params[0]
                 && membership.schoolId === params[1]
@@ -62,7 +63,7 @@ const mockDb = {
 
 vi.mock('../db/index.ts', () => ({ db: mockDb }));
 
-const { getParentChildStudentIds } = await import('./parentStudentAccess.ts');
+const { getParentChildStudentIds, getParentSchoolLinkedStudentIds } = await import('./parentStudentAccess.ts');
 
 describe('getParentChildStudentIds', () => {
   beforeEach(() => {
@@ -155,5 +156,48 @@ describe('getParentChildStudentIds', () => {
     mockState.memberships = [{ userId: 10, schoolId: 1, role: 'parent', isActive }];
 
     await expect(getParentChildStudentIds(10, 1)).resolves.toEqual([]);
+  });
+});
+
+describe('getParentSchoolLinkedStudentIds', () => {
+  beforeEach(() => {
+    mockState.parents = [
+      { id: 1, userId: 10, schoolId: 1, studentId: 900 },
+      { id: 2, userId: 20, schoolId: 1, studentId: 901 },
+      { id: 3, userId: 10, schoolId: 2, studentId: 902 },
+    ];
+    mockState.students = [
+      { id: 101, parentId: 1, schoolId: 1 },
+      { id: 102, parentId: 1, schoolId: 1 },
+      { id: 201, parentId: 2, schoolId: 1 },
+      { id: 202, parentId: 1, schoolId: 2 },
+      { id: 301, parentId: 3, schoolId: 2 },
+    ];
+    mockState.memberships = [
+      { userId: 10, schoolId: 1, role: 'parent', isActive: true },
+      { userId: 10, schoolId: 2, role: 'parent', isActive: null },
+      { userId: 20, schoolId: 1, role: 'parent', isActive: true },
+    ];
+    mockState.schools = [1, 2];
+  });
+
+  it('keeps event-school-linked children available for historical records without mixing school profiles', async () => {
+    await expect(getParentSchoolLinkedStudentIds(10, 1)).resolves.toEqual([101, 102, 202]);
+    await expect(getParentSchoolLinkedStudentIds(10, 2)).resolves.toEqual([301]);
+    await expect(getParentChildStudentIds(10, 1)).resolves.toEqual([101, 102]);
+  });
+
+  it('requires an active or historically active parent membership', async () => {
+    mockState.memberships = [{ userId: 10, schoolId: 1, role: 'parent', isActive: null }];
+    await expect(getParentSchoolLinkedStudentIds(10, 1)).resolves.toEqual([101, 102, 202]);
+
+    mockState.memberships = [{ userId: 10, schoolId: 1, role: 'parent', isActive: false }];
+    await expect(getParentSchoolLinkedStudentIds(10, 1)).resolves.toEqual([]);
+  });
+
+  it('fails closed without a verified school or the exact parent identity', async () => {
+    await expect(getParentSchoolLinkedStudentIds(null, 1)).resolves.toEqual([]);
+    await expect(getParentSchoolLinkedStudentIds(10, null)).resolves.toEqual([]);
+    await expect(getParentSchoolLinkedStudentIds(20, 2)).resolves.toEqual([]);
   });
 });

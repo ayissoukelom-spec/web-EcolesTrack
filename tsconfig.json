@@ -25,6 +25,7 @@
   },
   "exclude": [
     "tmp*.ts",
-    "tmp*.tsx"
+    "tmp*.tsx",
+    "mobile/**"
   ]
 }

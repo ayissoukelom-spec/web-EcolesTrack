@@ -55,6 +55,7 @@ import {
   preflightOfficialBulletinStandardFonts,
   resolveOfficialBulletinFontResources,
 } from './officialBulletinStandardFonts.ts';
+import { isValidAccessLifecycleSession } from '../server/accessSessionLifecycle.ts';
 
 const bulletinLogoS3 = vi.hoisted(() => ({
   send: vi.fn(),
@@ -388,7 +389,7 @@ describe('résolution des périodes historiques', () => {
       { id: 3, name: 'Trimestre 3', periodType: 'trimester', orderIndex: 3, academicYearId: 2 },
       { id: 4, name: 'Semestre 1', periodType: 'semester', orderIndex: 1, academicYearId: 2 },
       { id: 5, name: 'Semestre 2', periodType: 'semester', orderIndex: 2, academicYearId: 2 },
-    ] as const;
+    ];
 
     const bulletins = [
       { id: 101, termId: 1, studentId: 10, schoolYearId: 2, average: '12.5', rank: 5 },
@@ -2889,11 +2890,7 @@ async function prepareBulletinWithStandardFontResources(
     },
     provenance: {
       authenticatedUserId: 7,
-      accessContext: {
-        kind: 'global',
-        globalRole: 'super_admin',
-        identity: { userId: 7 },
-      },
+      accessContext: makeVerifiedSuperAdminContext(7),
       schoolId: 1,
     },
     renderResources: {
@@ -2906,6 +2903,25 @@ async function prepareBulletinWithStandardFontResources(
       logo: renderResources.logo,
     },
   });
+}
+
+function makeVerifiedSuperAdminContext(userId: number) {
+  const candidate = {
+    sessionId: `bulletin-snapshot-test-${userId}`,
+    userId,
+    status: 'active',
+    contextVersion: 1,
+    expiresAtEpochMs: Date.now() + 60_000,
+    context: {
+      kind: 'global',
+      identity: { userId },
+      globalRole: 'super_admin',
+    },
+  };
+  if (!isValidAccessLifecycleSession(candidate) || candidate.context === null) {
+    throw new Error('Expected a valid verified Super Admin access context fixture.');
+  }
+  return candidate.context;
 }
 
 describe('official bulletin logo resource loading', () => {

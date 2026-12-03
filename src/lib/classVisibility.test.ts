@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isClassVisibleToSchool } from './classVisibility';
+import { getClassGroupsVisibleToSchool, isClassVisibleToSchool } from './classVisibility';
 
 describe('isClassVisibleToSchool', () => {
   it('accepts a globally defined class approved for the active school', () => {
@@ -9,8 +9,7 @@ describe('isClassVisibleToSchool', () => {
   it('rejects a globally defined class without approval', () => {
     expect(isClassVisibleToSchool({ id: 124, name: '1ère D', schoolId: null, academicYearId: 1 }, 14)).toBe(false);
   });
-});import { describe, expect, it } from 'vitest';
-import { getClassGroupsVisibleToSchool } from './classVisibility';
+});
 
 const classGroups = [
   { id: 'ceg', name: 'CEG (6ème à 3ème)', classNames: ['6ème', '5ème', '4ème', '3ème'] },

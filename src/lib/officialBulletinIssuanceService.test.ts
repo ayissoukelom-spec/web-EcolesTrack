@@ -389,6 +389,7 @@ describe('official bulletin issuance and rectification', () => {
       S3_ACCESS_KEY_ID: 'test-access-key',
       S3_SECRET_ACCESS_KEY: 'test-secret-key',
       S3_FORCE_PATH_STYLE: 'true',
+      OFFICIAL_BULLETIN_LOCAL_ISSUANCE_ENABLED: 'false',
       OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED: 'true',
       OFFICIAL_BULLETIN_PUBLIC_VERIFICATION_ENABLED: 'true',
       OFFICIAL_BULLETIN_VERIFICATION_ORIGIN: 'https://staging.example.test',

@@ -28,9 +28,24 @@ function readAuditContext(value: unknown): AuditEvent['auditContext'] | undefine
     return undefined;
   }
 
+  const normalizedSchoolId: number | null | undefined = schoolId === undefined
+    ? undefined
+    : schoolId === null
+      ? null
+      : typeof schoolId === 'number'
+        ? schoolId
+        : undefined;
+  const normalizedSchoolName: string | null | undefined = schoolName === undefined
+    ? undefined
+    : schoolName === null
+      ? null
+      : typeof schoolName === 'string'
+        ? schoolName
+        : undefined;
+
   return {
-    actorActiveSchoolId: typeof schoolId === 'number' || schoolId === null ? schoolId : undefined,
-    actorActiveSchoolName: typeof schoolName === 'string' || schoolName === null ? schoolName : undefined,
+    actorActiveSchoolId: normalizedSchoolId,
+    actorActiveSchoolName: normalizedSchoolName,
   };
 }
 

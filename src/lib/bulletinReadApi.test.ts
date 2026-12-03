@@ -61,6 +61,8 @@ const baseDetailResponse: BulletinDetailResponse = {
   schoolYearName: '2025-2026',
   termId: 7,
   termName: 'Trimestre 1',
+  termStartDate: null,
+  termEndDate: null,
   average: 14.5,
   totalPoints: 58,
   totalCoefficients: 4,

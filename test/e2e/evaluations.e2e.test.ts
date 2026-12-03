@@ -7,6 +7,7 @@ const FIXTURES = {
     { id: 2, uid: 'school-uid', email: 'school@x.test', name: 'SchoolAdmin', role: 'school_admin', schoolId: 10, isDeleted: false },
     { id: 3, uid: 'teacher-uid', email: 'teacher@x.test', name: 'Teacher', role: 'teacher', schoolId: 10, isDeleted: false },
   ],
+  schools: [] as Array<{ id: number }>,
   classes: [
     { id: 100, name: 'Class A', schoolId: 10, academicYearId: 1, levelId: 1, teacherId: 77 },
     { id: 200, name: 'Other School Class', schoolId: 20, academicYearId: 1, levelId: 1, teacherId: 88 },
@@ -89,6 +90,7 @@ function parseQueryChunks(sqlObj: any, conditions: Cond) {
     subjectid: 'subjectId',
     studentid: 'studentId',
     userid: 'userId',
+    parentid: 'parentId',
     status: 'status',
     isactive: 'isActive',
     id: 'id',
@@ -232,6 +234,7 @@ function resolveTableName(table: any) {
   if (typeof drizzleTableName === 'string') {
     const normalizedName = drizzleTableName.toLowerCase().replace(/_/g, '');
     if (normalizedName === 'users') return 'users';
+    if (normalizedName === 'schools') return 'schools';
     if (normalizedName === 'schoolclasses') return 'schoolClasses';
     if (normalizedName === 'schoolcycles') return 'schoolCycles';
     if (normalizedName === 'schoolperiodtypeapprovals') return 'schoolPeriodTypeApprovals';
@@ -258,6 +261,7 @@ function resolveTableName(table: any) {
     const lower = table.toLowerCase();
     const normalized = lower.replace(/_/g, '');
     if (normalized.includes('users')) return 'users';
+    if (normalized === 'schools') return 'schools';
     if (normalized.includes('schoolclasses')) return 'schoolClasses';
     if (normalized.includes('schoolcycles')) return 'schoolCycles';
     if (normalized.includes('schoolperiodtypeapprovals')) return 'schoolPeriodTypeApprovals';
@@ -320,6 +324,7 @@ function filterRows(rows: any[], conditions: Cond) {
     if (conditions.email !== undefined && !matches(String(row.email).toLowerCase(), String(conditions.email).toLowerCase())) return false;
     if (conditions.schoolId !== undefined && !matches(row.schoolId, conditions.schoolId)) return false;
     if (conditions.userId !== undefined && !matches(row.userId, conditions.userId)) return false;
+    if (conditions.parentId !== undefined && !matches(row.parentId, conditions.parentId)) return false;
     if (conditions.classId !== undefined && !matches(row.classId, conditions.classId)) return false;
     if (conditions.teacherId !== undefined && !matches(row.teacherId, conditions.teacherId)) return false;
     if (conditions.studentId !== undefined && !matches(row.studentId, conditions.studentId)) return false;
@@ -333,6 +338,9 @@ function filterRows(rows: any[], conditions: Cond) {
 
 function createMockDb() {
   const db = {
+    selectDistinct(selection: any = {}) {
+      return this.select(selection);
+    },
     select(selection: any = {}) {
       const builder: any = {
         _rows: [] as any[],
@@ -341,6 +349,7 @@ function createMockDb() {
         from(table: any) {
           this._table = resolveTableName(table);
           this._rows = (this._table === 'users' ? FIXTURES.users
+            : this._table === 'schools' ? FIXTURES.schools
             : this._table === 'classes' ? FIXTURES.classes
             : this._table === 'teachers' ? FIXTURES.teachers
             : this._table === 'teacherSubjects' ? FIXTURES.teacherSubjects
@@ -388,6 +397,7 @@ function createMockDb() {
             return this;
           }
           const joinedRows = (joinedTable === 'users' ? FIXTURES.users
+            : joinedTable === 'schools' ? FIXTURES.schools
             : joinedTable === 'classes' ? FIXTURES.classes
             : joinedTable === 'teachers' ? FIXTURES.teachers
             : joinedTable === 'teacherSubjects' ? FIXTURES.teacherSubjects
@@ -981,5 +991,97 @@ describe('GET tenant-scoped teacher lists', () => {
 
     expect(response.body.map((evaluation: any) => evaluation.id)).toContain(901);
     expect(response.body.map((evaluation: any) => evaluation.id)).not.toContain(902);
+  });
+
+  it('filters parent evaluations by exact child school/class pairs and the active school context', async () => {
+    const userId = 7001;
+    const otherParentId = 7002;
+    const noChildUserId = 7003;
+    const unlinkedUserId = 7004;
+    const fixtureClassIds = [910, 911, 920, 930];
+    const fixtureEvaluationIds = [8701, 8702, 8703, 8704, 8705, 8706, 8707, 8708];
+    const fixtureStudentIds = [7101, 7102, 7103, 7201, 7301];
+
+    FIXTURES.schools.push({ id: 10 }, { id: 20 });
+    FIXTURES.classes.push(
+      { id: 910, name: 'Shared Global Class', schoolId: null, academicYearId: 1, levelId: 1, teacherId: null },
+      { id: 911, name: 'Second Global Class', schoolId: null, academicYearId: 1, levelId: 1, teacherId: null },
+      { id: 920, name: 'School B Class', schoolId: 20, academicYearId: 1, levelId: 1, teacherId: null },
+      { id: 930, name: 'School A Class', schoolId: 10, academicYearId: 1, levelId: 1, teacherId: null },
+    );
+    FIXTURES.users.push(
+      { id: userId, uid: 'parent-multifunction', email: 'parent-multi@x.test', name: 'Parent Multi', role: 'parent', schoolId: 10, isDeleted: false },
+      { id: otherParentId, uid: 'parent-other', email: 'parent-other@x.test', name: 'Other Parent', role: 'parent', schoolId: 10, isDeleted: false },
+      { id: noChildUserId, uid: 'parent-no-child', email: 'parent-no-child@x.test', name: 'Parent Without Child', role: 'parent', schoolId: 10, isDeleted: false },
+      { id: unlinkedUserId, uid: 'parent-no-membership', email: 'parent-no-membership@x.test', name: 'Parent Without Membership', role: 'parent', schoolId: 10, isDeleted: false },
+    );
+    FIXTURES.userSchools.push(
+      { id: 7101, userId, schoolId: 10, role: 'parent', isActive: true },
+      { id: 7102, userId, schoolId: 20, role: 'parent', isActive: true },
+      { id: 7103, userId, schoolId: 20, role: 'school_admin', isActive: true },
+      { id: 7201, userId: otherParentId, schoolId: 10, role: 'parent', isActive: true },
+      { id: 7301, userId: noChildUserId, schoolId: 10, role: 'parent', isActive: true },
+    );
+    FIXTURES.parents.push(
+      { id: 7101, userId, schoolId: 10 },
+      { id: 7102, userId, schoolId: 20 },
+      { id: 7201, userId: otherParentId, schoolId: 10 },
+      { id: 7301, userId: noChildUserId, schoolId: 10 },
+      { id: 7401, userId: unlinkedUserId, schoolId: 10 },
+    );
+    FIXTURES.students.push(
+      { id: 7101, parentId: 7101, schoolId: 10, classId: 910 },
+      { id: 7102, parentId: 7101, schoolId: 10, classId: 910 },
+      { id: 7103, parentId: 7101, schoolId: 10, classId: 911 },
+      { id: 7201, parentId: 7102, schoolId: 20, classId: 920 },
+      { id: 7301, parentId: 7201, schoolId: 10, classId: 930 },
+    );
+    FIXTURES.evaluations.push(
+      { id: 8701, classId: 910, schoolId: 10, teacherId: null, subjectId: null, subject: 'Math', title: 'School A shared class', type: 'devoir', date: '2026-09-20', coefficient: 1, maxScore: 20, countInBulletin: true },
+      { id: 8702, classId: 911, schoolId: 10, teacherId: null, subjectId: null, subject: 'Math', title: 'School A second class', type: 'devoir', date: '2026-09-20', coefficient: 1, maxScore: 20, countInBulletin: true },
+      { id: 8703, classId: 930, schoolId: 10, teacherId: null, subjectId: null, subject: 'Math', title: 'Other parent class', type: 'devoir', date: '2026-09-20', coefficient: 1, maxScore: 20, countInBulletin: true },
+      { id: 8704, classId: 920, schoolId: 10, teacherId: null, subjectId: null, subject: 'Math', title: 'Crossed school A pair', type: 'devoir', date: '2026-09-20', coefficient: 1, maxScore: 20, countInBulletin: true },
+      { id: 8705, classId: 910, schoolId: 20, teacherId: null, subjectId: null, subject: 'Math', title: 'Same class ID in school B', type: 'devoir', date: '2026-09-20', coefficient: 1, maxScore: 20, countInBulletin: true },
+      { id: 8706, classId: 911, schoolId: 20, teacherId: null, subjectId: null, subject: 'Math', title: 'Crossed school B pair', type: 'devoir', date: '2026-09-20', coefficient: 1, maxScore: 20, countInBulletin: true },
+      { id: 8707, classId: 920, schoolId: 20, teacherId: null, subjectId: null, subject: 'Math', title: 'School B child class', type: 'devoir', date: '2026-09-20', coefficient: 1, maxScore: 20, countInBulletin: true },
+      { id: 8708, classId: 930, schoolId: 20, teacherId: null, subjectId: null, subject: 'Math', title: 'Other parent class in school B', type: 'devoir', date: '2026-09-20', coefficient: 1, maxScore: 20, countInBulletin: true },
+    );
+
+    FIXTURES.ignoreEvaluationQueryConditions = true;
+    try {
+      const getEvaluations = (activeRole: string, activeSchoolId: number, activeUserId: number, uid: string) => request(app)
+        .get('/api/evaluations')
+        .set('x-simulated-role', activeRole)
+        .set('x-simulated-uid', uid)
+        .set('x-simulated-user-id', String(activeUserId))
+        .set('x-simulated-school-id', String(activeSchoolId));
+
+      const schoolAResponse = await getEvaluations('parent', 10, userId, 'parent-multifunction').expect(200);
+      expect(schoolAResponse.body.map((evaluation: any) => evaluation.id).sort()).toEqual([8701, 8702]);
+
+      const schoolBResponse = await getEvaluations('parent', 20, userId, 'parent-multifunction').expect(200);
+      expect(schoolBResponse.body.map((evaluation: any) => evaluation.id)).toEqual([8707]);
+
+      const otherParentResponse = await getEvaluations('parent', 10, otherParentId, 'parent-other').expect(200);
+      expect(otherParentResponse.body.map((evaluation: any) => evaluation.id)).toEqual([8703]);
+
+      const noChildResponse = await getEvaluations('parent', 10, noChildUserId, 'parent-no-child').expect(200);
+      expect(noChildResponse.body).toEqual([]);
+
+      const noMembershipResponse = await getEvaluations('parent', 10, unlinkedUserId, 'parent-no-membership').expect(200);
+      expect(noMembershipResponse.body).toEqual([]);
+
+      const otherSpaceResponse = await getEvaluations('school_admin', 20, userId, 'parent-multifunction').expect(200);
+      expect(otherSpaceResponse.body.map((evaluation: any) => evaluation.id)).toEqual([8707]);
+    } finally {
+      FIXTURES.ignoreEvaluationQueryConditions = false;
+      FIXTURES.schools = FIXTURES.schools.filter((school) => ![10, 20].includes(school.id));
+      FIXTURES.classes = FIXTURES.classes.filter((klass: any) => !fixtureClassIds.includes(klass.id));
+      FIXTURES.users = FIXTURES.users.filter((user: any) => ![userId, otherParentId, noChildUserId, unlinkedUserId].includes(user.id));
+      FIXTURES.userSchools = FIXTURES.userSchools.filter((membership: any) => ![7101, 7102, 7103, 7201, 7301].includes(membership.id));
+      FIXTURES.parents = FIXTURES.parents.filter((parent: any) => ![7101, 7102, 7201, 7301, 7401].includes(parent.id));
+      FIXTURES.students = FIXTURES.students.filter((student: any) => !fixtureStudentIds.includes(student.id));
+      FIXTURES.evaluations = FIXTURES.evaluations.filter((evaluation: any) => !fixtureEvaluationIds.includes(evaluation.id));
+    }
   });
 });

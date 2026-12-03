@@ -244,7 +244,11 @@ import { isExamMention } from './src/lib/examMention.ts';
 import { selectPreferredClassExamConfiguration } from './src/lib/classExamConfiguration.ts';
 import { normalizeFirstName } from './src/lib/studentImport.ts';
 import { canTeacherAccessAbsence } from './src/lib/absenceTeachingAccess.ts';
-import { getParentChildStudentIds, getParentLinkedStudentIds } from './src/lib/parentStudentAccess.ts';
+import {
+  getParentChildStudentIds,
+  getParentLinkedStudentIds,
+  getParentSchoolLinkedStudentIds,
+} from './src/lib/parentStudentAccess.ts';
 import { buildClassAgeStats } from './src/lib/studentAgeStats.ts';
 import { SCHOOL_SUSPENDED_MESSAGE } from './src/lib/schoolSuspensionMessage.ts';
 import { deleteStoredFile, getFileStorageConfig, persistUploadedFile, readStoredFile, resolveStoredLocalPath, sanitizeFileName, streamStoredFileToResponse } from './src/lib/fileStorage.ts';
@@ -1238,7 +1242,7 @@ async function setActiveUserSchool(userId: number | null | undefined, schoolId: 
   return updated[0] ?? null;
 }
 
-function normalizeSpecialization(value: any) {
+function normalizeSpecialization(value: unknown) {
   if (Array.isArray(value)) {
     return value.filter((item) => typeof item === 'string' && item.trim() !== '').join(', ');
   }
@@ -1385,6 +1389,7 @@ async function isApprovedClassForSchool(
   const [cls] = await executor.select().from(classes).where(eq(classes.id, classId));
   if (!cls) return false;
   if (cls.schoolId === targetSchoolId) return true;
+  if (cls.schoolId != null) return false;
   const [schoolClass] = await executor.select().from(schoolClasses).where(
     and(
       eq(schoolClasses.classId, classId),
@@ -1393,6 +1398,22 @@ async function isApprovedClassForSchool(
     )
   );
   return !!schoolClass;
+}
+
+async function revokeMobileParentSessions(
+  executor: Pick<typeof db, 'execute'>,
+  userId: number,
+) {
+  await executor.execute(sql`
+    UPDATE mobile_parent_sessions
+    SET is_active = false,
+        revoked_at = COALESCE(revoked_at, now()),
+        family_revoked_at = COALESCE(family_revoked_at, now()),
+        rotation_request_id = NULL,
+        rotation_successor_ciphertext = NULL,
+        rotation_recovery_expires_at = NULL
+    WHERE parent_id = ${String(userId)}
+  `);
 }
 
 async function validateTeacherClassSubjectAssignments(
@@ -1985,7 +2006,7 @@ async function isApprovedSubjectForSchool(subjectName: string, targetSchoolId: n
   return !!approvedSubject;
 }
 
-function formatUserUpdateDiff(targetUser: any, incoming: { email: string | null; name: string; role: string; schoolId?: any; phone?: string; specialization?: any }) {
+function formatUserUpdateDiff(targetUser: any, incoming: { email: string | null; name: string; role: string; schoolId?: any; phone?: string; specialization?: string | null }) {
   const changes: string[] = [];
   const previousEmail = targetUser.email ?? null;
   const updatedEmail = incoming.email ?? null;
@@ -2005,14 +2026,17 @@ function formatUserUpdateDiff(targetUser: any, incoming: { email: string | null;
   if (incoming.phone != null && incoming.phone !== '' && incoming.phone !== targetUser.phone) {
     changes.push(`phone: "${targetUser.phone ?? ''}" → "${incoming.phone}"`);
   }
-  const normalizedIncomingSpecialization = normalizeSpecialization(incoming.specialization);
-  const existingSpecialization = typeof targetUser.specialization === 'string'
-    ? targetUser.specialization
-    : Array.isArray(targetUser.specialization)
-      ? targetUser.specialization.join(', ')
-      : '';
-  if (normalizedIncomingSpecialization !== '' && normalizedIncomingSpecialization !== existingSpecialization) {
-    changes.push(`specialization: "${existingSpecialization}" → "${normalizedIncomingSpecialization}"`);
+  if (incoming.specialization !== undefined) {
+    const normalizeAuditSpecialization = (value: unknown): string | null => {
+      const normalized = normalizeSpecialization(value);
+      return normalized === '' ? null : normalized;
+    };
+    const formatSpecialization = (value: string | null) => value === null ? 'NULL' : JSON.stringify(value);
+    const previousSpecialization = normalizeAuditSpecialization(targetUser.specialization);
+    const updatedSpecialization = normalizeAuditSpecialization(incoming.specialization);
+    if (updatedSpecialization !== previousSpecialization) {
+      changes.push(`specialization: ${formatSpecialization(previousSpecialization)} → ${formatSpecialization(updatedSpecialization)}`);
+    }
   }
 
   return changes.length > 0 ? `Champs modifiés: ${changes.join('; ')}` : 'Aucun champ modifié détecté.';
@@ -3811,7 +3835,9 @@ export async function createApp() {
           userPhone: users.phone,
         }).from(users).where(and(
           inArray(users.id, userIds),
-          eq(users.isDeleted, false),
+          actor.role === 'school_admin' && req.query.includeDeleted === 'true'
+            ? sql`true`
+            : eq(users.isDeleted, false),
         ));
         const localUsers = selectedUsers.filter((user) => user.role !== 'super_admin'
           && (actor.role !== 'school_accountant'
@@ -3898,8 +3924,13 @@ export async function createApp() {
       }
 
       // Build filter conditions
-      const includeDeleted = actor.role === 'super_admin'
-        && req.query.includeDeleted === 'true';
+      const includeDeleted = (
+        actor.role === 'super_admin'
+        && req.query.includeDeleted === 'true'
+      ) || (
+        actor.role === 'school_admin'
+        && req.query.includeDeleted === 'true'
+      );
       let filterConditions: any = includeDeleted ? undefined : eq(users.isDeleted, false);
 
       // Apply role-based filtering
@@ -4263,9 +4294,6 @@ export async function createApp() {
         }
       }
 
-      if (role === 'school_admin' && academicYearId == null) {
-        return res.status(400).json({ error: 'Missing required field: academicYearId is required for school_admin role' });
-      }
       if (academicYearId != null) {
         const [yearRow] = await db.select().from(academicYears).where(eq(academicYears.id, academicYearId));
         if (!yearRow || (yearRow.schoolId !== null && yearRow.schoolId !== resolvedSchoolId)) {
@@ -4490,23 +4518,61 @@ export async function createApp() {
 
       const id = parseInt(req.params.id);
       const { email, name, lastName, firstNames, role, additionalRole, schoolId: incomingSchoolId, academicYearId: rawAcademicYearId, phone, specialization, subjectIds, globalSubjectIds, gender, classIds, classSelectionScopeIds, teachingAssignments, teachingAssignmentScope, teachingAssignmentOverrides, studentId } = req.body;
+      const profileScopeProvided = Object.prototype.hasOwnProperty.call(req.body, 'profileScope');
+      let profileScope: { role: 'teacher' | 'parent' | 'school_admin'; schoolId: number } | null = null;
+      if (profileScopeProvided) {
+        const rawProfileScope = req.body.profileScope;
+        const profileSchoolId = rawProfileScope != null && typeof rawProfileScope === 'object' && !Array.isArray(rawProfileScope)
+          ? parsePositiveInteger(rawProfileScope.schoolId)
+          : null;
+        if (
+          rawProfileScope == null
+          || typeof rawProfileScope !== 'object'
+          || Array.isArray(rawProfileScope)
+          || Object.keys(rawProfileScope).some((key) => !['role', 'schoolId'].includes(key))
+          || !['teacher', 'parent', 'school_admin'].includes(rawProfileScope.role)
+          || profileSchoolId == null
+          || role != null
+          || additionalRole != null
+        ) {
+          return res.status(400).json({ error: 'Invalid profile scope' });
+        }
+        profileScope = {
+          role: rawProfileScope.role,
+          schoolId: profileSchoolId,
+        };
+      }
+      const [targetUser] = await db.select().from(users).where(eq(users.id, id));
+      if (!targetUser) return res.status(404).json({ error: 'User not found' });
+      if (actor.role === 'school_admin' && targetUser.isDeleted) {
+        return res.status(403).json({ error: 'Forbidden: cannot modify disabled accounts' });
+      }
+      const effectiveRole = profileScope?.role ?? role ?? targetUser.role;
+      const specializationProvided = Object.prototype.hasOwnProperty.call(req.body, 'specialization')
+        && specialization !== undefined;
       // Only set parsedSchoolId when provided in the request. If omitted, preserve existing DB values.
       const parsedSchoolId = incomingSchoolId != null && incomingSchoolId !== '' ? parseInt(incomingSchoolId, 10) : undefined;
-      if (role === 'parent' && incomingSchoolId != null && incomingSchoolId !== ''
+      if ((role === 'parent' || profileScope?.role === 'parent') && incomingSchoolId != null && incomingSchoolId !== ''
         && parsePositiveInteger(incomingSchoolId) == null) {
         return res.status(400).json({ error: 'Invalid schoolId' });
       }
-      if (role === 'teacher' && incomingSchoolId != null && incomingSchoolId !== ''
+      if ((role === 'teacher' || profileScope?.role === 'teacher') && incomingSchoolId != null && incomingSchoolId !== ''
         && parsePositiveInteger(incomingSchoolId) == null) {
         return res.status(400).json({ error: 'Invalid schoolId' });
       }
-      if (!role) return res.status(400).json({ error: 'Missing required field: role' });
+      if (profileScope && parsedSchoolId != null && parsedSchoolId !== profileScope.schoolId) {
+        return res.status(400).json({ error: 'Conflicting profile school selection' });
+      }
+      const identityOnlyUpdate = role == null && !profileScope
+        && ['email', 'name', 'lastName', 'firstNames', 'phone'].some((key) => Object.prototype.hasOwnProperty.call(req.body, key));
+      const profileUpdateRequested = role != null || profileScope != null;
+      if (!role && !identityOnlyUpdate && !profileScope) return res.status(400).json({ error: 'Missing required field: role' });
       const allowed = ['super_admin', 'school_admin', 'school_accountant', 'teacher', 'surveillant', 'parent'];
-      if (!allowed.includes(role)) return res.status(400).json({ error: 'Invalid role' });
+      if (!allowed.includes(effectiveRole)) return res.status(400).json({ error: 'Invalid role' });
       if (additionalRole != null && (!isLocalMembershipRole(additionalRole) || additionalRole === role)) {
         return res.status(400).json({ error: 'Invalid additionalRole' });
       }
-      const teacherIdentityProvided = role === 'teacher' && (lastName !== undefined || firstNames !== undefined);
+      const teacherIdentityProvided = effectiveRole === 'teacher' && (lastName !== undefined || firstNames !== undefined);
       const normalizedTeacherLastName = teacherIdentityProvided ? String(lastName ?? '').trim().toUpperCase() : '';
       const normalizedTeacherFirstNames = teacherIdentityProvided ? String(firstNames ?? '').trim() : '';
       if (teacherIdentityProvided && (!normalizedTeacherLastName || !normalizedTeacherFirstNames)) {
@@ -4514,7 +4580,7 @@ export async function createApp() {
       }
       const teacherDisplayName = teacherIdentityProvided
         ? `${normalizedTeacherLastName} ${normalizedTeacherFirstNames}`
-        : String(name ?? '').trim();
+        : String(name ?? (profileScope ? targetUser.name : '') ?? '').trim();
       if (!teacherDisplayName) return res.status(400).json({ error: 'Missing required name' });
 
       const academicYearId = rawAcademicYearId != null && rawAcademicYearId !== '' ? parseInt(rawAcademicYearId, 10) : undefined;
@@ -4522,28 +4588,71 @@ export async function createApp() {
         return res.status(400).json({ error: 'Invalid academicYearId' });
       }
 
+      if (profileScope) {
+        if (isSchoolOperationsRole(actor.role) && actor.schoolId !== profileScope.schoolId) {
+          return res.status(403).json({ error: 'Cannot modify a profile outside the active school' });
+        }
+        if (profileScope.role === 'school_admin' && actor.role !== 'super_admin') {
+          return res.status(403).json({ error: 'Only a super_admin can modify a School Admin profile' });
+        }
+        const [profileSchool] = await db.select({ id: schools.id }).from(schools)
+          .where(eq(schools.id, profileScope.schoolId)).limit(1);
+        if (!profileSchool) return res.status(400).json({ error: 'Invalid profile school' });
+        const membership = await getActiveUserSchoolMembership(id, profileScope.schoolId, profileScope.role);
+        if (!membership) return res.status(403).json({ error: 'The selected function is not active in this school' });
+        if (profileScope.role === 'teacher') {
+          const [profile] = await db.select({ id: teachers.id }).from(teachers).where(and(
+            eq(teachers.userId, id),
+            eq(teachers.schoolId, profileScope.schoolId),
+          )).limit(1);
+          if (!profile) return res.status(403).json({ error: 'The selected teacher profile does not exist in this school' });
+        } else if (profileScope.role === 'parent') {
+          const [profile] = await db.select({ id: parents.id }).from(parents).where(and(
+            eq(parents.userId, id),
+            eq(parents.schoolId, profileScope.schoolId),
+          )).limit(1);
+          if (!profile) return res.status(403).json({ error: 'The selected parent profile does not exist in this school' });
+        }
+      }
+
       // Check if school_admin is modifying a user outside their school
-      const [targetUser] = await db.select().from(users).where(eq(users.id, id));
-      if (!targetUser) return res.status(404).json({ error: 'User not found' });
       if (actor.role === 'school_accountant') {
-        if (
+        if (profileScope) {
+          if (
+            actor.schoolId !== profileScope.schoolId
+            || !['teacher', 'parent'].includes(profileScope.role)
+            || additionalRole != null
+          ) {
+            return res.status(403).json({ error: 'Un secrétaire comptable ne peut modifier que les profils des enseignants ou des parents de son établissement actif.' });
+          }
+        } else if (
           actor.schoolId == null
-          || role !== targetUser.role
-          || !['teacher', 'parent'].includes(role)
+          || (!identityOnlyUpdate && role !== targetUser.role)
+          || (!identityOnlyUpdate && !['teacher', 'parent'].includes(effectiveRole))
           || additionalRole != null
           || (parsedSchoolId != null && parsedSchoolId !== actor.schoolId)
         ) {
           return res.status(403).json({ error: 'Un secrétaire comptable ne peut modifier que les profils des enseignants ou des parents de son établissement actif.' });
         }
-        const membership = await getActiveUserSchoolMembership(id, actor.schoolId, role);
-        const profileRows = role === 'teacher'
+        const effectiveMembershipRole = profileScope?.role ?? (identityOnlyUpdate ? targetUser.role : effectiveRole);
+        const membership = await getActiveUserSchoolMembership(id, actor.schoolId, effectiveMembershipRole);
+        const profileRows = effectiveMembershipRole === 'teacher'
           ? await db.select({ schoolId: teachers.schoolId }).from(teachers).where(eq(teachers.userId, id))
           : await db.select({ schoolId: parents.schoolId }).from(parents).where(eq(parents.userId, id));
         if (!membership || !profileRows.some((profile) => profile.schoolId === actor.schoolId)) {
           return res.status(403).json({ error: 'Cannot modify a profile outside the active school' });
         }
       }
-      const isAddingFunction = additionalRole != null;
+      const isAddingFunction = !identityOnlyUpdate && additionalRole != null;
+      if (effectiveRole === 'teacher' && !isAddingFunction && specializationProvided
+        && specialization !== null
+        && typeof specialization !== 'string'
+        && !(Array.isArray(specialization) && specialization.every((value) => typeof value === 'string'))) {
+        return res.status(400).json({ error: 'Invalid specialization' });
+      }
+      const normalizedSpecialization = specializationProvided
+        ? normalizeSpecialization(specialization)
+        : undefined;
       if (isAddingFunction) {
         if (targetUser.isDeleted) {
           return res.status(409).json({ error: 'A globally disabled account cannot have a function changed' });
@@ -4555,20 +4664,20 @@ export async function createApp() {
         if (additionalRole === 'school_accountant' && actor.id === id) {
           return res.status(403).json({ error: 'A super_admin cannot assign the school_accountant function to their own account' });
         }
-        if (additionalRole === 'school_admin') {
-          return res.status(409).json({ error: 'An additional school_admin function requires a role-scoped academic year' });
-        }
         if ((parsedSchoolId ?? targetUser.schoolId) == null) {
           return res.status(400).json({ error: 'A school is required to add a user function' });
         }
         if (isSchoolOperationsRole(actor.role)
-          && (['super_admin', 'school_admin', 'school_accountant'].includes(role)
-            || ['school_admin', 'school_accountant'].includes(targetUser.role)
+          && (String(role) === 'super_admin'
+            || String(role) === 'school_admin'
+            || String(role) === 'school_accountant'
+            || String(targetUser.role) === 'school_admin'
+            || String(targetUser.role) === 'school_accountant'
             || additionalRole === 'school_accountant')) {
           return res.status(403).json({ error: 'Forbidden: school_admin cannot modify protected administrative functions' });
         }
       }
-      if (!isAddingFunction && role !== targetUser.role
+      if (!identityOnlyUpdate && !isAddingFunction && role != null && role !== targetUser.role
         && ['school_admin', 'school_accountant'].some((protectedRole) => (
           protectedRole === role || protectedRole === targetUser.role
         ))) {
@@ -4576,11 +4685,11 @@ export async function createApp() {
           error: 'Use function management to assign school_admin or school_accountant to an existing account.',
         });
       }
-      if (!isAddingFunction && actor.role === 'super_admin' && actor.id === id
+      if (!identityOnlyUpdate && !isAddingFunction && role != null && actor.role === 'super_admin' && actor.id === id
         && role === 'school_accountant' && targetUser.role !== 'school_accountant') {
         return res.status(403).json({ error: 'A super_admin cannot assign the school_accountant function to their own account' });
       }
-      if (isSchoolOperationsRole(actor.role)
+      if (!identityOnlyUpdate && isSchoolOperationsRole(actor.role)
         && (['super_admin', 'school_admin', 'school_accountant'].includes(role)
           || ['school_admin', 'school_accountant'].includes(targetUser.role)
           || additionalRole === 'school_accountant')) {
@@ -4589,14 +4698,14 @@ export async function createApp() {
       const emailWasProvided = Object.prototype.hasOwnProperty.call(req.body, 'email');
       let effectiveEmail = emailWasProvided ? normalizeEmail(email) : targetUser.email ?? null;
       // Legacy whitespace-only parent emails violate the candidate CHECK, so normalize them on update.
-      if (!emailWasProvided && role === 'parent' && normalizeEmail(effectiveEmail) === null) {
+      if (!emailWasProvided && effectiveRole === 'parent' && normalizeEmail(effectiveEmail) === null) {
         effectiveEmail = null;
       }
       const normalizedEffectiveEmail = normalizeEmail(effectiveEmail);
-      if (isEmailRequiredForRole(role) && !normalizedEffectiveEmail) {
+      if (isEmailRequiredForRole(effectiveRole) && !normalizedEffectiveEmail) {
         return res.status(400).json({ error: 'Missing required field: email' });
       }
-      const teacherProfileRows = role === 'teacher'
+      const teacherProfileRows = effectiveRole === 'teacher'
         ? await db.select().from(teachers).where(eq(teachers.userId, id))
         : [];
       if (isSchoolOperationsRole(actor.role) && targetUser.role === 'teacher'
@@ -4604,17 +4713,21 @@ export async function createApp() {
         && !teacherProfileRows.some((profile) => profile.schoolId === actor.schoolId)) {
         return res.status(403).json({ error: 'Forbidden: cannot modify users outside your school' });
       }
-      const requestedTeacherSchoolId = isSchoolOperationsRole(actor.role) ? actor.schoolId : parsedSchoolId;
+      const requestedTeacherSchoolId = profileScope?.role === 'teacher'
+        ? profileScope.schoolId
+        : isSchoolOperationsRole(actor.role) ? actor.schoolId : parsedSchoolId;
       const existingTeacherForUpdate = requestedTeacherSchoolId != null
         ? teacherProfileRows.find((profile) => profile.schoolId === requestedTeacherSchoolId)
         : teacherProfileRows.length === 1 ? teacherProfileRows[0] : undefined;
-      if (role === 'teacher' && teacherProfileRows.length > 1 && requestedTeacherSchoolId == null) {
+      if (profileUpdateRequested && effectiveRole === 'teacher' && teacherProfileRows.length > 1 && requestedTeacherSchoolId == null) {
         return res.status(400).json({ error: 'schoolId is required to select a teacher profile' });
       }
-      const teacherProfileSchoolId = isSchoolOperationsRole(actor.role)
-        ? actor.schoolId
-        : parsedSchoolId ?? existingTeacherForUpdate?.schoolId ?? null;
-      if (role === 'teacher' && !isAddingFunction && !existingTeacherForUpdate) {
+      const teacherProfileSchoolId = profileScope?.role === 'teacher'
+        ? profileScope.schoolId
+        : isSchoolOperationsRole(actor.role)
+          ? actor.schoolId
+          : parsedSchoolId ?? existingTeacherForUpdate?.schoolId ?? null;
+      if (profileUpdateRequested && effectiveRole === 'teacher' && !isAddingFunction && !existingTeacherForUpdate) {
         if (teacherProfileSchoolId == null) {
           return res.status(400).json({ error: 'schoolId is required to create a teacher profile' });
         }
@@ -4635,7 +4748,7 @@ export async function createApp() {
       const teachingAssignmentSchoolId = isSchoolOperationsRole(actor.role)
         ? actor.schoolId
         : teacherProfileSchoolId ?? targetUser.schoolId;
-      const teacherSelectionsProvided = role === 'teacher'
+      const teacherSelectionsProvided = profileUpdateRequested && effectiveRole === 'teacher'
         && (teachingAssignments !== undefined
           || teachingAssignmentScope !== undefined
           || Array.isArray(classIds)
@@ -4647,7 +4760,7 @@ export async function createApp() {
       let normalizedTeachingAssignmentScope: Array<{ classId: number; subjectId: number }> | null = null;
       let normalizedClassSelectionScope: number[] | null = null;
       let effectiveSubjectIds: number[] | undefined;
-      if (role === 'teacher' && teachingAssignmentSchoolId != null) {
+      if (profileUpdateRequested && effectiveRole === 'teacher' && teachingAssignmentSchoolId != null) {
         const existingTeacherSubjects = existingTeacherForUpdate
           ? await db.select({ subjectId: teacherSubjects.subjectId }).from(teacherSubjects).where(and(
             eq(teacherSubjects.teacherId, existingTeacherForUpdate.id),
@@ -4728,7 +4841,7 @@ export async function createApp() {
             ...(requestedTeachingAssignments ?? []).map((assignment) => assignment.subjectId),
           ]));
         }
-      } else if (role === 'teacher' && teacherSelectionsProvided) {
+      } else if (profileUpdateRequested && effectiveRole === 'teacher' && teacherSelectionsProvided) {
         return res.status(400).json({ error: 'A school is required to update teacher assignments' });
       }
       const parentProfileRows = await db.select({
@@ -4740,7 +4853,9 @@ export async function createApp() {
       })
         .from(parents)
         .where(eq(parents.userId, id));
-      const requestedParentSchoolId = isSchoolOperationsRole(actor.role) ? actor.schoolId : parsedSchoolId;
+      const requestedParentSchoolId = profileScope?.role === 'parent'
+        ? profileScope.schoolId
+        : isSchoolOperationsRole(actor.role) ? actor.schoolId : parsedSchoolId;
       if (isSchoolOperationsRole(actor.role) && targetUser.role === 'parent'
         && parentProfileRows.length > 0
         && !parentProfileRows.some((profile) => profile.schoolId === actor.schoolId)) {
@@ -4755,13 +4870,13 @@ export async function createApp() {
         ? parentProfileRows[0]
         : undefined;
       const existingParentForUpdate = exactParentProfileForUpdate ?? historicalSchoollessParent;
-      if (role === 'parent' && parentProfileRows.length > 1 && requestedParentSchoolId == null) {
+      if (profileUpdateRequested && effectiveRole === 'parent' && parentProfileRows.length > 1 && requestedParentSchoolId == null) {
         return res.status(400).json({ error: 'schoolId is required to select a parent profile' });
       }
-      if ((targetUser.role === 'teacher' || targetUser.role === 'surveillant') && role !== targetUser.role) {
+      if (role != null && (targetUser.role === 'teacher' || targetUser.role === 'surveillant') && role !== targetUser.role) {
         return res.status(403).json({ error: 'Forbidden: cannot change role for teacher accounts' });
       }
-      if (isSchoolOperationsRole(actor.role)) {
+      if (isSchoolOperationsRole(actor.role) && !profileScope) {
         if (['teacher', 'parent'].includes(targetUser.role)) {
           const [membership] = actor.schoolId == null ? [] : await db.select({ id: userSchools.id })
             .from(userSchools)
@@ -4791,6 +4906,7 @@ export async function createApp() {
       }
 
       const createsParentProfile = !existingParentForUpdate
+        && !profileScope
         && (isAddingFunction ? additionalRole === 'parent' : role === 'parent');
       let parentProfileSchoolId: number | null = null;
       if (createsParentProfile) {
@@ -4826,10 +4942,10 @@ export async function createApp() {
         : null;
       const parentStudentLinkChanged = parentStudentIdProvided
         && requestedParentStudentId !== (existingParentForUpdate?.studentId ?? null);
-      if (role === 'parent' && parentStudentIdProvided && studentId != null && String(studentId).trim() !== '' && requestedParentStudentId == null) {
+      if (profileUpdateRequested && effectiveRole === 'parent' && parentStudentIdProvided && studentId != null && String(studentId).trim() !== '' && requestedParentStudentId == null) {
         return res.status(400).json({ error: 'Invalid studentId' });
       }
-      if (role === 'parent' && parentStudentLinkChanged && requestedParentStudentId != null) {
+      if (profileUpdateRequested && effectiveRole === 'parent' && parentStudentLinkChanged && requestedParentStudentId != null) {
         const [student] = await db.select({ parentId: students.parentId, schoolId: students.schoolId, isActive: students.isActive })
           .from(students).where(eq(students.id, requestedParentStudentId));
         if (!student || student.isActive !== true) return res.status(400).json({ error: 'Only an active student can be linked to a parent account' });
@@ -4843,7 +4959,7 @@ export async function createApp() {
           return res.status(400).json({ error: 'Student does not belong to the selected parent school' });
         }
       }
-      if (role === 'parent' && existingParentForUpdate?.schoolId == null
+      if (profileUpdateRequested && effectiveRole === 'parent' && existingParentForUpdate?.schoolId == null
         && (phone !== undefined || req.body.address !== undefined
           || Object.prototype.hasOwnProperty.call(req.body, 'studentId'))) {
         return res.status(409).json({
@@ -4853,12 +4969,37 @@ export async function createApp() {
       }
 
       // School operations roles cannot modify protected administrative accounts.
-      if (isSchoolOperationsRole(actor.role) && ['super_admin', 'school_admin', 'school_accountant'].includes(role)) {
-        return res.status(403).json({ error: 'Forbidden: school_admin cannot modify admin accounts' });
-      }
-
-      if (isSchoolOperationsRole(actor.role) && ['super_admin', 'school_admin', 'school_accountant'].includes(targetUser.role)) {
-        return res.status(403).json({ error: 'Forbidden: school_admin cannot modify admin accounts' });
+      if (isSchoolOperationsRole(actor.role)
+        && (['super_admin', 'school_admin', 'school_accountant'].includes(role)
+          || ['super_admin', 'school_admin', 'school_accountant'].includes(targetUser.role))) {
+        if (actor.role === 'school_admin'
+          && (identityOnlyUpdate || role === 'school_accountant')
+          && targetUser.role === 'school_accountant'
+          && targetUser.role === 'school_accountant'
+          && actor.schoolId != null) {
+          const targetMemberships = await db.select({
+            schoolId: userSchools.schoolId,
+            role: userSchools.role,
+            isActive: userSchools.isActive,
+          }).from(userSchools).where(and(
+            eq(userSchools.userId, id),
+            sql`${userSchools.isActive} IS DISTINCT FROM FALSE`,
+          ));
+          const localMemberships = targetMemberships.filter((membership) =>
+            membership.role === 'school_accountant' && membership.schoolId === actor.schoolId
+          );
+          if (targetMemberships.length !== 1
+            || localMemberships.length !== 1
+            || targetMemberships[0].schoolId !== actor.schoolId) {
+            return res.status(403).json({ error: 'Forbidden: school_admin cannot modify shared or administrative accounts' });
+          }
+          const identityOnlyKeys = new Set(['email', 'name', 'lastName', 'firstNames', 'phone']);
+          if (!Object.keys(req.body).every((key) => identityOnlyKeys.has(key))) {
+            return res.status(403).json({ error: 'Forbidden: only identity fields can be updated for this account' });
+          }
+        } else {
+          return res.status(403).json({ error: 'Forbidden: school_admin cannot modify admin accounts' });
+        }
       }
 
       if (normalizedEffectiveEmail != null) {
@@ -4875,26 +5016,40 @@ export async function createApp() {
           if (phoneConflicts.length > 0) return sendDuplicatePhoneResponse(res);
         }
       }
-      if (role !== targetUser.role && !canonicalPhoneForUpdate) return sendInvalidPhoneResponse(res);
+      if (role != null && role !== targetUser.role && !canonicalPhoneForUpdate) return sendInvalidPhoneResponse(res);
 
-      const updatedValues: any = { email: effectiveEmail, name: teacherDisplayName, role: isAddingFunction ? targetUser.role : role, gender: gender ?? null };
+      const updatedValues: any = {
+        email: effectiveEmail,
+        name: teacherDisplayName,
+        ...(role != null ? {
+          role: isAddingFunction ? targetUser.role : effectiveRole,
+          gender: gender ?? null,
+        } : {}),
+        ...(phone !== undefined ? { phone: canonicalPhoneForUpdate } : {}),
+      };
       if (teacherIdentityProvided) {
         updatedValues.lastName = normalizedTeacherLastName;
         updatedValues.firstNames = normalizedTeacherFirstNames;
       }
-      if (!isAddingFunction && parsedSchoolId !== undefined) updatedValues.schoolId = parsedSchoolId;
-      if (phone !== undefined) updatedValues.phone = canonicalPhoneForUpdate;
-      if (role === 'school_admin' && !isAddingFunction) {
-        if (academicYearId == null) {
-          return res.status(400).json({ error: 'Missing required field: academicYearId is required for school_admin role' });
+      if ((role === 'school_admin' || profileScope?.role === 'school_admin') && !isAddingFunction) {
+        if (academicYearId !== undefined) {
+          const selectedSchoolId = profileScope?.schoolId ?? parsedSchoolId ?? targetUser.schoolId;
+          const [yearRow] = await db.select().from(academicYears).where(eq(academicYears.id, academicYearId));
+          if (!yearRow || (yearRow.schoolId !== null && yearRow.schoolId !== selectedSchoolId)) {
+            return res.status(400).json({ error: 'Invalid academicYearId for selected school' });
+          }
+          updatedValues.academicYearId = academicYearId;
         }
-        const selectedSchoolId = incomingSchoolId ? parseInt(String(incomingSchoolId), 10) : null;
-        const [yearRow] = await db.select().from(academicYears).where(eq(academicYears.id, academicYearId));
-        if (!yearRow || (yearRow.schoolId !== null && yearRow.schoolId !== selectedSchoolId)) {
-          return res.status(400).json({ error: 'Invalid academicYearId for selected school' });
+      } else if (isAddingFunction) {
+        if (additionalRole === 'school_admin' && academicYearId !== undefined) {
+          const selectedSchoolId = parsedSchoolId ?? targetUser.schoolId;
+          const [yearRow] = await db.select().from(academicYears).where(eq(academicYears.id, academicYearId));
+          if (!yearRow || (yearRow.schoolId !== null && yearRow.schoolId !== selectedSchoolId)) {
+            return res.status(400).json({ error: 'Invalid academicYearId for selected school' });
+          }
+          updatedValues.academicYearId = academicYearId;
         }
-        updatedValues.academicYearId = academicYearId;
-      } else if (!isAddingFunction) {
+      } else if (role != null && !isAddingFunction) {
         updatedValues.academicYearId = null;
       }
 
@@ -4914,7 +5069,11 @@ export async function createApp() {
         }
         try {
           await db.transaction(async (tx) => {
-            if (membershipRoleToAdd === 'school_admin' || membershipRoleToAdd === 'school_accountant') {
+            if (
+              membershipRoleToAdd === 'parent'
+              || membershipRoleToAdd === 'school_admin'
+              || membershipRoleToAdd === 'school_accountant'
+            ) {
               const [lockedUser] = await tx.select({ id: users.id, isDeleted: users.isDeleted })
                 .from(users)
                 .where(eq(users.id, id))
@@ -4926,7 +5085,10 @@ export async function createApp() {
                 (disabledAccount as Error & { code: string }).code = 'ACCOUNT_NOT_ADMISSIBLE';
                 throw disabledAccount;
               }
-              if (!(await canActivateSchoolFunction(tx, id, membershipSchoolId, membershipRoleToAdd))) {
+              if (
+                (membershipRoleToAdd === 'school_admin' || membershipRoleToAdd === 'school_accountant')
+                && !(await canActivateSchoolFunction(tx, id, membershipSchoolId, membershipRoleToAdd))
+              ) {
                 const conflict = new Error('The active school_admin and school_accountant functions are mutually exclusive.');
                 (conflict as Error & { code: string }).code = 'SCHOOL_FUNCTION_CONFLICT';
                 throw conflict;
@@ -4997,6 +5159,9 @@ export async function createApp() {
                 });
               }
             }
+            if (isAddingFunction && additionalRole === 'school_admin' && academicYearId !== undefined) {
+              await tx.update(users).set({ academicYearId }).where(eq(users.id, id));
+            }
           });
         } catch (error: any) {
           if (error?.code === 'SCHOOL_FUNCTION_CONFLICT') {
@@ -5050,14 +5215,30 @@ export async function createApp() {
             return res.status(404).json({ error: 'User or school not found' });
           }
         } else {
-          await db.transaction(async (tx) => {
+          const activationStatus = await db.transaction(async (tx) => {
+            if (role === 'parent') {
+              const [lockedUser] = await tx.select({
+                id: users.id,
+                isDeleted: users.isDeleted,
+              }).from(users)
+                .where(eq(users.id, id))
+                .for('update')
+                .limit(1);
+              if (!lockedUser) return 'user_not_found';
+              if (lockedUser.isDeleted) return 'account_not_admissible';
+            }
             await tx.update(userSchools).set({ isActive: true }).where(and(
               eq(userSchools.userId, id),
               eq(userSchools.schoolId, membershipSchoolId),
               eq(userSchools.role, role),
               eq(userSchools.isActive, false),
             ));
+            return 'activated';
           });
+          if (activationStatus === 'user_not_found') return res.status(404).json({ error: 'User not found' });
+          if (activationStatus === 'account_not_admissible') {
+            return res.status(409).json({ error: 'A globally disabled account cannot have a function changed' });
+          }
         }
       }
 
@@ -5066,7 +5247,6 @@ export async function createApp() {
         : await db.transaction(async (tx) => {
           const [lockedUser] = await tx.select({
             id: users.id,
-            role: users.role,
           }).from(users)
             .where(eq(users.id, id))
             .for('update')
@@ -5077,22 +5257,6 @@ export async function createApp() {
             .set(updatedValues)
             .where(eq(users.id, id))
             .returning();
-          if (
-            updatedUser
-            && lockedUser.role !== role
-            && (lockedUser.role === 'parent' || role === 'parent')
-          ) {
-            await tx.execute(sql`
-              UPDATE mobile_parent_sessions
-              SET is_active = false,
-                  revoked_at = COALESCE(revoked_at, now()),
-                  family_revoked_at = COALESCE(family_revoked_at, now()),
-                  rotation_request_id = NULL,
-                  rotation_successor_ciphertext = NULL,
-                  rotation_recovery_expires_at = NULL
-              WHERE parent_id = ${String(id)}
-            `);
-          }
           return updatedUser ? [updatedUser] : [];
         });
 
@@ -5100,7 +5264,7 @@ export async function createApp() {
         return res.status(404).json({ error: 'User not found' });
       }
 
-      if (!isAddingFunction && role === 'teacher') {
+      if (!isAddingFunction && profileUpdateRequested && effectiveRole === 'teacher') {
         let teacherProfileId: number | null = null;
         const teacherPhone = phone !== undefined
           ? canonicalPhoneForUpdate ?? ''
@@ -5109,7 +5273,7 @@ export async function createApp() {
           teacherProfileId = existingTeacherForUpdate.id;
           await db.update(teachers).set({
             phone: teacherPhone,
-            specialization: normalizeSpecialization(specialization) || null,
+            ...(specializationProvided ? { specialization: normalizedSpecialization || null } : {}),
           }).where(and(
             eq(teachers.id, existingTeacherForUpdate.id),
             eq(teachers.schoolId, existingTeacherForUpdate.schoolId),
@@ -5122,7 +5286,7 @@ export async function createApp() {
             userId: id,
             schoolId: teacherProfileSchoolId,
             phone: teacherPhone,
-            specialization: normalizeSpecialization(specialization) || null,
+            specialization: normalizedSpecialization || null,
           }).returning();
           teacherProfileId = inserted?.id ?? null;
         }
@@ -5144,7 +5308,7 @@ export async function createApp() {
             managedClassIds: normalizedClassSelectionScope ?? undefined,
           });
         }
-      } else if (!isAddingFunction && role === 'parent') {
+      } else if (!isAddingFunction && profileUpdateRequested && effectiveRole === 'parent') {
         const parentValues: any = {
           phone: phone !== undefined ? canonicalPhoneForUpdate ?? '' : existingParentForUpdate?.phone || canonicalPhoneForUpdate || '',
           address: typeof req.body.address === 'string' ? req.body.address : existingParentForUpdate?.address || '',
@@ -5189,15 +5353,20 @@ export async function createApp() {
         : actor.role === 'school_accountant'
           ? 'Secrétaire comptable'
           : 'Super administrateur';
+      const diffTargetUser = profileUpdateRequested && effectiveRole === 'teacher' && existingTeacherForUpdate
+        ? { ...targetUser, specialization: existingTeacherForUpdate.specialization }
+        : targetUser;
       const diffDescription = isAddingFunction
-        ? `Added ${additionalRole === 'school_accountant' ? 'Secrétaire comptable' : additionalRole} function in school ${parsedSchoolId ?? targetUser.schoolId}.`
-        : formatUserUpdateDiff(targetUser, {
+        ? `Added ${additionalRole === 'school_accountant' ? 'Secrétaire comptable' : additionalRole} function in school ${parsedSchoolId ?? targetUser.schoolId}.${additionalRole === 'school_admin' && academicYearId !== undefined ? ` Academic year set to ${academicYearId}.` : ''}`
+        : formatUserUpdateDiff(diffTargetUser, {
           email: updatedUser.email ?? null,
           name: updatedUser.name ?? '',
           role: updatedUser.role,
           schoolId: updatedUser.schoolId,
           phone: updatedUser.phone ?? undefined,
-          specialization: updatedUser.specialization,
+          specialization: profileUpdateRequested && effectiveRole === 'teacher' && specializationProvided
+            ? normalizedSpecialization || null
+            : undefined,
         });
       await logAuditEvent(
         actor,
@@ -5209,15 +5378,16 @@ export async function createApp() {
       );
       
       // If teacher role, include classIds in response
-      if (role === 'teacher') {
+      if (profileUpdateRequested && effectiveRole === 'teacher') {
         let classIds: number[] = [];
         let teacherId: number | null = null;
         let phoneValue = phone || '';
-        let specializationValue: string | string[] | null = normalizeSpecialization(specialization) || null;
+        let specializationValue: string | null = specializationProvided
+          ? normalizedSpecialization || null
+          : existingTeacherForUpdate?.specialization ?? null;
         if (existingTeacherForUpdate) {
           teacherId = existingTeacherForUpdate.id;
           phoneValue = existingTeacherForUpdate.phone || phoneValue;
-          specializationValue = existingTeacherForUpdate.specialization || specializationValue;
           const assignments = await db
             .select({ classId: classTeachers.classId })
             .from(classTeachers)
@@ -5529,18 +5699,7 @@ export async function createApp() {
           allowedRoles: ['teacher', 'school_admin', 'school_accountant', 'parent'],
           protectLastSchoolAdmin: true,
           mutation: async (tx, targetUser) => {
-            if (targetUser.role === 'parent') {
-              await tx.execute(sql`
-                UPDATE mobile_parent_sessions
-                SET is_active = false,
-                    revoked_at = COALESCE(revoked_at, now()),
-                    family_revoked_at = COALESCE(family_revoked_at, now()),
-                    rotation_request_id = NULL,
-                    rotation_successor_ciphertext = NULL,
-                    rotation_recovery_expires_at = NULL
-                WHERE parent_id = ${String(id)}
-              `);
-            }
+            await revokeMobileParentSessions(tx, id);
             await tx.insert(auditEvents).values({
               actorUserId: actor.id ?? null,
               actorRole: actor.role,
@@ -5601,18 +5760,7 @@ export async function createApp() {
           operation: 'reactivate',
           allowedRoles: ['teacher', 'school_admin', 'school_accountant', 'parent'],
           mutation: async (tx, targetUser) => {
-            if (targetUser.role === 'parent') {
-              await tx.execute(sql`
-                UPDATE mobile_parent_sessions
-                SET is_active = false,
-                    revoked_at = COALESCE(revoked_at, now()),
-                    family_revoked_at = COALESCE(family_revoked_at, now()),
-                    rotation_request_id = NULL,
-                    rotation_successor_ciphertext = NULL,
-                    rotation_recovery_expires_at = NULL
-                WHERE parent_id = ${String(id)}
-              `);
-            }
+            await revokeMobileParentSessions(tx, id);
             await tx.insert(auditEvents).values({
               actorUserId: actor.id ?? null,
               actorRole: actor.role,
@@ -6289,18 +6437,7 @@ export async function createApp() {
         userId,
         allowDisabledForAdministrativePasswordReset: true,
         mutation: async (_newGeneration, transaction) => {
-          if (targetUser.role === 'parent') {
-            await transaction.execute(sql`
-              UPDATE mobile_parent_sessions
-              SET is_active = false,
-                  revoked_at = COALESCE(revoked_at, now()),
-                  family_revoked_at = COALESCE(family_revoked_at, now()),
-                  rotation_request_id = NULL,
-                  rotation_successor_ciphertext = NULL,
-                  rotation_recovery_expires_at = NULL
-              WHERE parent_id = ${String(userId)}
-            `);
-          }
+          await revokeMobileParentSessions(transaction, userId);
           await updateLocalAuthCredentials(transaction, {
             userId,
             values: {
@@ -6376,7 +6513,7 @@ export async function createApp() {
       }
 
       if (!actorIsOwner && actor.role === 'school_admin') {
-        if (['super_admin', 'school_admin'].includes(targetUser.role)) {
+        if (targetUser.role === 'super_admin') {
           await recordAuditOutcomeAfterRollback({
             ...userProfileAuditBase,
             targetSchool: { id: targetUser.schoolId ?? null },
@@ -6384,6 +6521,41 @@ export async function createApp() {
             description: 'School admin profile update was refused for an administrative account.',
           }, new Error('School admins cannot modify administrative accounts.'));
           return res.status(403).json({ error: 'Forbidden: cannot modify admin accounts' });
+        }
+
+        if (targetUser.isDeleted) {
+          return res.status(403).json({ error: 'Forbidden: cannot modify disabled accounts' });
+        }
+
+        const targetSchoolMemberships = await db.select({
+          schoolId: userSchools.schoolId,
+          role: userSchools.role,
+          isActive: userSchools.isActive,
+        }).from(userSchools).where(and(
+          eq(userSchools.userId, targetUser.id),
+          sql`${userSchools.isActive} IS DISTINCT FROM FALSE`,
+        ));
+        const activeTargetMemberships = targetSchoolMemberships.filter((membership) =>
+          membership.schoolId != null && membership.isActive !== false
+        );
+        const protectedMembership = activeTargetMemberships.some((membership) =>
+          membership.role === 'school_admin' || membership.role === 'school_accountant'
+        );
+        if (protectedMembership) {
+          if (!activeTargetMemberships.some((membership) =>
+            membership.role === 'school_accountant' && membership.schoolId === actor.schoolId
+          )) {
+            return res.status(403).json({ error: 'Forbidden: cannot modify administrative accounts' });
+          }
+          if (activeTargetMemberships.length !== 1
+            || activeTargetMemberships[0].schoolId !== actor.schoolId
+            || activeTargetMemberships[0].role !== 'school_accountant') {
+            return res.status(403).json({ error: 'Forbidden: cannot modify shared or administrative accounts' });
+          }
+          const identityOnlyKeys = new Set(['email', 'name', 'lastName', 'firstNames', 'phone']);
+          if (!Object.keys(req.body).every((key) => identityOnlyKeys.has(key))) {
+            return res.status(403).json({ error: 'Forbidden: only identity fields can be updated for this account' });
+          }
         }
 
         if (actor.schoolId !== targetUser.schoolId) {
@@ -6656,18 +6828,7 @@ export async function createApp() {
             values: { passwordHash: newHash, salt: newSalt, mustReset: false },
             expected: { passwordHash, salt, mustReset: Boolean(mustReset) },
           });
-          if (userRecord.role === 'parent') {
-            await transaction.execute(sql`
-              UPDATE mobile_parent_sessions
-              SET is_active = false,
-                  revoked_at = COALESCE(revoked_at, now()),
-                  family_revoked_at = COALESCE(family_revoked_at, now()),
-                  rotation_request_id = NULL,
-                  rotation_successor_ciphertext = NULL,
-                  rotation_recovery_expires_at = NULL
-              WHERE parent_id = ${String(userRecord.id)}
-            `);
-          }
+          await revokeMobileParentSessions(transaction, userRecord.id);
           await transaction.insert(auditEvents).values({
             actorUserId: userRecord.id,
             actorRole: userRecord.role,
@@ -6945,7 +7106,8 @@ export async function createApp() {
         eq(userSchools.id, membershipId),
         eq(userSchools.userId, targetUserId),
       )).limit(1);
-      if (!membership || !isLocalSchoolRole(membership.role)) {
+      const membershipRole = membership?.role;
+      if (!membership || !isLocalMembershipRole(membershipRole)) {
         return res.status(404).json({ error: 'Function not found' });
       }
       if (!canGrantUserFunction({
@@ -6954,7 +7116,7 @@ export async function createApp() {
         actorSchoolId: actor.schoolId,
         targetUserId,
         targetSchoolId: membership.schoolId,
-        role: membership.role,
+        role: membershipRole,
       })) {
         return res.status(403).json({ error: 'The active function cannot manage this role in the requested scope' });
       }
@@ -6963,15 +7125,26 @@ export async function createApp() {
         userId: targetUserId,
         membershipId,
         schoolId: membership.schoolId,
-        role: membership.role,
+        role: membershipRole,
         nowEpochMs: Date.now(),
         mutation: async (tx) => {
+          if (membershipRole === 'parent') {
+            const parentMemberships = await tx.select({
+              isActive: userSchools.isActive,
+            }).from(userSchools).where(and(
+              eq(userSchools.userId, targetUserId),
+              eq(userSchools.role, 'parent'),
+            ));
+            if (!parentMemberships.some((parentMembership) => parentMembership.isActive !== false)) {
+              await revokeMobileParentSessions(tx, targetUserId);
+            }
+          }
           await appendUserFunctionAuditEvent(tx, {
             actor,
             membershipId,
             schoolId: membership.schoolId,
             targetUserId,
-            role: membership.role,
+            role: membershipRole,
             action: 'deactivate',
             wasActive: true,
           });
@@ -7057,7 +7230,6 @@ export async function createApp() {
         const [updatedUser] = await db.transaction(async (tx) => {
           const [lockedUser] = await tx.select({
             id: users.id,
-            role: users.role,
           }).from(users)
             .where(eq(users.id, targetId))
             .for('update')
@@ -7066,18 +7238,6 @@ export async function createApp() {
 
           const [updated] = await tx.update(users).set({ role: 'super_admin' })
             .where(eq(users.id, targetId)).returning({ id: users.id });
-          if (updated && lockedUser.role === 'parent') {
-            await tx.execute(sql`
-              UPDATE mobile_parent_sessions
-              SET is_active = false,
-                  revoked_at = COALESCE(revoked_at, now()),
-                  family_revoked_at = COALESCE(family_revoked_at, now()),
-                  rotation_request_id = NULL,
-                  rotation_successor_ciphertext = NULL,
-                  rotation_recovery_expires_at = NULL
-              WHERE parent_id = ${String(targetId)}
-            `);
-          }
           return updated ? [updated] : [];
         });
         if (!updatedUser) return res.status(404).json({ error: 'User not found' });
@@ -7143,6 +7303,7 @@ export async function createApp() {
 
       if (result.status === 'user_not_found') return res.status(404).json({ error: 'User not found' });
       if (result.status === 'school_not_found') return res.status(404).json({ error: 'School not found' });
+      if (result.status === 'membership_not_found') return res.status(404).json({ error: 'Function not found' });
       if (result.status === 'account_not_admissible') {
         return res.status(409).json({ error: 'A globally disabled account cannot have a function changed' });
       }
@@ -7153,13 +7314,16 @@ export async function createApp() {
         });
       }
 
-      return res.status(result.status === 'already_active' ? 200 : 201).json({
-        userId: targetId,
-        schoolId,
-        role,
-        membershipId: result.membershipId,
-        alreadyAssigned: result.status === 'already_active',
-      });
+      if (result.status === 'activated' || result.status === 'already_active') {
+        return res.status(result.status === 'already_active' ? 200 : 201).json({
+          userId: targetId,
+          schoolId,
+          role,
+          membershipId: result.membershipId,
+          alreadyAssigned: result.status === 'already_active',
+        });
+      }
+      return res.status(500).json({ error: 'Unexpected function activation result' });
     } catch (error: any) {
       if (error?.code === '23505' || error?.cause?.code === '23505') {
         return res.status(409).json({
@@ -9438,6 +9602,37 @@ export async function createApp() {
         await tx.delete(classes).where(eq(classes.schoolId, id));
         await tx.delete(academicYears).where(eq(academicYears.schoolId, id));
 
+        const parentMembershipsForDeletedSchool = await tx.select({
+          userId: userSchools.userId,
+        }).from(userSchools).where(and(
+          eq(userSchools.schoolId, id),
+          eq(userSchools.role, 'parent'),
+          sql`${userSchools.isActive} IS DISTINCT FROM FALSE`,
+        ));
+        const affectedParentUserIds = Array.from(new Set(
+          parentMembershipsForDeletedSchool.map((membership) => membership.userId),
+        ));
+        if (affectedParentUserIds.length > 0) {
+          const allParentMemberships = await tx.select({
+            userId: userSchools.userId,
+            schoolId: userSchools.schoolId,
+            isActive: userSchools.isActive,
+          }).from(userSchools).where(and(
+            inArray(userSchools.userId, affectedParentUserIds),
+            eq(userSchools.role, 'parent'),
+          ));
+          for (const parentUserId of affectedParentUserIds) {
+            const hasAnotherActiveParentMembership = allParentMemberships.some((membership) => (
+              membership.userId === parentUserId
+              && membership.schoolId !== id
+              && membership.isActive !== false
+            ));
+            if (!hasAnotherActiveParentMembership) {
+              await revokeMobileParentSessions(tx, parentUserId);
+            }
+          }
+        }
+
         await appendAuditEvent(tx, {
           actor: {
             userId: actor.id,
@@ -11171,7 +11366,6 @@ export async function createApp() {
         return res.status(403).json({ error: 'School context is required' });
       }
 
-      let parentClassSchoolPairs: Set<string> | null = null;
       let query = db
         .select(schoolScopedSelect)
         .from(classes)
@@ -13319,6 +13513,9 @@ export async function createApp() {
           return res.status(403).json({ error: 'Class does not belong to the selected school' });
         }
       }
+      if (selectedAcademicYearId !== classRecord.academicYearId) {
+        return res.status(400).json({ error: 'Academic year does not match the selected class' });
+      }
 
       if (parsedParentId) {
         const [parentRecord] = await db.select({ id: parents.id, userId: parents.userId, schoolId: parents.schoolId }).from(parents).where(eq(parents.id, parsedParentId));
@@ -13492,7 +13689,10 @@ export async function createApp() {
           resourceId: studentId,
           source: 'web',
         };
-        let detachResult: { kind: 'updated'; student: typeof students.$inferSelect } | { kind: 'not_found' | 'conflict' };
+        let detachResult:
+          | { kind: 'updated'; student: typeof students.$inferSelect }
+          | { kind: 'not_found' }
+          | { kind: 'conflict' };
         try {
           detachResult = await db.transaction(async (tx) => {
             const [currentStudent] = await tx.select().from(students)
@@ -13695,7 +13895,8 @@ export async function createApp() {
       };
       let updateResult:
         | { kind: 'updated'; student: typeof students.$inferSelect }
-        | { kind: 'not_found' | 'conflict' };
+        | { kind: 'not_found' }
+        | { kind: 'conflict' };
       try {
         updateResult = await db.transaction(async (tx) => {
           const [currentStudent] = await tx.select().from(students)
@@ -14001,7 +14202,9 @@ export async function createApp() {
         .innerJoin(parents, eq(parents.id, absenceDeclarations.parentId))
         .where(and(
           eq(absenceDeclarations.id, declarationIdInput),
+          eq(absenceDeclarations.schoolId, schoolId),
           eq(parents.userId, parentUserId),
+          eq(parents.schoolId, schoolId),
         )).limit(1)
       : await db.select({ id: parents.id }).from(parents).where(and(
         eq(parents.userId, parentUserId),
@@ -14009,18 +14212,26 @@ export async function createApp() {
       )).limit(1);
     const [parentRecord] = parentRecords;
     if (!parentRecord) return { status: 404, body: { error: 'Parent profile not found' } };
-    const [parentUser] = actor ? [] : await db.select({
-      id: users.id,
-      email: users.email,
-      name: users.name,
-    }).from(users).where(eq(users.id, parentUserId));
-    const auditActor: ResolvedActor = actor ?? {
-      id: parentUser?.id ?? parentUserId,
-      role: 'parent',
-      schoolId,
-      email: parentUser?.email ?? null,
-      name: parentUser?.name ?? null,
-    };
+    let auditActor: ResolvedActor;
+    if (actor) {
+      auditActor = actor;
+    } else {
+      const [parentUser] = await db.select({
+        id: users.id,
+        uid: users.uid,
+        email: users.email,
+        name: users.name,
+      }).from(users).where(eq(users.id, parentUserId)).limit(1);
+      if (!parentUser) return { status: 404, body: { error: 'Parent user not found' } };
+      auditActor = {
+        id: parentUser.id,
+        uid: parentUser.uid,
+        role: 'parent',
+        schoolId,
+        email: parentUser.email,
+        name: parentUser.name,
+      };
+    }
     const childStudentIds = await getParentChildStudentIds(parentUserId, schoolId);
 
     if (action === 'list') {
@@ -14044,6 +14255,7 @@ export async function createApp() {
         .leftJoin(classes, eq(classes.id, students.classId))
         .where(and(
           eq(absenceDeclarations.parentId, parentRecord.id),
+          eq(absenceDeclarations.schoolId, schoolId),
         ))
         .orderBy(desc(absenceDeclarations.date), desc(absenceDeclarations.createdAt));
       const rowSchoolIds = Array.from(new Set(rows.map((row) => row.schoolId)
@@ -14285,15 +14497,9 @@ export async function createApp() {
       if (!actor) return res.status(404).json({ error: 'User not found' });
       if (actor.role === 'parent') {
         if (!actor.id) return res.json([]);
-        const parentProfiles = await db.select({ schoolId: parents.schoolId }).from(parents)
-          .where(eq(parents.userId, actor.id));
-        const results = await Promise.all(Array.from(new Set(parentProfiles.map((profile) => profile.schoolId)
-          .filter((schoolId): schoolId is number => schoolId != null)))
-          .map((schoolId) => runParentDeclarationAction(actor, actor.id!, schoolId, 'list', {})));
-        const failedResult = results.find((result) => result.status !== 200);
-        if (failedResult) return res.status(failedResult.status).json(failedResult.body);
-        return res.json(results.flatMap((result) => result.body)
-          .sort((left, right) => right.date.localeCompare(left.date)));
+        if (actor.schoolId == null) return res.json([]);
+        const result = await runParentDeclarationAction(actor, actor.id, actor.schoolId, 'list', {});
+        return res.status(result.status).json(result.body);
       }
       if (!['super_admin', 'school_admin', 'school_accountant', 'surveillant', 'teacher'].includes(actor.role)) {
         return res.status(403).json({ error: 'Not authorized to view absence declarations' });
@@ -14936,9 +15142,12 @@ export async function createApp() {
         query = query.where(isNull(lateArrivals.schoolId)) as any;
       } else if (actor.role !== 'super_admin') {
         if (actor.role === 'parent') {
-          const childStudentIds = await getParentLinkedStudentIds(actor.id);
+          const childStudentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId);
           if (childStudentIds.length === 0) return res.json([]);
-          query = query.where(inArray(lateArrivals.studentId, childStudentIds)) as any;
+          query = query.where(and(
+            eq(lateArrivals.schoolId, actor.schoolId!),
+            inArray(lateArrivals.studentId, childStudentIds),
+          )) as any;
         } else if (actor.role === 'teacher') {
           if (actor.schoolId == null) return res.json([]);
           const assignmentContext = await getTeacherTeachingAssignmentContext(actor);
@@ -15033,7 +15242,6 @@ export async function createApp() {
           student.schoolId,
           parsedStudentId,
           parsedClassId,
-          canonicalTeachingAssignment?.id ?? null,
           canonicalTeachingAssignment?.id ?? null,
         );
         if (eventSchoolId == null) return { kind: 'historical_school_unknown' as const };
@@ -15356,10 +15564,14 @@ export async function createApp() {
   const createLateArrivalJustificationAccessChecker = async (
     actor: ResolvedActor,
     allowSuperAdminRead = false,
+    parentSchoolId?: number | null,
   ): Promise<(context: LateArrivalJustificationContext) => Promise<boolean>> => {
     if (actor.role === 'parent') {
-      const studentIds = new Set(await getParentLinkedStudentIds(actor.id));
-      return async ({ lateArrival }) => studentIds.has(lateArrival.studentId);
+      const studentIds = new Set(parentSchoolId === undefined
+        ? await getParentLinkedStudentIds(actor.id)
+        : await getParentSchoolLinkedStudentIds(actor.id, parentSchoolId));
+      return async ({ lateArrival }) => studentIds.has(lateArrival.studentId)
+        && (parentSchoolId === undefined || lateArrival.schoolId === parentSchoolId);
     }
 
     if (actor.role === 'teacher') {
@@ -15412,6 +15624,28 @@ export async function createApp() {
     }
   };
 
+  const requireParentLateArrivalSchoolAccess = async (req: AuthRequest, res: any, next: any) => {
+    const lateArrivalId = Number(req.params.id);
+    if (!Number.isInteger(lateArrivalId) || lateArrivalId <= 0) {
+      return res.status(400).json({ error: 'Invalid late-arrival id' });
+    }
+
+    try {
+      const actor = (req as any).lateArrivalJustificationActor as ResolvedActor;
+      const context = await loadLateArrivalJustificationContext(lateArrivalId);
+      if (!context) return res.status(404).json({ error: 'Late arrival not found' });
+      const canAccess = await createLateArrivalJustificationAccessChecker(actor, false, actor.schoolId);
+      if (!await canAccess(context)) {
+        return res.status(403).json({ error: 'Cannot justify a late arrival outside the active school' });
+      }
+      (req as any).lateArrivalJustificationContext = context;
+      return next();
+    } catch (error) {
+      console.error('Failed to authorize late-arrival school scope:', error);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+  };
+
   const cleanupLateArrivalUploads = async (files: any[]) => {
     await Promise.all(files.map(async (file: any) => {
       const reference = file?.storageReference || file?.filename;
@@ -15438,11 +15672,19 @@ export async function createApp() {
     actor: ResolvedActor,
     context: LateArrivalJustificationContext,
     uploadedFiles: any[],
+    parentSchoolId?: number | null,
   ) => db.transaction(async (tx) => {
     const [lockedLateArrival] = await tx.select().from(lateArrivals)
       .where(eq(lateArrivals.id, lateArrivalId))
       .for('update');
     if (!lockedLateArrival) return { kind: 'not_found' as const };
+    if (parentSchoolId !== undefined) {
+      if (actor.id == null || parentSchoolId == null || lockedLateArrival.schoolId !== parentSchoolId) {
+        return { kind: 'forbidden' as const };
+      }
+      const linkedStudentIds = await getParentSchoolLinkedStudentIds(actor.id, parentSchoolId, tx);
+      if (!linkedStudentIds.includes(lockedLateArrival.studentId)) return { kind: 'forbidden' as const };
+    }
 
     const [existing] = await tx.select().from(lateArrivalJustifications)
       .where(eq(lateArrivalJustifications.lateArrivalId, lateArrivalId))
@@ -15502,6 +15744,7 @@ export async function createApp() {
     '/api/late-arrivals/:id/justification',
     requireAuth,
     requireParentLateArrivalJustificationActor,
+    requireParentLateArrivalSchoolAccess,
     handleLateArrivalJustificationUpload,
     async (req: AuthRequest, res) => {
       const uploadedFiles = Array.isArray((req as any).lateArrivalJustificationFiles)
@@ -15521,12 +15764,8 @@ export async function createApp() {
         }
 
         const actor = (req as any).lateArrivalJustificationActor as ResolvedActor;
-        const context = await loadLateArrivalJustificationContext(lateArrivalId);
+        const context = (req as any).lateArrivalJustificationContext as LateArrivalJustificationContext;
         if (!context) return res.status(404).json({ error: 'Late arrival not found' });
-        const canAccess = await createLateArrivalJustificationAccessChecker(actor);
-        if (!await canAccess(context)) {
-          return res.status(403).json({ error: 'Cannot justify a late arrival for a student you do not represent' });
-        }
 
         const result = await createLateArrivalJustificationSubmission(
           lateArrivalId,
@@ -15534,9 +15773,13 @@ export async function createApp() {
           actor,
           context,
           uploadedFiles,
+          actor.schoolId,
         );
 
         if (result.kind === 'not_found') return res.status(404).json({ error: 'Late arrival not found' });
+        if (result.kind === 'forbidden') {
+          return res.status(403).json({ error: 'Cannot justify a late arrival outside the active school' });
+        }
         if (result.kind === 'already_submitted') {
           return res.status(409).json({ error: 'A justification has already been submitted for this late arrival' });
         }
@@ -15582,12 +15825,14 @@ export async function createApp() {
         return res.status(400).json({ error: 'Invalid pagination parameters' });
       }
 
-      const accessCheck = await createLateArrivalJustificationAccessChecker(actor, true);
+      const accessCheck = await createLateArrivalJustificationAccessChecker(actor, true, actor.schoolId);
       const conditions: any[] = [];
       if (status) conditions.push(eq(lateArrivalJustifications.status, status as 'PENDING' | 'APPROVED' | 'REJECTED'));
       if (actor.role === 'parent') {
-        const studentIds = await getParentLinkedStudentIds(actor.id);
+        const studentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId);
         if (studentIds.length === 0) return res.json([]);
+        if (actor.schoolId == null) return res.json([]);
+        conditions.push(eq(lateArrivals.schoolId, actor.schoolId));
         conditions.push(inArray(lateArrivals.studentId, studentIds));
       } else if (isSchoolOperationsRole(actor.role) || actor.role === 'surveillant') {
         if (actor.schoolId == null) return res.json([]);
@@ -15658,7 +15903,7 @@ export async function createApp() {
       if (!actor) return res.status(404).json({ error: 'User not found' });
       const context = await loadLateArrivalJustificationContext(id);
       if (!context) return res.status(404).json({ error: 'Late arrival not found' });
-      const canAccess = await createLateArrivalJustificationAccessChecker(actor, true);
+      const canAccess = await createLateArrivalJustificationAccessChecker(actor, true, actor.schoolId);
       if (!await canAccess(context)) return res.status(403).json({ error: 'Not authorized to view this justification' });
       const [justification] = await db.select().from(lateArrivalJustifications)
         .where(eq(lateArrivalJustifications.lateArrivalId, id));
@@ -15693,7 +15938,7 @@ export async function createApp() {
       if (!actor) return res.status(404).json({ error: 'User not found' });
       const context = await loadLateArrivalJustificationContext(id);
       if (!context) return res.status(404).json({ error: 'Late arrival not found' });
-      const canAccess = await createLateArrivalJustificationAccessChecker(actor, true);
+      const canAccess = await createLateArrivalJustificationAccessChecker(actor, true, actor.schoolId);
       if (!await canAccess(context)) return res.status(403).json({ error: 'Not authorized to download this justification file' });
       const [justification] = await db.select({ id: lateArrivalJustifications.id })
         .from(lateArrivalJustifications)
@@ -16001,7 +16246,7 @@ export async function createApp() {
           )`,
           parentId: students.parentId,
           parentUserId: parents.userId,
-          schoolId: students.schoolId,
+          schoolId: actor.role === 'parent' ? absences.schoolId : students.schoolId,
         })
         .from(absences)
         .innerJoin(students, eq(absences.studentId, students.id))
@@ -16015,13 +16260,22 @@ export async function createApp() {
         query = query.where(isNull(absences.schoolId)) as any;
       } else if (actor.role !== 'super_admin') {
         if (actor.role === 'parent') {
-          const childStudentIds = await getParentLinkedStudentIds(actor.id);
+          if (actor.schoolId == null) return res.json([]);
+          const parentMembership = await getActiveUserSchoolMembership(actor.id, actor.schoolId, 'parent');
+          if (!parentMembership) return res.json([]);
+
+          const childStudentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId);
 
           if (childStudentIds.length === 0) {
             return res.json([]);
           }
 
-          query = query.where(inArray(absences.studentId, childStudentIds)) as any;
+          query = query.where(and(
+            inArray(absences.studentId, childStudentIds),
+            eq(absences.schoolId, actor.schoolId),
+            eq(parents.userId, actor.id),
+            eq(parents.schoolId, actor.schoolId),
+          )) as any;
         } else if (actor.role === 'teacher') {
           if (actor.schoolId == null) return res.json([]);
           const assignmentContext = await getTeacherTeachingAssignmentContext(actor);
@@ -16200,7 +16454,6 @@ export async function createApp() {
           student.schoolId,
           student.id,
           canonicalTeachingAssignment?.classId ?? parseInt(classId, 10),
-          canonicalTeachingAssignment?.id ?? null,
           canonicalTeachingAssignment?.id ?? null,
         );
         if (eventSchoolId == null) {
@@ -16387,6 +16640,41 @@ export async function createApp() {
       return res.status(500).json({ error: 'Internal server error' });
     }
   };
+  const loadParentSchoolAbsenceContext = async (actor: ResolvedActor, absenceId: number) => {
+    if (actor.id == null || actor.schoolId == null) return { kind: 'forbidden' as const };
+
+    const [absence] = await db.select().from(absences).where(eq(absences.id, absenceId));
+    if (!absence) return { kind: 'not_found' as const };
+    if (absence.schoolId !== actor.schoolId) return { kind: 'forbidden' as const };
+
+    const childStudentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId);
+    if (!childStudentIds.includes(absence.studentId)) return { kind: 'forbidden' as const };
+
+    const [student] = await db.select({ id: students.id, schoolId: students.schoolId })
+      .from(students).where(eq(students.id, absence.studentId));
+    if (!student) return { kind: 'not_found' as const };
+    return { kind: 'allowed' as const, absence, student };
+  };
+  const requireParentAbsenceSchoolAccess = async (req: AuthRequest, res: any, next: any) => {
+    const absenceId = Number(req.params.id);
+    if (!Number.isInteger(absenceId) || absenceId <= 0) {
+      return res.status(400).json({ error: 'Invalid absence id' });
+    }
+
+    try {
+      const actor = (req as any).absenceJustificationActor as ResolvedActor;
+      const result = await loadParentSchoolAbsenceContext(actor, absenceId);
+      if (result.kind === 'not_found') return res.status(404).json({ error: 'Absence not found' });
+      if (result.kind === 'forbidden') {
+        return res.status(403).json({ error: 'Cannot access an absence outside the active school' });
+      }
+      (req as any).parentAbsenceJustificationContext = result;
+      return next();
+    } catch (error: any) {
+      console.error('Failed to authorize parent absence school scope:', error?.message || error);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+  };
   const cleanupUploadedJustificationFiles = async (files: Array<{ path?: string }>) => {
     await Promise.all(files.map((file: any) => file?.storageMode === 's3' && file.storageReference
       ? deleteStoredFile(file.storageReference, 'absence-justifications').catch((error: any) => {
@@ -16410,26 +16698,12 @@ export async function createApp() {
       }
 
       const actor = (req as any).absenceJustificationActor;
-
-      // Load the absence to check its student and school
-      const [absence] = await db
-        .select()
-        .from(absences)
-        .where(eq(absences.id, id));
-
-      if (!absence) return res.status(404).json({ error: 'Absence not found' });
-
-      const [absenceStudent] = await db
-        .select({ id: students.id, schoolId: students.schoolId })
-        .from(students)
-        .where(eq(students.id, absence.studentId));
-
-      if (!absenceStudent) return res.status(404).json({ error: 'Student not found' });
-
-      const childStudentIds = await getParentLinkedStudentIds(actor.id);
-      if (!childStudentIds.includes(absenceStudent.id)) {
-        return res.status(403).json({ error: 'Cannot justify absence for student you do not represent' });
+      const access = await loadParentSchoolAbsenceContext(actor, id);
+      if (access.kind === 'not_found') return res.status(404).json({ error: 'Absence not found' });
+      if (access.kind === 'forbidden') {
+        return res.status(403).json({ error: 'Cannot justify an absence outside the active school' });
       }
+      const { absence, student: absenceStudent } = access;
 
       if (absence.justificationStatus === 'REJECTED') {
         return respondJustificationAlreadyRejected(res);
@@ -16440,6 +16714,11 @@ export async function createApp() {
           .where(eq(absences.id, id))
           .for('update');
         if (!before) return { kind: 'not_found' as const };
+        if (actor.id == null || actor.schoolId == null || before.schoolId !== actor.schoolId) {
+          return { kind: 'forbidden' as const };
+        }
+        const linkedStudentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId, tx);
+        if (!linkedStudentIds.includes(before.studentId)) return { kind: 'forbidden' as const };
         if (before.justificationStatus === 'REJECTED') return { kind: 'rejected' as const };
         const [after] = await tx.update(absences)
           .set({
@@ -16465,6 +16744,9 @@ export async function createApp() {
 
       if (justificationResult.kind === 'rejected') return respondJustificationAlreadyRejected(res);
       if (justificationResult.kind === 'not_found') return res.status(404).json({ error: 'Absence not found' });
+      if (justificationResult.kind === 'forbidden') {
+        return res.status(403).json({ error: 'Cannot justify an absence outside the active school' });
+      }
 
       await relayParentDataInvalidation('attendance', [{
         parentId: String(actor.id),
@@ -16706,11 +16988,12 @@ export async function createApp() {
           action: 'preserve_rejected_justification_decision',
           resourceType: 'absence_justification',
           resourceId: id,
-          beforeValues: createAuditSnapshot(originalDecision, ['status']),
+          beforeValues: createAuditSnapshot(originalDecision, ['status', 'reviewedAt', 'reviewedBy']),
           result: 'success',
           source: 'web',
           occurredAt: reviewedAt,
           createdAt: reviewedAt,
+          reason: originalDecision.rejectionReason,
           description: 'Initial rejected decision preserved before re-examination.',
         });
 
@@ -17161,6 +17444,9 @@ export async function createApp() {
           });
           return res.status(404).json({ error: 'Absence not found' });
         }
+        if (submissionResult.kind !== 'saved') {
+          return res.status(500).json({ error: 'Internal server error' });
+        }
         persisted = true;
         try {
           await relayParentDataInvalidation('attendance', [{
@@ -17193,7 +17479,13 @@ export async function createApp() {
     }
   });
 
-  app.post('/api/absences/:id/justifications', requireAuth, requireParentJustificationActor, handleJustificationUpload, async (req: AuthRequest, res) => {
+  app.post(
+    '/api/absences/:id/justifications',
+    requireAuth,
+    requireParentJustificationActor,
+    requireParentAbsenceSchoolAccess,
+    handleJustificationUpload,
+    async (req: AuthRequest, res) => {
     const uploadedFiles = Array.isArray((req as any).justificationFiles)
       ? (req as any).justificationFiles as any[]
       : [];
@@ -17219,11 +17511,7 @@ export async function createApp() {
 
       const actor = (req as any).absenceJustificationActor;
 
-      const [absence] = await db
-        .select()
-        .from(absences)
-        .where(eq(absences.id, id));
-
+      const [absence] = await db.select().from(absences).where(eq(absences.id, id));
       if (!absence) return res.status(404).json({ error: 'Absence not found' });
 
       const [absenceStudent] = await db
@@ -17240,9 +17528,10 @@ export async function createApp() {
           return res.status(403).json({ error: 'Cannot justify absence for student outside your assigned classes' });
         }
       } else if (actor.role === 'parent') {
-        const childStudentIds = await getParentLinkedStudentIds(actor.id);
-        if (!childStudentIds.includes(absenceStudent.id)) {
-          return res.status(403).json({ error: 'Cannot justify absence for student you do not represent' });
+        const childStudentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId);
+        if (actor.schoolId == null || absence.schoolId !== actor.schoolId
+          || !childStudentIds.includes(absenceStudent.id)) {
+          return res.status(403).json({ error: 'Cannot justify an absence outside the active school' });
         }
       } else if (actor.role !== 'super_admin' && actor.schoolId && absence.schoolId !== actor.schoolId) {
         return res.status(403).json({ error: 'Cannot justify absence in another school' });
@@ -17254,13 +17543,20 @@ export async function createApp() {
 
       let submissionResult:
         | { kind: 'saved'; absence: typeof absences.$inferSelect; files: typeof absenceJustifications.$inferSelect[] }
-        | { kind: 'rejected' | 'not_found' };
+        | { kind: 'rejected' | 'not_found' | 'forbidden' };
       try {
         submissionResult = await db.transaction(async (tx) => {
           const [currentAbsence] = await tx.select().from(absences)
             .where(eq(absences.id, id))
             .for('update');
           if (!currentAbsence) return { kind: 'not_found' as const };
+          if (actor.role === 'parent') {
+            if (actor.id == null || actor.schoolId == null || currentAbsence.schoolId !== actor.schoolId) {
+              return { kind: 'forbidden' as const };
+            }
+            const linkedStudentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId, tx);
+            if (!linkedStudentIds.includes(currentAbsence.studentId)) return { kind: 'forbidden' as const };
+          }
           if (currentAbsence.justificationStatus === 'REJECTED') return { kind: 'rejected' as const };
 
           const [updatedAbsence] = await tx.update(absences)
@@ -17331,6 +17627,10 @@ export async function createApp() {
 
       if (submissionResult.kind === 'rejected') return respondJustificationAlreadyRejected(res);
       if (submissionResult.kind === 'not_found') return res.status(404).json({ error: 'Absence not found' });
+      if (submissionResult.kind === 'forbidden') {
+        return res.status(403).json({ error: 'Cannot justify an absence outside the active school' });
+      }
+      if (submissionResult.kind !== 'saved') return res.status(500).json({ error: 'Internal server error' });
       justificationRowsCommitted = true;
       if (actor.role === 'parent' && actor.id != null) {
         try {
@@ -17394,9 +17694,10 @@ export async function createApp() {
           return res.status(403).json({ error: 'Cannot access absence justification for student outside your assigned classes' });
         }
       } else if (actor.role === 'parent') {
-        const childStudentIds = await getParentLinkedStudentIds(actor.id);
-        if (!childStudentIds.includes(absenceStudent.id)) {
-          return res.status(403).json({ error: 'Cannot access absence justification for student you do not represent' });
+        const childStudentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId);
+        if (actor.schoolId == null || absence.schoolId !== actor.schoolId
+          || !childStudentIds.includes(absenceStudent.id)) {
+          return res.status(403).json({ error: 'Cannot access an absence justification outside the active school' });
         }
       } else if (isSchoolOperationsRole(actor.role)) {
         if (actor.id == null || actor.schoolId == null) {
@@ -17590,7 +17891,8 @@ export async function createApp() {
       };
       let updateResult:
         | { kind: 'updated'; subjectType: typeof subjectTypes.$inferSelect }
-        | { kind: 'not_found' | 'duplicate' };
+        | { kind: 'not_found' }
+        | { kind: 'duplicate' };
       try {
         updateResult = await db.transaction(async (tx) => {
           const [existing] = await tx.select().from(subjectTypes)
@@ -18725,6 +19027,8 @@ export async function createApp() {
         .leftJoin(users, eq(teachers.userId, users.id))
         .leftJoin(subjects, eq(evaluations.subjectId, subjects.id));
 
+      let parentClassSchoolPairs: Set<string> | null = null;
+
       if (actor.role === 'super_admin' && requestedSchoolId != null) {
         query = query.where(and(
           eq(evaluations.schoolId, requestedSchoolId),
@@ -19584,7 +19888,14 @@ if (uniqueParentIds.length > 0) {
           editCount: grade.editCount,
         } : null, ['studentId', 'evaluationId', 'classId', 'subject', 'score', 'editCount']);
         await appendAuditEvent(tx, {
-          ...createAuditEventContext(actor, evaluation.schoolId ?? null, before ? 'update' : 'create', 'grade', after.id),
+          ...createAuditEventContext(
+            actor,
+            evaluation.schoolId ?? null,
+            'grades',
+            before ? 'update' : 'create',
+            'grade',
+            after.id,
+          ),
           beforeValues: gradeSnapshot(before ?? null),
           afterValues: gradeSnapshot(after),
           result: 'success',
@@ -20047,9 +20358,14 @@ if (uniqueParentIds.length > 0) {
       let parentProfileIds: number[] = [];
       if (actor.role === 'parent') {
         parentChildIds = await getParentChildStudentIds(actor.id, actor.schoolId);
-        parentAttendanceStudentIds = await getParentLinkedStudentIds(actor.id);
-        parentProfileIds = (await db.select({ id: parents.id }).from(parents)
-          .where(eq(parents.userId, actor.id ?? -1))).map((profile) => profile.id);
+        parentAttendanceStudentIds = await getParentSchoolLinkedStudentIds(actor.id, actor.schoolId);
+        parentProfileIds = actor.schoolId == null
+          ? []
+          : (await db.select({ id: parents.id }).from(parents)
+            .where(and(
+              eq(parents.userId, actor.id ?? -1),
+              eq(parents.schoolId, actor.schoolId),
+            ))).map((profile) => profile.id);
       }
 
       const normalizeGenderValue = (value: unknown): 'male' | 'female' | 'unknown' => {
@@ -20082,7 +20398,10 @@ if (uniqueParentIds.length > 0) {
           .from(classes)
           .innerJoin(students, eq(classes.id, students.classId))
           .where(inArray(students.id, parentChildIds)) as any;
-        chartAbsencesQuery = chartAbsencesQuery.where(inArray(absences.studentId, parentAttendanceStudentIds)) as any;
+        chartAbsencesQuery = chartAbsencesQuery.where(and(
+          inArray(absences.studentId, parentAttendanceStudentIds),
+          eq(absences.schoolId, actor.schoolId!),
+        )) as any;
         classCountQuery = db
           .select({ count: sql<number>`count(distinct ${classes.id})::integer` })
           .from(classes)
@@ -20091,7 +20410,10 @@ if (uniqueParentIds.length > 0) {
         absenceCountQuery = db
           .select({ count: sql<number>`count(*)::integer` })
           .from(absences)
-          .where(inArray(absences.studentId, parentAttendanceStudentIds)) as any;
+          .where(and(
+            inArray(absences.studentId, parentAttendanceStudentIds),
+            eq(absences.schoolId, actor.schoolId!),
+          )) as any;
       } else if (actor.role === 'teacher') {
         if (!teacherClassIds || teacherClassIds.length === 0) {
           return res.json({ stats: { totalStudents: 0, totalAbsences: 0, totalClasses: 0, attendanceRate: 100, maleStudents: 0, femaleStudents: 0 }, recentAbsences: [], recentGrades: [], absenceStatusCounts: { justified: 0, unjustified: 0, pending: 0, declared: 0 }, absenceDeclarationStats: emptyAbsenceDeclarationStats, absenceJustificationStats: emptyAbsenceJustificationStats, ageStatsAsOf, ageStatsByClass: [] });
@@ -20230,7 +20552,10 @@ if (uniqueParentIds.length > 0) {
         if (!parentChildIds || parentChildIds.length === 0) {
           absenceStatusCountsQuery = db.select({ justified: sql<number>`0::integer`, unjustified: sql<number>`0::integer`, pending: sql<number>`0::integer`, declared: sql<number>`0::integer` }) as any;
         } else {
-          absenceStatusCountsQuery = absenceStatusCountsQuery.where(inArray(absences.studentId, parentAttendanceStudentIds)) as any;
+          absenceStatusCountsQuery = absenceStatusCountsQuery.where(and(
+            inArray(absences.studentId, parentAttendanceStudentIds),
+            eq(absences.schoolId, actor.schoolId!),
+          )) as any;
         }
       } else if (actor.role === 'teacher') {
         if (teacherAssignmentIds.length === 0) {
@@ -20290,7 +20615,10 @@ if (uniqueParentIds.length > 0) {
           : await absenceDeclarationStatsBaseQuery
         : actor.role === 'parent'
           ? parentProfileIds.length
-            ? await absenceDeclarationStatsBaseQuery.where(inArray(absenceDeclarations.parentId, parentProfileIds))
+            ? await absenceDeclarationStatsBaseQuery.where(and(
+              inArray(absenceDeclarations.parentId, parentProfileIds),
+              eq(absenceDeclarations.schoolId, actor.schoolId!),
+            ))
             : await absenceDeclarationStatsBaseQuery.where(sql`false`)
           : actor.role === 'teacher'
             ? await absenceDeclarationStatsBaseQuery.where(sql`false`)
@@ -20323,7 +20651,10 @@ if (uniqueParentIds.length > 0) {
           : await absenceJustificationStatsBaseQuery
         : actor.role === 'parent'
           ? parentChildIds?.length
-            ? await absenceJustificationStatsBaseQuery.where(inArray(absences.studentId, parentAttendanceStudentIds))
+            ? await absenceJustificationStatsBaseQuery.where(and(
+              inArray(absences.studentId, parentAttendanceStudentIds),
+              eq(absences.schoolId, actor.schoolId!),
+            ))
             : await absenceJustificationStatsBaseQuery.where(sql`false`)
           : actor.role === 'teacher'
             ? teacherAssignmentIds.length > 0
@@ -20408,7 +20739,10 @@ if (uniqueParentIds.length > 0) {
         .limit(5);
 
       if (actor.role === 'parent') {
-        recentAbsencesQuery = recentAbsencesQuery.where(inArray(absences.studentId, parentAttendanceStudentIds)) as any;
+        recentAbsencesQuery = recentAbsencesQuery.where(and(
+          inArray(absences.studentId, parentAttendanceStudentIds),
+          eq(absences.schoolId, actor.schoolId!),
+        )) as any;
       } else if (actor.role === 'teacher') {
         recentAbsencesQuery = recentAbsencesQuery.where(and(
           teacherAssignmentIds.length > 0

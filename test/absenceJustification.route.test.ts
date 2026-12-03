@@ -8,6 +8,32 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { absenceJustifications, absences, auditEvents, classes, notifications, parents, schools, students, userSchools, users } from '../src/db/schema.ts';
 import { reexamineAbsenceJustification } from '../src/lib/absenceJustificationApi.ts';
 
+type MockAbsence = {
+  id: number;
+  schoolId: number | null;
+  studentId: number;
+  classId: number;
+  justificationStatus: string | null;
+  justificationReason: string | null;
+  rejectionReason: string | null;
+  isJustified: boolean;
+  reviewedBy: number | null;
+  reviewedAt: Date | null;
+};
+
+const createMockAbsence = (): MockAbsence => ({
+  id: 30,
+  schoolId: 1,
+  studentId: 20,
+  classId: 10,
+  justificationStatus: null,
+  justificationReason: null,
+  rejectionReason: null,
+  isJustified: false,
+  reviewedBy: null,
+  reviewedAt: null,
+});
+
 const mockState = {
   users: [{ id: 7, uid: 'test-user', email: 'parent@example.com', name: 'Parent Test', role: 'parent', schoolId: 1, isDeleted: false }],
   schools: [{ id: 1 }],
@@ -19,15 +45,7 @@ const mockState = {
   ],
   students: [{ id: 20, schoolId: 1, classId: 10, firstName: 'Awa', parentId: 2 }],
   classes: [{ id: 10, schoolId: 1 }],
-  absence: {
-    id: 30,
-    studentId: 20,
-    classId: 10,
-    justificationStatus: null as string | null,
-    justificationReason: null as string | null,
-    rejectionReason: null as string | null,
-    isJustified: false,
-  },
+  absence: createMockAbsence(),
   insertedJustification: null as any,
   auditEvents: [] as any[],
   notifications: [] as any[],
@@ -230,15 +248,7 @@ describe('absence justification routes', () => {
     ];
     mockState.students = [{ id: 20, schoolId: 1, classId: 10, firstName: 'Awa', parentId: 2 }];
     mockState.classes = [{ id: 10, schoolId: 1 }];
-    mockState.absence = {
-      id: 30,
-      studentId: 20,
-      classId: 10,
-      justificationStatus: null,
-      justificationReason: null,
-      rejectionReason: null,
-      isJustified: false,
-    };
+    mockState.absence = createMockAbsence();
     mockState.insertedJustification = null;
     mockState.auditEvents = [];
     mockState.notifications = [];
@@ -363,11 +373,20 @@ describe('absence justification routes', () => {
       name: 'Administratrice',
       role: 'school_admin',
     };
+    mockState.users.push({
+      id: 8,
+      uid: 'initial-reviewer',
+      email: 'reviewer@example.test',
+      name: 'Réviseur initial',
+      role: 'school_admin',
+      schoolId: 1,
+      isDeleted: false,
+    });
     mockState.absence = {
       ...mockState.absence,
       justificationStatus: 'REJECTED',
       rejectionReason: 'Document illisible',
-      reviewedBy: 7,
+      reviewedBy: 8,
       reviewedAt: originalReviewedAt,
     };
     vi.mocked(globalThis.fetch).mockClear();
@@ -383,27 +402,33 @@ describe('absence justification routes', () => {
     expect(response.body.rejectionReason).toBeNull();
     expect(response.body.reviewedBy).toBe(7);
     expect(response.body.reviewedAt).toBeTruthy();
+    expect(JSON.stringify(response.body)).not.toContain('Document illisible');
     expect(mockState.absence.id).toBe(30);
     expect(mockState.absence.justificationStatus).toBe('APPROVED');
     expect(mockState.rowLocks).toEqual(['update']);
     expect(mockState.auditEvents).toHaveLength(2);
     expect(mockState.auditEvents[0]).toMatchObject({
-      actorUserId: 7,
+      actorUserId: 8,
       actorRole: 'school_admin',
-      actorName: 'Administratrice',
-      actorEmail: 'parent@example.com',
+      actorName: 'Réviseur initial',
+      actorEmail: 'reviewer@example.test',
       action: 'preserve_rejected_justification_decision',
       resourceType: 'absence_justification',
       resourceId: 30,
+      schoolId: 1,
+      reason: 'Document illisible',
+      beforeValues: {
+        status: 'REJECTED',
+        reviewedAt: originalReviewedAt.toISOString(),
+        reviewedBy: 8,
+      },
+      description: 'Initial rejected decision preserved before re-examination.',
     });
-    expect(mockState.auditEvents[0].description).toContain('Document illisible');
-    expect(mockState.auditEvents[0].description).toContain(originalReviewedAt.toISOString());
-    expect(mockState.auditEvents[0].description).toContain('"reviewerName":"Administratrice"');
-    expect(mockState.auditEvents[0].description).toContain('"reviewerEmail":"parent@example.com"');
-    expect(mockState.auditEvents[0].description).toContain('"reviewerRole":"school_admin"');
+    expect(mockState.auditEvents[0].description).not.toContain('Document illisible');
     expect(mockState.auditEvents[1]).toMatchObject({
       actorUserId: 7,
       actorRole: 'school_admin',
+      actorName: 'Administratrice',
       action: 'approve_rejected_justification_after_reexamination',
       resourceType: 'absence_justification',
       resourceId: 30,
@@ -419,6 +444,8 @@ describe('absence justification routes', () => {
       metadata: { absenceId: 30, status: 'APPROVED', reexamined: true },
       dedupeKey: 'absence-justification-reexamination-30',
     });
+    expect(String(vi.mocked(globalThis.fetch).mock.calls[0][1]?.body)).not.toContain('Document illisible');
+    expect(JSON.stringify(mockState.notifications)).not.toContain('Document illisible');
   });
 
   it('does not notify the parent when reexamination approval persistence fails', async () => {

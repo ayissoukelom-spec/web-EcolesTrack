@@ -82,10 +82,15 @@ describe('GET /api/results/class-subject-pivot', () => {
     }
   });
 
-  const listen = async () => {
+  const listen = async (actor: {
+    id?: number;
+    role: string;
+    schoolId: number | null;
+    academicYearId?: number | null;
+  } = { id: 1, role: 'super_admin', schoolId: null }) => {
     const app = express();
     registerClassSubjectPivotRoute(app, {
-      resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+      resolveActor: async () => actor,
       verifyMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
       accessMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
     });
@@ -99,6 +104,7 @@ describe('GET /api/results/class-subject-pivot', () => {
   it('returns official current subject averages and result coverage without database writes', async () => {
     const queryResults = [
       [{ id: 9, name: 'École A' }],
+      [{ id: 4, schoolId: 9 }],
       [{
         id: 5,
         name: '3ème A',
@@ -164,6 +170,89 @@ describe('GET /api/results/class-subject-pivot', () => {
       insertSpy.mockRestore();
       updateSpy.mockRestore();
       deleteSpy.mockRestore();
+    }
+  });
+
+  it.each(['school_admin', 'school_accountant'])(
+    '%s can query a valid school year different from the year on the user account',
+    async (role) => {
+      const queryResults = [
+        [{ id: 9, name: 'École A' }],
+        [{ id: 4, schoolId: null }],
+        [{
+          id: 5,
+          name: '3ème A',
+          schoolId: 9,
+          academicYearId: 4,
+          yearName: '2025-2026',
+          levelId: 2,
+          levelName: '3ème',
+          cycleId: 4,
+          cycleCode: 'college',
+        }],
+        [{ id: 21, name: 'Trimestre 1', schoolId: null, academicYearId: 4, periodType: 'trimester', cycleId: 4, isActive: true }],
+        [makeEvaluation(11, 5)],
+        [makeGrade(1, 11, 70, '16')],
+      ];
+      const selectSpy = vi.spyOn(db, 'select').mockImplementation(() => {
+        const rows = queryResults.shift() ?? [];
+        const query: any = {
+          from: () => query,
+          leftJoin: () => query,
+          where: () => Promise.resolve(rows),
+        };
+        return query;
+      });
+      studentAccessMock.getAuthorizedStudents.mockResolvedValue([
+        { id: 70, classId: 5, schoolId: 9, firstName: 'Alice', lastName: 'Akakpo' },
+      ]);
+
+      try {
+        const baseUrl = await listen({ id: 2, role, schoolId: 9, academicYearId: 3 });
+        const response = await fetch(`${baseUrl}/api/results/class-subject-pivot?schoolId=9&academicYearId=4&periodId=21`);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          academicYear: { id: 4, name: '2025-2026' },
+          classes: [{ id: 5, name: '3ème A' }],
+        });
+      } finally {
+        selectSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    ['does not exist', []],
+    ['belongs to another school', [{ id: 4, schoolId: 10 }]],
+  ])('refuses an academic year that %s', async (_description, yearRows) => {
+    const queryResults = [[{ id: 9, name: 'École A' }], yearRows];
+    const selectSpy = vi.spyOn(db, 'select').mockImplementation(() => {
+      const rows = queryResults.shift() ?? [];
+      const query: any = {
+        from: () => query,
+        leftJoin: () => query,
+        where: () => Promise.resolve(rows),
+      };
+      return query;
+    });
+    const app = express();
+    registerClassSubjectPivotRoute(app, {
+      resolveActor: async () => ({ id: 2, role: 'school_admin', schoolId: 9, academicYearId: 4 }),
+      verifyMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+      accessMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+    });
+    await new Promise<void>((resolve) => {
+      activeServer = app.listen(0, () => resolve());
+    });
+    const address = activeServer.address();
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/results/class-subject-pivot?schoolId=9&academicYearId=4&periodId=21`);
+      expect(response.status).toBe(404);
+      expect(selectSpy).toHaveBeenCalledTimes(2);
+      expect(studentAccessMock.getAuthorizedStudents).not.toHaveBeenCalled();
+    } finally {
+      selectSpy.mockRestore();
     }
   });
 

@@ -22,7 +22,7 @@ import {
   type MonthlyBulletinGenerationResult,
   type MonthlyBulletinListItem,
 } from '../lib/api.ts';
-import { assertOfficialPdfBlob } from '../lib/downloadBlob.ts';
+import { assertOfficialPdfBlob, downloadBlob } from '../lib/downloadBlob.ts';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import { useBulletinsList } from '../hooks/useBulletinsList.ts';
 import { useBulletinDetail } from '../hooks/useBulletinDetail.ts';

@@ -10,7 +10,7 @@ import { readFirstExcelSheetRecords } from '../lib/excelImport';
 import { apiFetch } from '../lib/api';
 import ExcelJS from 'exceljs';
 
-const renderWithAuth = (ui: JSX.Element) => render(<AuthProvider>{ui}</AuthProvider>);
+const renderWithAuth = (ui: React.ReactElement) => render(<AuthProvider>{ui}</AuthProvider>);
 const getPrimarySchoolPhoneInput = () => screen.getAllByPlaceholderText('90000000')[0] as HTMLInputElement;
 
 function renderParentDetail(parent: Parent, students: Student[]) {
@@ -480,7 +480,8 @@ describe('AdminView school deletion confirmation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Confirmer la suppression' }));
 
     await waitFor(() => expect(onDeleteSchool).toHaveBeenCalledWith(1, 'test-password'));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Mot de passe incorrect.');
+    expect(await screen.findByText('Mot de passe incorrect.')).toBeTruthy();
+    expect(screen.getByText('Configuration locale indisponible; envoi désactivé.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Confirmer la suppression' })).toBeEnabled();
   });
 
@@ -498,6 +499,182 @@ describe('AdminView school deletion confirmation', () => {
     expect(await screen.findByRole('button', { name: 'Suppression...' })).toBeDisabled();
     resolveDelete?.();
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Confirmation de suppression de l’école' })).toBeNull());
+  });
+});
+
+describe('student creation academic-year consistency', () => {
+  const schools: School[] = [{ id: 1, name: 'École du Lac', address: '', phone: '' }];
+  const classes: Class[] = [
+    { id: 10, name: 'CM1', schoolId: 1, academicYearId: 1 },
+    { id: 20, name: 'CM2', schoolId: 1, academicYearId: 2 },
+  ];
+
+  beforeEach(() => {
+    Object.defineProperty(window, 'localStorage', {
+      value: {
+        getItem: vi.fn(() => null),
+        setItem: vi.fn(),
+        removeItem: vi.fn(),
+        clear: vi.fn(),
+      },
+      configurable: true,
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('[]', { status: 200 }));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  const openStudentCreation = (yearsList: AcademicYear[], onAddStudent = vi.fn(async () => undefined)) => {
+    renderWithAuth(
+      <AdminView
+        userRole="school_admin"
+        schoolsList={schools}
+        yearsList={yearsList}
+        classesList={classes}
+        teachersList={[]}
+        studentsList={[]}
+        parentsList={[]}
+        usersList={[]}
+        onAddSchool={async () => ({})}
+        onAddYear={() => undefined}
+        onAddClass={async () => undefined}
+        onAddTeacher={async () => ({})}
+        onAddParent={async () => ({})}
+        onAddStudent={onAddStudent}
+        onDeleteClass={() => undefined}
+        onDeleteSchool={() => undefined}
+        currentSchoolId={1}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Élèves' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Créer un élève' }));
+    return onAddStudent;
+  };
+
+  it('uses the unique global active year by default, then submits the selected class year', async () => {
+    const onAddStudent = openStudentCreation([
+      { id: 1, name: '2024-2025', isActive: false, schoolId: 1 },
+      { id: 2, name: '2025-2026', isActive: true, schoolId: null },
+    ]);
+    const dialog = screen.getByRole('dialog');
+
+    expect(within(dialog).getByText('2025-2026')).toBeInTheDocument();
+
+    const classSelect = within(dialog).getAllByRole('combobox').find((element): element is HTMLSelectElement =>
+      element instanceof HTMLSelectElement
+      && Array.from(element.options).some((option) => option.value === '10'),
+    ) as HTMLSelectElement;
+    fireEvent.change(classSelect, { target: { value: '10' } });
+    expect(within(dialog).getByText('2024-2025')).toBeInTheDocument();
+    fireEvent.change(classSelect, { target: { value: '20' } });
+    expect(within(dialog).getByText('2025-2026')).toBeInTheDocument();
+    fireEvent.change(classSelect, { target: { value: '10' } });
+    expect(within(dialog).getByText('2024-2025')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText('ABALO'), { target: { value: 'AMANI' } });
+    fireEvent.change(screen.getByPlaceholderText('Koffi'), { target: { value: 'Awa' } });
+    const genderSelect = within(dialog).getAllByRole('combobox').find((element): element is HTMLSelectElement =>
+      element instanceof HTMLSelectElement
+      && Array.from(element.options).some((option) => option.value === 'F'),
+    ) as HTMLSelectElement;
+    fireEvent.change(genderSelect, { target: { value: 'F' } });
+    fireEvent.submit(dialog.querySelector('form')!);
+
+    await waitFor(() => expect(onAddStudent).toHaveBeenCalledWith(expect.objectContaining({
+      classId: 10,
+      academicYearId: 1,
+    })));
+  });
+
+  it('does not choose an arbitrary year when multiple global years are active', () => {
+    openStudentCreation([
+      { id: 1, name: '2024-2025', isActive: true, schoolId: null },
+      { id: 2, name: '2025-2026', isActive: true, schoolId: null },
+    ]);
+    const dialog = screen.getByRole('dialog');
+
+    expect(within(dialog).getByText('Déterminée par la classe sélectionnée')).toBeInTheDocument();
+
+    const classSelect = within(dialog).getAllByRole('combobox').find((element): element is HTMLSelectElement =>
+      element instanceof HTMLSelectElement
+      && Array.from(element.options).some((option) => option.value === '20'),
+    ) as HTMLSelectElement;
+    fireEvent.change(classSelect, { target: { value: '20' } });
+    expect(within(dialog).getByText('2025-2026')).toBeInTheDocument();
+  });
+});
+
+describe('school-admin account academic year optionality', () => {
+  beforeEach(() => {
+    Object.defineProperty(window, 'localStorage', {
+      value: {
+        getItem: vi.fn(() => null),
+        setItem: vi.fn(),
+        removeItem: vi.fn(),
+        clear: vi.fn(),
+      },
+      configurable: true,
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('[]', { status: 200 }));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('allows editing a school_admin account with no year and omits the absent field', async () => {
+    const onUpdateUser = vi.fn(async (_userId: number, _payload: Record<string, unknown>) => undefined);
+    const schoolAdmin = {
+      id: 20,
+      uid: 'school-admin-without-year',
+      email: 'admin@example.test',
+      name: 'École Admin',
+      role: 'school_admin',
+      schoolId: 1,
+      functions: [{ role: 'school_admin', schoolId: 1 }],
+    } as User;
+
+    renderWithAuth(
+      <AdminView
+        userRole="super_admin"
+        schoolsList={[{ id: 1, name: 'École du Lac', address: '', phone: '' }]}
+        yearsList={[{ id: 1, name: '2025-2026', isActive: true, schoolId: 1 }]}
+        classesList={[]}
+        teachersList={[]}
+        studentsList={[]}
+        parentsList={[]}
+        usersList={[schoolAdmin]}
+        onAddSchool={async () => ({})}
+        onAddYear={() => undefined}
+        onAddClass={async () => undefined}
+        onAddTeacher={async () => ({})}
+        onAddParent={async () => ({})}
+        onAddStudent={() => undefined}
+        onUpdateUser={onUpdateUser}
+        onDeleteClass={() => undefined}
+        onDeleteSchool={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Comptes' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Modifier' }));
+    const dialog = screen.getByRole('dialog');
+    const yearSelect = within(dialog).getAllByRole('combobox').find((element): element is HTMLSelectElement =>
+      element instanceof HTMLSelectElement
+      && Array.from(element.options).some((option) => option.textContent === '2025-2026'),
+    );
+    expect(yearSelect).toBeDefined();
+    expect(yearSelect?.value).toBe('');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Enregistrer' }));
+    await waitFor(() => expect(onUpdateUser).toHaveBeenCalledTimes(1));
+    expect(onUpdateUser.mock.calls[0][1]).not.toHaveProperty('academicYearId');
+    expect(onUpdateUser.mock.calls[0][1]).toHaveProperty('profileScope', { role: 'school_admin', schoolId: 1 });
   });
 });
 
@@ -1671,6 +1848,7 @@ describe('AdminView create-user teacher form', () => {
     expect(onUpdateUser).toHaveBeenCalledWith(6, expect.objectContaining({
       email: '',
       name: 'Awa Updated',
+      profileScope: { role: 'parent', schoolId: 1 },
       studentId: undefined,
     }));
   });
@@ -1766,11 +1944,15 @@ describe('AdminView create-user teacher form', () => {
     ];
     const originalCreateObjectURL = (URL as typeof URL & { createObjectURL?: typeof URL.createObjectURL }).createObjectURL;
     const originalRevokeObjectURL = (URL as typeof URL & { revokeObjectURL?: typeof URL.revokeObjectURL }).revokeObjectURL;
-    const createObjectURL = vi.fn(() => 'blob:students');
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:students');
     const revokeObjectURL = vi.fn();
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectURL });
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const clickedAnchors: HTMLAnchorElement[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clickedAnchors.push(this);
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('[]', { status: 200 }));
 
     try {
       renderWithAuth(
@@ -1807,11 +1989,11 @@ describe('AdminView create-user teacher form', () => {
       expect(screen.getByRole('button', { name: /Téléchargement en cours…/i }).hasAttribute('disabled')).toBe(true);
       await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(screen.getByRole('button', { name: 'Télécharger Excel' }).hasAttribute('disabled')).toBe(false));
-      const blob = createObjectURL.mock.calls[0][0] as Blob;
+      const blob = createObjectURL.mock.calls[0][0];
       const rows = await readFirstExcelSheetRecords(await blob.arrayBuffer());
 
       expect(click).toHaveBeenCalled();
-      expect((click.mock.instances[0] as HTMLAnchorElement).download).toBe('liste-eleves-actifs.xlsx');
+      expect(clickedAnchors[0]?.download).toBe('liste-eleves-actifs.xlsx');
       expect(Object.keys(rows[0])).toEqual([
         'Nom',
         'Prénom',
@@ -1831,9 +2013,9 @@ describe('AdminView create-user teacher form', () => {
       expect(screen.getByText(/Ancien élève/)).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: 'Télécharger Excel' }));
       await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(2));
-      const formerBlob = createObjectURL.mock.calls[1][0] as Blob;
+      const formerBlob = createObjectURL.mock.calls[1][0];
       const formerRows = await readFirstExcelSheetRecords(await formerBlob.arrayBuffer());
-      expect((click.mock.instances[1] as HTMLAnchorElement).download).toBe('liste-anciens-eleves.xlsx');
+      expect(clickedAnchors[1]?.download).toBe('liste-anciens-eleves.xlsx');
       expect(formerRows).toEqual([
         { Nom: 'Ancien', 'Prénom': 'Kossi', Classe: '', 'Année scolaire': '', Sexe: 'M', Statut: 'Nouveau', 'Date de naissance': '', Tuteur: 'Parent Ancien' },
       ]);
@@ -1847,9 +2029,9 @@ describe('AdminView create-user teacher form', () => {
       expect(allStudentRows.some((row) => row.textContent?.includes('Kossi'))).toBe(true);
       fireEvent.click(screen.getByRole('button', { name: 'Télécharger Excel' }));
       await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(3));
-      const allBlob = createObjectURL.mock.calls[2][0] as Blob;
+      const allBlob = createObjectURL.mock.calls[2][0];
       const allRows = await readFirstExcelSheetRecords(await allBlob.arrayBuffer());
-      expect((click.mock.instances[2] as HTMLAnchorElement).download).toBe('liste-eleves.xlsx');
+      expect(clickedAnchors[2]?.download).toBe('liste-eleves.xlsx');
       expect((allRows as Array<{ Nom: string }>).map((row) => row.Nom)).toEqual(expect.arrayContaining(['Amani', 'Ancien', 'Tano']));
 
       fireEvent.click(screen.getAllByRole('button', { name: 'Modifier' })[0]);
@@ -1870,6 +2052,7 @@ describe('AdminView create-user teacher form', () => {
       if (originalRevokeObjectURL) Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: originalRevokeObjectURL });
       else delete (URL as typeof URL & { revokeObjectURL?: typeof URL.revokeObjectURL }).revokeObjectURL;
       click.mockRestore();
+      fetchSpy.mockRestore();
     }
   });
 
@@ -1881,11 +2064,15 @@ describe('AdminView create-user teacher form', () => {
     ];
     const originalCreateObjectURL = (URL as typeof URL & { createObjectURL?: typeof URL.createObjectURL }).createObjectURL;
     const originalRevokeObjectURL = (URL as typeof URL & { revokeObjectURL?: typeof URL.revokeObjectURL }).revokeObjectURL;
-    const createObjectURL = vi.fn(() => 'blob:parents');
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:parents');
     const revokeObjectURL = vi.fn();
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectURL });
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const clickedAnchors: HTMLAnchorElement[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clickedAnchors.push(this);
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('[]', { status: 200 }));
 
     try {
       renderWithAuth(
@@ -1918,11 +2105,11 @@ describe('AdminView create-user teacher form', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Télécharger Excel' }));
 
       await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
-      const blob = createObjectURL.mock.calls[0][0] as Blob;
+      const blob = createObjectURL.mock.calls[0][0];
       const rows = await readFirstExcelSheetRecords(await blob.arrayBuffer());
 
       expect(click).toHaveBeenCalled();
-      expect((click.mock.instances[0] as HTMLAnchorElement).download).toBe('liste-parents.xlsx');
+      expect(clickedAnchors[0]?.download).toBe('liste-parents.xlsx');
       expect(rows).toEqual([
         {
           Nom: 'Amani Awa',
@@ -1951,6 +2138,7 @@ describe('AdminView create-user teacher form', () => {
       if (originalRevokeObjectURL) Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: originalRevokeObjectURL });
       else delete (URL as typeof URL & { revokeObjectURL?: typeof URL.revokeObjectURL }).revokeObjectURL;
       click.mockRestore();
+      fetchSpy.mockRestore();
     }
   });
 
@@ -1966,11 +2154,14 @@ describe('AdminView create-user teacher form', () => {
     ];
     const originalCreateObjectURL = (URL as typeof URL & { createObjectURL?: typeof URL.createObjectURL }).createObjectURL;
     const originalRevokeObjectURL = (URL as typeof URL & { revokeObjectURL?: typeof URL.revokeObjectURL }).revokeObjectURL;
-    const createObjectURL = vi.fn(() => 'blob:teachers');
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:teachers');
     const revokeObjectURL = vi.fn();
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectURL });
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const clickedAnchors: HTMLAnchorElement[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clickedAnchors.push(this);
+    });
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify([]), { status: 200 }));
 
     try {
@@ -2010,7 +2201,7 @@ describe('AdminView create-user teacher form', () => {
 
       fireEvent.click(screen.getByRole('button', { name: 'Télécharger Excel' }));
       await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
-      const blob = createObjectURL.mock.calls[0][0] as Blob;
+      const blob = createObjectURL.mock.calls[0][0];
       const rows = await readFirstExcelSheetRecords(await blob.arrayBuffer());
       const workbook = new ExcelJS.Workbook();
       await workbook.xlsx.load(Buffer.from(await blob.arrayBuffer()));
@@ -2020,7 +2211,7 @@ describe('AdminView create-user teacher form', () => {
       });
 
       expect(click).toHaveBeenCalledTimes(1);
-      expect((click.mock.instances[0] as HTMLAnchorElement).download).toBe('liste-enseignants.xlsx');
+      expect(clickedAnchors[0]?.download).toBe('liste-enseignants.xlsx');
       expect(workbook.getWorksheet('Enseignants')?.rowCount).toBe(3);
       expect(assignmentDetails).toEqual([
         [undefined, 'École du Lac', 11, 'ZOU Jean', 201, 'Mathématiques', '6e A', 'Affectation exacte confirmée'],
@@ -3228,6 +3419,55 @@ describe('AdminView create-user teacher form', () => {
     fireEvent.change(screen.getByLabelText('Filtrer par rôle'), { target: { value: 'parent' } });
 
     expect(screen.getByText('parent — École du Lac, teacher — École du Nord')).toBeTruthy();
+  });
+
+  it('shows the accountant function in the account edit dialog and not as teacher or parent', () => {
+    const schools: School[] = [
+      { id: 1, name: 'École du Lac', address: '', phone: '' },
+    ];
+    const users: User[] = [{
+      id: 32,
+      uid: 'accountant',
+      email: 'accountant@example.com',
+      name: 'Comptable Local',
+      role: 'school_accountant',
+      schoolId: 1,
+      functions: [{ role: 'school_accountant', schoolId: 1 }],
+    }];
+
+    renderWithAuth(
+      <AdminView
+        userRole="school_admin"
+        schoolsList={schools}
+        yearsList={[]}
+        classesList={[]}
+        teachersList={[]}
+        studentsList={[]}
+        parentsList={[]}
+        usersList={users}
+        currentSchoolId={1}
+        onAddSchool={async () => ({})}
+        onAddYear={() => undefined}
+        onAddClass={async () => undefined}
+        onAddTeacher={async () => ({})}
+        onAddParent={async () => ({})}
+        onAddStudent={() => undefined}
+        onDeleteClass={() => undefined}
+        onDeleteSchool={() => undefined}
+        onCreateUser={async () => ({})}
+        onUpdateUser={async () => ({})}
+        onSetPassword={async () => ({})}
+        onDeleteUser={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Comptes/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Modifier' }));
+    const dialog = screen.getByRole('dialog');
+
+    expect(within(dialog).getByText('Secrétaire comptable')).toBeTruthy();
+    expect(within(dialog).queryByText('Enseignant')).toBeNull();
+    expect(within(dialog).queryByText('Parent')).toBeNull();
   });
 
   it('searches teachers by normalized names, email, and phone', () => {

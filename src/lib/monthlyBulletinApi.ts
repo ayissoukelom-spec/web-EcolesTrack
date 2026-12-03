@@ -1630,7 +1630,7 @@ export const registerMonthlyBulletinRoutes = (
       .where(and(...conditions));
     if (!row) return null;
 
-    const calculations = isRecord(row.calculationParametersSnapshot)
+    const calculations: Record<string, unknown> = isRecord(row.calculationParametersSnapshot)
       ? row.calculationParametersSnapshot
       : {};
     const classSize = typeof calculations.classSize === 'number' ? calculations.classSize : 0;

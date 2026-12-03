@@ -27,8 +27,8 @@ const FIXTURES = {
     { id: 12, uid: 'surveillant-uid', email: 'surveillant@school.test', name: 'Surveillant', role: 'surveillant', schoolId: 10, isDeleted: false },
   ],
   schools: [
-    { id: 10, name: 'Test School' },
-    { id: 20, name: 'Other School' },
+    { id: 10, name: 'Test School', isSuspended: false },
+    { id: 20, name: 'Other School', isSuspended: false },
   ],
   academicYears: [{ id: 1, schoolId: 10, name: '2025-2026', isActive: true }],
   classes: [
@@ -56,7 +56,7 @@ const FIXTURES = {
     { id: 12, name: 'Scientifique', description: null, sortOrder: 2 },
   ],
   schoolSubjects: [{ id: 1, schoolId: 20, subjectId: 901, status: 'approved', subjectTypeId: 12 }],
-  teacherSubjects: [] as Array<{ teacherId: number; schoolId: number; subjectId: number }>,
+  teacherSubjects: [] as Array<{ id?: number; teacherId: number; schoolId: number; subjectId: number }>,
   teacherClassSubjects: [] as Array<{ id: number; teacherId: number; schoolId: number; classId: number; subjectId: number; isActive: boolean }>,
   parents: [
     { id: 1, userId: 6, studentId: 11, schoolId: 10 },
@@ -225,6 +225,7 @@ function createMockDb() {
     __failNextNotificationAttachmentInsert: false,
     __failNextParentInsert: false,
     __failNextParentMembershipInsert: false,
+    __returnEmptyNextUserSchoolInsert: false,
     __failNextTeacherClassSubjectInsert: false,
     __failNextClassTeacherInsert: false,
     __legacyUserSchoolPairConstraint: false,
@@ -525,8 +526,8 @@ function createMockDb() {
       if (lower.includes('classesteachers') || lower.includes('classteachers')) return 'classTeachers';
       if (lower.includes('teacherclasssubjects') || lower.includes('teacher_class_subjects')) return 'teacherClassSubjects';
       if (lower.includes('schoolclasses')) return 'schoolClasses';
-      if (lower.includes('absences')) return 'absences';
       if (lower.includes('absence_declarations') || lower.includes('absencedeclarations')) return 'absenceDeclarations';
+      if (lower.includes('absences')) return 'absences';
       if (lower.includes('latearrivals') || lower.includes('late_arrivals')) return 'lateArrivals';
       if (lower.includes('evaluations')) return 'evaluations';
       if (lower.includes('grades')) return 'grades';
@@ -674,6 +675,11 @@ function createMockDb() {
       }
       if (/"students"\."parent_id"\s+IS\s+NULL/i.test(query.sql)) conditions.parentId = null;
     }
+    if (tableName === 'schools' && rawCond) {
+      const query = new PgDialect().sqlToQuery(rawCond);
+      const suspendedMatch = /"schools"\."is_suspended"\s*=\s*\$(\d+)/i.exec(query.sql);
+      if (suspendedMatch) conditions.isSuspended = query.params[Number(suspendedMatch[1]) - 1];
+    }
     if (tableName === 'users' && rawCond) {
       const query = new PgDialect().sqlToQuery(rawCond);
       if (query.sql.includes('LOWER(BTRIM("users"."email"')) {
@@ -723,7 +729,7 @@ function createMockDb() {
       }
       if (conditions.ids !== undefined) {
         const idMatchTarget = tableName === 'parents' ? Number(row.studentId)
-          : tableName === 'absences' ? Number(row.studentId)
+          : tableName === 'absences' || tableName === 'lateArrivals' ? Number(row.studentId)
           : tableName === 'absenceJustifications' ? Number(row.absenceId)
           : tableName === 'notificationAttachments' ? Number(row.notificationId)
           : Number(row.id);
@@ -753,6 +759,7 @@ function createMockDb() {
       }
       if (conditions.status !== undefined && row.status !== conditions.status) return false;
       if (conditions.isActive !== undefined && row.isActive !== conditions.isActive) return false;
+      if (conditions.isSuspended !== undefined && row.isSuspended !== conditions.isSuspended) return false;
       if (conditions.isDeleted !== undefined && (row.isDeleted ?? false) !== conditions.isDeleted) return false;
       if (conditions.firstName !== undefined && String(row.firstName).toLowerCase() !== conditions.firstName) return false;
       if (conditions.lastName !== undefined && String(row.lastName).toLowerCase() !== conditions.lastName) return false;
@@ -769,6 +776,7 @@ function createMockDb() {
         _conds: [] as any[],
         _cond: undefined as any,
         _limit: undefined as number | undefined,
+        _offset: undefined as number | undefined,
         _orderBy: undefined as any,
         _distinct: false,
         from(table: any) {
@@ -801,6 +809,10 @@ function createMockDb() {
         },
         limit(n: number) {
           builder._limit = n;
+          return builder;
+        },
+        offset(n: number) {
+          builder._offset = n;
           return builder;
         },
         then(onfulfilled: any, onrejected: any) {
@@ -970,13 +982,16 @@ function createMockDb() {
           && builder._joins.some((join: any) => resolveTableName(join.table) === 'classes');
         const hasAbsenceStudentJoin = fromName === 'absences'
           && builder._joins.some((join: any) => resolveTableName(join.table) === 'students');
+        const hasAbsenceParentJoin = fromName === 'absences'
+          && builder._joins.some((join: any) => resolveTableName(join.table) === 'parents');
         const baseConditions = { ...conditions };
         if (hasTeacherUserJoin) delete baseConditions.isDeleted;
         if (hasStudentParentJoin) delete baseConditions.userId;
+        if (hasAbsenceParentJoin) delete baseConditions.userId;
         if (hasUsersParentPhoneLookup) delete baseConditions.phone;
         if (hasClassTeachersClassJoin) delete baseConditions.schoolId;
         if (hasHomeroomClassJoin) delete baseConditions.schoolId;
-        if (hasAbsenceStudentJoin) delete baseConditions.schoolId;
+        if (hasAbsenceStudentJoin && !hasAbsenceParentJoin) delete baseConditions.schoolId;
         const hasSchoolClassesJoin = fromName === 'classes'
           && builder._joins.some((join: any) => resolveTableName(join.table) === 'schoolClasses');
         if (hasSchoolClassesJoin) delete baseConditions.schoolId;
@@ -1001,9 +1016,29 @@ function createMockDb() {
 
         if (hasAbsenceStudentJoin && conditions.schoolId != null) {
           rows = rows.filter((absence: any) => {
+            if (hasAbsenceParentJoin) {
+              return Number(absence.schoolId) === Number(conditions.schoolId);
+            }
             const student = FIXTURES.students.find((row: any) => Number(row.id) === Number(absence.studentId));
             return Number(student?.schoolId) === Number(conditions.schoolId);
           });
+        }
+
+        if (hasAbsenceParentJoin) {
+          rows = rows.filter((absence: any) => {
+            const student = FIXTURES.students.find((row: any) => Number(row.id) === Number(absence.studentId));
+            const parent = FIXTURES.parents.find((row: any) => Number(row.id) === Number(student?.parentId));
+            return parent != null
+              && (conditions.userId == null || Number(parent.userId) === Number(conditions.userId))
+              && (conditions.schoolId == null || Number(parent.schoolId) === Number(conditions.schoolId));
+          });
+        }
+
+        if (fromName === 'absenceDeclarations') {
+          rows = rows.filter((declaration: any) => (
+            (conditions.parentId == null || Number(declaration.parentId) === Number(conditions.parentId))
+            && (conditions.schoolId == null || Number(declaration.schoolId) === Number(conditions.schoolId))
+          ));
         }
 
         const boundColumnValue = (condition: any, tableName: string, columnName: string) => {
@@ -1097,7 +1132,10 @@ function createMockDb() {
 
         if (hasStudentParentJoin) {
           rows = rows.flatMap((student: any) => FIXTURES.parents
-            .filter((parent: any) => parent.id === student.parentId)
+            .filter((parent: any) => (
+              parent.id === student.parentId
+              && (conditions.userId == null || Number(parent.userId) === Number(conditions.userId))
+            ))
             .map((parent: any) => ({ ...student, userId: parent.userId })));
         }
 
@@ -1210,9 +1248,8 @@ function createMockDb() {
           });
         }
 
-        if (typeof builder._limit === 'number') {
-          rows = rows.slice(0, builder._limit);
-        }
+        if (typeof builder._offset === 'number') rows = rows.slice(builder._offset);
+        if (typeof builder._limit === 'number') rows = rows.slice(0, builder._limit);
 
         if (builder._selected && typeof builder._selected === 'object' && !Array.isArray(builder._selected)) {
           const mappedRows = rows.map((row: any) => {
@@ -1257,7 +1294,9 @@ function createMockDb() {
       const auditEventsBefore = structuredClone(FIXTURES.auditEvents);
       const mobileParentSessionsBefore = structuredClone(FIXTURES.mobileParentSessions);
       try {
-        const result = await callback(db);
+        const transactionExecutor = Object.create(db);
+        transactionExecutor.transaction = async (nestedCallback: (tx: any) => Promise<any>) => nestedCallback(transactionExecutor);
+        const result = await callback(transactionExecutor);
         db.__transactionCommitCount += 1;
         return result;
       } catch (error) {
@@ -1382,6 +1421,10 @@ function createMockDb() {
 
             if (obj.userId !== undefined && obj.schoolId !== undefined && obj.role && obj.passwordHash === undefined && obj.actorUserId === undefined) {
               db.__userSchoolWriteCount += 1;
+              if (db.__returnEmptyNextUserSchoolInsert) {
+                db.__returnEmptyNextUserSchoolInsert = false;
+                return [];
+              }
               if (db.__failNextParentMembershipInsert && obj.role === 'parent') {
                 db.__failNextParentMembershipInsert = false;
                 throw new Error('Simulated DB failure for parent school membership');
@@ -1397,8 +1440,13 @@ function createMockDb() {
                   detail: `Key (user_id, school_id)=(${obj.userId}, ${obj.schoolId}) already exists.`,
                 });
               }
-              FIXTURES.userSchools.push(obj as any);
-              return [obj];
+              const nextMembershipId = FIXTURES.userSchools.reduce(
+                (max, membership) => Math.max(max, Number(membership.id) || 0),
+                0,
+              ) + 1;
+              const insertedMembership = { ...obj, id: nextMembershipId };
+              FIXTURES.userSchools.push(insertedMembership as any);
+              return [insertedMembership];
             }
             if (obj.schoolId !== undefined && obj.classId !== undefined && obj.teacherId !== undefined) {
               const existing = FIXTURES.homeroomAssignments.find((row) => row.schoolId === obj.schoolId && row.classId === obj.classId);
@@ -1700,53 +1748,64 @@ function createMockDb() {
     },
     delete(table?: any) {
       return {
-        where: async (cond: any) => {
-          const conditions = extractConditions(cond);
-          const tableName = resolveTableName(table);
-          if (tableName === 'userSchools') db.__userSchoolWriteCount += 1;
-          if (tableName === 'homeroomAssignments') {
-            const before = FIXTURES.homeroomAssignments.length;
-            const remaining = FIXTURES.homeroomAssignments.filter((row) => !Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
-            FIXTURES.homeroomAssignments.splice(0, before, ...remaining);
-            return [];
-          }
-          if (tableName === 'classTeachers') {
-            const remaining = FIXTURES.classTeachers.filter((row) => !Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
-            FIXTURES.classTeachers.splice(0, FIXTURES.classTeachers.length, ...remaining);
-            return [];
-          }
-          if (tableName === 'teacherClassSubjects') {
-            const remaining = FIXTURES.teacherClassSubjects.filter((row) => !Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
-            FIXTURES.teacherClassSubjects.splice(0, FIXTURES.teacherClassSubjects.length, ...remaining);
-            return [];
-          }
-          if (tableName === 'teacherSubjects') {
-            const remaining = FIXTURES.teacherSubjects.filter((row) => !Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
-            FIXTURES.teacherSubjects.splice(0, FIXTURES.teacherSubjects.length, ...remaining);
-            return [];
-          }
-          if (conditions.id != null) {
-            if (tableName === 'users') {
-              const idx = FIXTURES.users.findIndex((u) => u.id === Number(conditions.id));
-              if (idx >= 0) {
-                FIXTURES.users[idx].isDeleted = true;
-                return [FIXTURES.users[idx]];
-              }
+        where: (cond: any) => {
+          let deletion: Promise<any[]> | null = null;
+          const executeDelete = async () => {
+            const conditions = extractConditions(cond);
+            const tableName = resolveTableName(table);
+            if (tableName === 'userSchools') db.__userSchoolWriteCount += 1;
+            if (tableName === 'homeroomAssignments') {
+              const before = FIXTURES.homeroomAssignments.length;
+              const remaining = FIXTURES.homeroomAssignments.filter((row) => !Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
+              FIXTURES.homeroomAssignments.splice(0, before, ...remaining);
+              return [];
             }
-            if (tableName === 'classes') {
-              const idx = FIXTURES.classes.findIndex((c) => c.id === Number(conditions.id));
-              if (idx >= 0) {
-                const row = FIXTURES.classes[idx];
-                if ('isDeleted' in row) {
-                  row.isDeleted = true;
-                } else {
-                  FIXTURES.classes.splice(idx, 1);
+            if (tableName === 'classTeachers') {
+              const removed = FIXTURES.classTeachers.filter((row) => Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
+              const remaining = FIXTURES.classTeachers.filter((row) => !Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
+              FIXTURES.classTeachers.splice(0, FIXTURES.classTeachers.length, ...remaining);
+              return removed;
+            }
+            if (tableName === 'teacherClassSubjects') {
+              const removed = FIXTURES.teacherClassSubjects.filter((row) => Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
+              const remaining = FIXTURES.teacherClassSubjects.filter((row) => !Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
+              FIXTURES.teacherClassSubjects.splice(0, FIXTURES.teacherClassSubjects.length, ...remaining);
+              return removed;
+            }
+            if (tableName === 'teacherSubjects') {
+              const removed = FIXTURES.teacherSubjects.filter((row) => Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
+              const remaining = FIXTURES.teacherSubjects.filter((row) => !Object.entries(conditions).every(([key, value]) => (row as any)[key] === value));
+              FIXTURES.teacherSubjects.splice(0, FIXTURES.teacherSubjects.length, ...remaining);
+              return removed;
+            }
+            if (conditions.id != null) {
+              if (tableName === 'users') {
+                const idx = FIXTURES.users.findIndex((u) => u.id === Number(conditions.id));
+                if (idx >= 0) {
+                  FIXTURES.users[idx].isDeleted = true;
+                  return [FIXTURES.users[idx]];
                 }
-                return [row];
+              }
+              if (tableName === 'classes') {
+                const idx = FIXTURES.classes.findIndex((c) => c.id === Number(conditions.id));
+                if (idx >= 0) {
+                  const row = FIXTURES.classes[idx];
+                  if ('isDeleted' in row) {
+                    row.isDeleted = true;
+                  } else {
+                    FIXTURES.classes.splice(idx, 1);
+                  }
+                  return [row];
+                }
               }
             }
-          }
-          return [];
+            return [];
+          };
+          const execute = () => deletion ?? (deletion = executeDelete());
+          return {
+            returning: execute,
+            then: (onfulfilled: any, onrejected: any) => execute().then(onfulfilled, onrejected),
+          };
         },
       };
     },
@@ -1987,10 +2046,12 @@ describe('E2E security: auth & privilege checks', () => {
     mockDb.db.__activeTestContext = null;
     mockDb.db.__returnUsersWithBigIntAccessSessionGeneration = false;
     mockDb.db.__skipNextNormalizedEmailLookup = false;
+    mockDb.db.__returnEmptyNextUserSchoolInsert = false;
     mockDb.db.__failNextTeacherClassSubjectInsert = false;
     mockDb.db.__failNextUsersUpdateError = null;
     mockDb.db.__legacyUserSchoolPairConstraint = false;
     mockDb.db.__failNextMobileParentSessionRevocationError = null;
+    mockDb.db.__mobileParentSessionRevocationQueries.length = 0;
     mockDb.db.__failNextLifecycleAuditInsertError = null;
     mockDb.db.__failLifecycleAuditInsertAfter = null;
     mockDb.db.__failNextLocalAuthUpdateError = null;
@@ -2709,10 +2770,11 @@ describe('E2E security: auth & privilege checks', () => {
   });
 
   it('surveillant: records an absence in a global class approved for the school', async () => {
+    const futureDate = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const res = await request(app)
       .post('/api/absences')
       .set('Authorization', 'Bearer token-surveillant')
-      .send({ studentId: 13, classId: 4, date: '2026-06-02', subjectId: 1, startTime: '08:00', endTime: '09:30', isJustified: false });
+      .send({ studentId: 13, classId: 4, date: futureDate, subjectId: 1, startTime: '08:00', endTime: '09:30', isJustified: false });
 
     expect(res.status).toBe(201);
   });
@@ -2792,6 +2854,84 @@ describe('E2E security: auth & privilege checks', () => {
       firstNames: 'Jean',
     });
   });
+
+  it('super_admin updates an accountant identity without changing or requiring role', async () => {
+    FIXTURES.users.push({
+      id: 23,
+      uid: 'local-accountant',
+      email: 'old-accountant@x.test',
+      name: 'Old Accountant',
+      role: 'school_accountant',
+      schoolId: 10,
+      isDeleted: false,
+    });
+    FIXTURES.userSchools.push({
+      userId: 23,
+      schoolId: 10,
+      role: 'school_accountant',
+      isActive: true,
+    });
+
+    const response = await request(app)
+      .put('/api/admin/users/23')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({
+        email: 'new-accountant@x.test',
+        name: 'New Accountant',
+        phone: '+22890000023',
+      });
+
+    expect(response.status).toBe(200);
+    expect(FIXTURES.users.find((user) => user.id === 23)).toMatchObject({
+      role: 'school_accountant',
+      email: 'new-accountant@x.test',
+      name: 'New Accountant',
+      phone: '+22890000023',
+    });
+    expect(FIXTURES.userSchools.some((membership) =>
+      membership.userId === 23
+      && membership.schoolId === 10
+      && membership.role === 'school_accountant'
+      && membership.isActive !== false
+    )).toBe(true);
+  });
+
+  it('school_admin updates only the identity of an exclusively local accountant', async () => {
+    FIXTURES.users.push({
+      id: 24,
+      uid: 'school-local-accountant',
+      email: 'old-local-accountant@x.test',
+      name: 'Old Local Accountant',
+      role: 'school_accountant',
+      schoolId: 10,
+      isDeleted: false,
+    });
+    FIXTURES.userSchools.push({
+      userId: 24,
+      schoolId: 10,
+      role: 'school_accountant',
+      isActive: true,
+    });
+
+    const response = await request(app)
+      .put('/api/admin/users/24')
+      .set('x-simulated-role', 'school_admin')
+      .set('x-simulated-uid', 'school-uid')
+      .set('x-simulated-school-id', '10')
+      .send({
+        email: 'new-local-accountant@x.test',
+        name: 'New Local Accountant',
+      });
+
+    expect(response.status).toBe(200);
+    expect(FIXTURES.users.find((user) => user.id === 24)).toMatchObject({
+      role: 'school_accountant',
+      email: 'new-local-accountant@x.test',
+      name: 'New Local Accountant',
+    });
+  });
+
   it('uppercases lastName when an admin updates a teacher account', async () => {
     const res = await request(app)
       .put('/api/admin/users/3')
@@ -3090,6 +3230,262 @@ describe('E2E security: auth & privilege checks', () => {
   );
 
   it('lets a school_admin update a teacher profile in its active school', async () => {
+    FIXTURES.teachers.push({
+      id: 101,
+      userId: 3,
+      schoolId: 20,
+      phone: '+22955555555',
+      specialization: 'History',
+    });
+    const membershipsBefore = structuredClone(FIXTURES.userSchools);
+
+    const response = await request(app)
+      .put('/api/admin/users/3')
+      .set('x-simulated-role', 'school_admin')
+      .set('x-simulated-uid', 'school-uid')
+      .send({ name: 'Teacher Updated', role: 'teacher', schoolId: 10, specialization: 'Physics' });
+
+    expect(response.status).toBe(200);
+    expect(response.body.specialization).toBe('Physics');
+    expect(FIXTURES.teachers.find((teacher) => teacher.userId === 3 && teacher.schoolId === 10)?.specialization)
+      .toBe('Physics');
+    expect(FIXTURES.teachers.find((teacher) => teacher.id === 101)?.specialization).toBe('History');
+    expect(FIXTURES.userSchools).toEqual(membershipsBefore);
+    expect(FIXTURES.auditEvents[FIXTURES.auditEvents.length - 1]?.description)
+      .toContain('specialization: "Math" → "Physics"');
+  });
+
+  it('updates a teacher profile and exact class-subject assignments without changing the account role', async () => {
+    setFixtureMembership(3, 10, 'teacher', null);
+    FIXTURES.subjects.push(
+      { id: 902, schoolId: 10, name: 'Science', subjectTypeId: 12, status: 'approved' } as any,
+      { id: 903, schoolId: 10, name: 'Math', subjectTypeId: 12, status: 'approved' } as any,
+    );
+
+    const response = await request(app)
+      .put('/api/admin/users/3')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({
+        email: 'teacher@school.test',
+        name: 'TEACHER Updated',
+        lastName: 'teacher',
+        firstNames: 'Updated',
+        profileScope: { role: 'teacher', schoolId: 10 },
+        phone: '+22899999999',
+        specialization: 'Physics',
+        subjectIds: [902, 903],
+        classIds: [1, 2],
+        classSelectionScopeIds: [1, 2],
+        teachingAssignments: [
+          { classId: 1, subjectId: 902 },
+          { classId: 2, subjectId: 903 },
+        ],
+        teachingAssignmentScope: [
+          { classId: 1, subjectId: 902 },
+          { classId: 2, subjectId: 903 },
+        ],
+      });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(FIXTURES.users.find((user) => user.id === 3)).toMatchObject({
+      role: 'teacher',
+      lastName: 'TEACHER',
+      firstNames: 'Updated',
+    });
+    expect(FIXTURES.teachers.find((teacher) => teacher.userId === 3 && teacher.schoolId === 10))
+      .toMatchObject({ phone: '+22899999999', specialization: 'Physics' });
+    expect(FIXTURES.teacherClassSubjects
+      .filter((assignment) => assignment.teacherId === 77 && assignment.isActive)
+      .map(({ classId, subjectId }) => ({ classId, subjectId }))
+      .sort((left, right) => left.classId - right.classId || left.subjectId - right.subjectId))
+      .toEqual([
+        { classId: 1, subjectId: 902 },
+        { classId: 2, subjectId: 903 },
+      ]);
+    expect(FIXTURES.teacherClassSubjects.some((assignment) =>
+      assignment.teacherId === 77
+      && assignment.isActive
+      && ((assignment.classId === 1 && assignment.subjectId === 903)
+        || (assignment.classId === 2 && assignment.subjectId === 902))
+    )).toBe(false);
+  });
+
+  it('updates a secondary parent profile without changing the primary role or revoking mobile sessions', async () => {
+    const user = FIXTURES.users.find((candidate) => candidate.id === 6)!;
+    user.role = 'teacher';
+    setFixtureMembership(6, 10, 'teacher', true);
+    FIXTURES.teachers.push({
+      id: 188,
+      userId: 6,
+      schoolId: 10,
+      phone: '+22890000188',
+      specialization: 'History',
+    });
+    const revocationsBefore = mockDb.db.__mobileParentSessionRevocationQueries.length;
+
+    const response = await request(app)
+      .put('/api/admin/users/6')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({
+        email: user.email,
+        name: 'Parent Profile Updated',
+        profileScope: { role: 'parent', schoolId: 10 },
+        address: 'Nouvelle adresse',
+        studentId: 11,
+      });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(FIXTURES.users.find((candidate) => candidate.id === 6))
+      .toMatchObject({ role: 'teacher', name: 'Parent Profile Updated' });
+    expect(FIXTURES.parents.find((parent) => parent.userId === 6))
+      .toMatchObject({ address: 'Nouvelle adresse', studentId: 11, schoolId: 10 });
+    expect(FIXTURES.teachers.find((teacher) => teacher.userId === 6))
+      .toMatchObject({ specialization: 'History' });
+    expect(FIXTURES.mobileParentSessions[0]).toMatchObject({ isActive: true, revokedAt: null });
+    expect(mockDb.db.__mobileParentSessionRevocationQueries).toHaveLength(revocationsBefore);
+  });
+
+  it('revokes mobile Parent sessions only after the last active Parent function is removed', async () => {
+    FIXTURES.userSchools.push(
+      { id: 9001, userId: 3, schoolId: 10, role: 'parent', isActive: true },
+      { id: 9002, userId: 3, schoolId: 20, role: 'parent', isActive: null },
+      { id: 9003, userId: 3, schoolId: 20, role: 'teacher', isActive: true },
+    );
+    FIXTURES.mobileParentSessions.push({
+      id: 'parent-session-teacher-role',
+      parentId: '3',
+      isActive: true,
+      revokedAt: null,
+    });
+
+    const removeFunction = (membershipId: number) => request(app)
+      .delete(`/api/admin/users/3/functions/${membershipId}`)
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid');
+
+    const nonParentRemoval = await removeFunction(9003);
+    expect(nonParentRemoval.status).toBe(200);
+    expect(FIXTURES.mobileParentSessions.find((session) => session.parentId === '3'))
+      .toMatchObject({ isActive: true, revokedAt: null });
+    expect(mockDb.db.__mobileParentSessionRevocationQueries.some((query: any) => query.params[0] === '3')).toBe(false);
+
+    const firstParentRemoval = await removeFunction(9001);
+    expect(firstParentRemoval.status).toBe(200);
+    expect(FIXTURES.userSchools.find((membership) => membership.id === 9002)?.isActive).toBeNull();
+    expect(FIXTURES.mobileParentSessions.find((session) => session.parentId === '3'))
+      .toMatchObject({ isActive: true, revokedAt: null });
+    expect(mockDb.db.__mobileParentSessionRevocationQueries.some((query: any) => query.params[0] === '3')).toBe(false);
+
+    const lastParentRemoval = await removeFunction(9002);
+    expect(lastParentRemoval.status).toBe(200);
+    expect(FIXTURES.users.find((user) => user.id === 3)?.role).toBe('teacher');
+    expect(FIXTURES.mobileParentSessions.find((session) => session.parentId === '3'))
+      .toMatchObject({ isActive: false, revokedAt: expect.any(String) });
+    expect(mockDb.db.__mobileParentSessionRevocationQueries.filter((query: any) => query.params[0] === '3'))
+      .toHaveLength(1);
+  });
+
+  it('revokes secondary Parent mobile sessions on global disable and does not restore them on reactivation', async () => {
+    FIXTURES.userSchools.push({
+      id: 9004,
+      userId: 3,
+      schoolId: 10,
+      role: 'parent',
+      isActive: null,
+    });
+    FIXTURES.mobileParentSessions.push({
+      id: 'parent-session-disabled-teacher',
+      parentId: '3',
+      isActive: true,
+      revokedAt: null,
+    });
+
+    const deactivation = await request(app)
+      .delete('/api/admin/users/3')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid');
+    expect(deactivation.status).toBe(200);
+    const revokedSession = FIXTURES.mobileParentSessions.find((session) => session.id === 'parent-session-disabled-teacher');
+    expect(revokedSession).toMatchObject({ isActive: false, revokedAt: expect.any(String) });
+    const revokedAt = revokedSession?.revokedAt;
+
+    const reactivation = await request(app)
+      .post('/api/admin/users/3/reactivate')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid');
+    expect(reactivation.status).toBe(200);
+    expect(FIXTURES.users.find((user) => user.id === 3)).toMatchObject({ role: 'teacher', isDeleted: false });
+    expect(FIXTURES.mobileParentSessions.find((session) => session.id === 'parent-session-disabled-teacher'))
+      .toMatchObject({ isActive: false, revokedAt });
+    expect(mockDb.db.__mobileParentSessionRevocationQueries.filter((query: any) => query.params[0] === '3'))
+      .toHaveLength(2);
+  });
+
+  it('revokes mobile Parent sessions on password reset for a teacher-role account', async () => {
+    FIXTURES.userSchools.push({
+      id: 9005,
+      userId: 3,
+      schoolId: 10,
+      role: 'parent',
+      isActive: true,
+    });
+    FIXTURES.localAuths.push({
+      userId: 3,
+      passwordHash: crypto.pbkdf2Sync('BeforeReset2026!', 'teacher-reset-salt', 310000, 64, 'sha512').toString('hex'),
+      salt: 'teacher-reset-salt',
+      mustReset: false,
+    } as any);
+    FIXTURES.mobileParentSessions.push({
+      id: 'parent-session-reset-teacher',
+      parentId: '3',
+      isActive: true,
+      revokedAt: null,
+    });
+
+    const reset = await request(app)
+      .post('/api/admin/set-password')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({ userId: 3 });
+
+    expect(reset.status, JSON.stringify(reset.body)).toBe(200);
+    expect(FIXTURES.mobileParentSessions.find((session) => session.id === 'parent-session-reset-teacher'))
+      .toMatchObject({ isActive: false, revokedAt: expect.any(String) });
+    expect(mockDb.db.__mobileParentSessionRevocationQueries.filter((query: any) => query.params[0] === '3'))
+      .toHaveLength(1);
+  });
+
+  it('rejects a scoped profile from another school even when the target has that function there', async () => {
+    FIXTURES.teachers.push({
+      id: 188,
+      userId: 3,
+      schoolId: 20,
+      phone: '+22890000188',
+      specialization: 'History',
+    });
+    setFixtureMembership(3, 20, 'teacher', true);
+    const userBefore = structuredClone(FIXTURES.users.find((user) => user.id === 3));
+    const profileBefore = structuredClone(FIXTURES.teachers.find((teacher) => teacher.userId === 3 && teacher.schoolId === 20));
+
+    const response = await request(app)
+      .put('/api/admin/users/3')
+      .set('x-simulated-role', 'school_admin')
+      .set('x-simulated-uid', 'school-uid')
+      .send({
+        email: 'changed@example.test',
+        name: 'Unauthorized',
+        profileScope: { role: 'teacher', schoolId: 20 },
+        specialization: 'Unauthorized',
+      });
+
+    expect(response.status).toBe(403);
+    expect(FIXTURES.users.find((user) => user.id === 3)).toEqual(userBefore);
+    expect(FIXTURES.teachers.find((teacher) => teacher.userId === 3 && teacher.schoolId === 20)).toEqual(profileBefore);
+  });
+
+  it('preserves a teacher specialization omitted from a profile update', async () => {
     const response = await request(app)
       .put('/api/admin/users/3')
       .set('x-simulated-role', 'school_admin')
@@ -3097,6 +3493,55 @@ describe('E2E security: auth & privilege checks', () => {
       .send({ name: 'Teacher Updated', role: 'teacher', schoolId: 10 });
 
     expect(response.status).toBe(200);
+    expect(FIXTURES.teachers.find((teacher) => teacher.userId === 3 && teacher.schoolId === 10)?.specialization)
+      .toBe('Math');
+    expect(response.body.specialization).toBe('Math');
+    expect(FIXTURES.auditEvents[FIXTURES.auditEvents.length - 1]?.description)
+      .not.toContain('specialization:');
+  });
+
+  it('audits and returns an explicit teacher specialization clear', async () => {
+    const response = await request(app)
+      .put('/api/admin/users/3')
+      .set('x-simulated-role', 'school_admin')
+      .set('x-simulated-uid', 'school-uid')
+      .send({ name: 'Teacher', role: 'teacher', schoolId: 10, specialization: '' });
+
+    expect(response.status).toBe(200);
+    expect(FIXTURES.teachers.find((teacher) => teacher.userId === 3 && teacher.schoolId === 10)?.specialization)
+      .toBeNull();
+    expect(response.body.specialization).toBeNull();
+    expect(FIXTURES.auditEvents[FIXTURES.auditEvents.length - 1]?.description)
+      .toContain('specialization: "Math" → NULL');
+  });
+
+  it('rejects an invalid teacher specialization without changing the profile', async () => {
+    const response = await request(app)
+      .put('/api/admin/users/3')
+      .set('x-simulated-role', 'school_admin')
+      .set('x-simulated-uid', 'school-uid')
+      .send({ name: 'Teacher', role: 'teacher', schoolId: 10, specialization: 42 });
+
+    expect(response.status).toBe(400);
+    expect(FIXTURES.teachers.find((teacher) => teacher.userId === 3 && teacher.schoolId === 10)?.specialization)
+      .toBe('Math');
+  });
+
+  it('keeps an already-null teacher specialization null when omitted', async () => {
+    const teacher = FIXTURES.teachers.find((row) => row.userId === 3 && row.schoolId === 10)!;
+    teacher.specialization = null;
+
+    const response = await request(app)
+      .put('/api/admin/users/3')
+      .set('x-simulated-role', 'school_admin')
+      .set('x-simulated-uid', 'school-uid')
+      .send({ name: 'Teacher', role: 'teacher', schoolId: 10 });
+
+    expect(response.status).toBe(200);
+    expect(teacher.specialization).toBeNull();
+    expect(response.body.specialization).toBeNull();
+    expect(FIXTURES.auditEvents[FIXTURES.auditEvents.length - 1]?.description)
+      .not.toContain('specialization:');
   });
 
   it.each([true, null])('preserves a primary membership with isActive=%s during an admin update', async (isActive) => {
@@ -3217,6 +3662,22 @@ describe('E2E security: auth & privilege checks', () => {
     ]));
   });
 
+  it('does not report success when function activation returns no membership', async () => {
+    mockDb.db.__returnEmptyNextUserSchoolInsert = true;
+
+    const response = await request(app)
+      .post('/api/admin/users/6/functions')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({ schoolId: 10, role: 'teacher' });
+
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe('Function not found');
+    expect(FIXTURES.userSchools.some((membership) => (
+      membership.userId === 6 && membership.schoolId === 10 && membership.role === 'teacher'
+    ))).toBe(false);
+  });
+
   it.each([
     { userId: 6, role: 'parent', schoolId: 20 },
     { userId: 3, role: 'teacher', schoolId: 20 },
@@ -3298,9 +3759,9 @@ describe('E2E security: auth & privilege checks', () => {
   });
 
   it('reactivates only the exact inactive membership through the multi-function endpoint', async () => {
-    setFixtureMembership(6, 10, 'parent', true);
-    setFixtureMembership(6, 10, 'teacher', false);
-    setFixtureMembership(6, 20, 'teacher', false);
+    setFixtureMembership(6, 10, 'parent', true, 920);
+    setFixtureMembership(6, 10, 'teacher', false, 921);
+    setFixtureMembership(6, 20, 'teacher', false, 922);
     const userBefore = structuredClone(FIXTURES.users.find((user) => user.id === 6));
 
     const response = await request(app)
@@ -3309,12 +3770,12 @@ describe('E2E security: auth & privilege checks', () => {
       .set('x-simulated-uid', 'super-uid')
       .send({ schoolId: 10, role: 'teacher' });
 
-    expect(response.status).toBe(200);
-    expect(response.body.alreadyAssigned).toBe(true);
+    expect(response.status).toBe(201);
+    expect(response.body.alreadyAssigned).toBe(false);
     expect(FIXTURES.userSchools.filter((membership) => membership.userId === 6 && membership.schoolId === 10))
       .toEqual(expect.arrayContaining([
-        { userId: 6, schoolId: 10, role: 'parent', isActive: true },
-        { userId: 6, schoolId: 10, role: 'teacher', isActive: true },
+        { id: 920, userId: 6, schoolId: 10, role: 'parent', isActive: true },
+        { id: 921, userId: 6, schoolId: 10, role: 'teacher', isActive: true },
       ]));
     expect(FIXTURES.userSchools.find((membership) => (
       membership.userId === 6 && membership.schoolId === 20 && membership.role === 'teacher'
@@ -3326,7 +3787,7 @@ describe('E2E security: auth & privilege checks', () => {
   });
 
   it.each([true, null])('preserves a multi-function membership with isActive=%s', async (isActive) => {
-    setFixtureMembership(6, 10, 'teacher', isActive);
+    setFixtureMembership(6, 10, 'teacher', isActive, 923);
 
     const response = await request(app)
       .post('/api/admin/users/6/functions')
@@ -3337,7 +3798,7 @@ describe('E2E security: auth & privilege checks', () => {
     expect(response.status).toBe(200);
     expect(FIXTURES.userSchools.filter((membership) => (
       membership.userId === 6 && membership.schoolId === 10 && membership.role === 'teacher'
-    ))).toEqual([{ userId: 6, schoolId: 10, role: 'teacher', isActive }]);
+    ))).toEqual([{ id: 923, userId: 6, schoolId: 10, role: 'teacher', isActive }]);
   });
 
   it('blocks school_admin self-grants and global-role grants through the multi-function endpoint', async () => {
@@ -3381,16 +3842,87 @@ describe('E2E security: auth & privilege checks', () => {
     }));
   });
 
-  it('rejects an additional school_admin function without a role-scoped academic year', async () => {
+  it('adds an additional school_admin function without changing the existing account year', async () => {
+    const parent = FIXTURES.users.find((user) => user.id === 6) as any;
+    parent.academicYearId = 1;
+
     const response = await request(app)
       .put('/api/admin/users/6')
       .set('x-simulated-role', 'super_admin')
       .set('x-simulated-uid', 'super-uid')
       .send({ name: 'Parent', role: 'parent', additionalRole: 'school_admin', schoolId: 10 });
 
-    expect(response.status).toBe(409);
+    expect(response.status).toBe(200);
     expect(FIXTURES.users.find((user) => user.id === 6)?.role).toBe('parent');
+    expect((FIXTURES.users.find((user) => user.id === 6) as any)?.academicYearId).toBe(1);
+    expect(FIXTURES.userSchools).toContainEqual(expect.objectContaining({
+      userId: 6,
+      schoolId: 10,
+      role: 'school_admin',
+      isActive: true,
+    }));
+  });
+
+  it('accepts and stores an explicitly supplied school_admin account year within the school scope', async () => {
+    const response = await request(app)
+      .put('/api/admin/users/6')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({
+        name: 'Parent',
+        role: 'parent',
+        additionalRole: 'school_admin',
+        schoolId: 10,
+        academicYearId: 1,
+      });
+
+    expect(response.status).toBe(200);
+    expect((FIXTURES.users.find((user) => user.id === 6) as any)?.academicYearId).toBe(1);
+    expect(FIXTURES.userSchools).toContainEqual(expect.objectContaining({
+      userId: 6,
+      schoolId: 10,
+      role: 'school_admin',
+      isActive: true,
+    }));
+  });
+
+  it('rejects a school_admin account year belonging to another school', async () => {
+    FIXTURES.academicYears.push({ id: 2, schoolId: 20, name: '2026-2027', isActive: true });
+
+    const response = await request(app)
+      .put('/api/admin/users/6')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({
+        name: 'Parent',
+        role: 'parent',
+        additionalRole: 'school_admin',
+        schoolId: 10,
+        academicYearId: 2,
+      });
+
+    expect(response.status).toBe(400);
+    expect((FIXTURES.users.find((user) => user.id === 6) as any)?.academicYearId).toBeUndefined();
     expect(FIXTURES.userSchools.some((membership) => membership.userId === 6 && membership.role === 'school_admin')).toBe(false);
+  });
+
+  it('assigns a school_admin function through the functions endpoint without an academic year', async () => {
+    const parent = FIXTURES.users.find((user) => user.id === 6) as any;
+
+    const response = await request(app)
+      .post('/api/admin/users/6/functions')
+      .set('Authorization', 'Bearer token-super')
+      .send({ schoolId: 10, role: 'school_admin' });
+
+    expect(response.status).toBe(201);
+    expect(parent.role).toBe('parent');
+    expect((FIXTURES.users.find((user) => user.id === 6) as any)?.academicYearId).toBeUndefined();
+    expect(FIXTURES.userSchools).toContainEqual(expect.objectContaining({
+      userId: 6,
+      schoolId: 10,
+      role: 'school_admin',
+      isActive: true,
+    }));
   });
 
   it('normalizes a legacy whitespace-only parent email to null when email is omitted', async () => {
@@ -3939,19 +4471,19 @@ describe('E2E security: auth & privilege checks', () => {
     );
     FIXTURES.classes.find((klass: any) => klass.id === 3)!.schoolId = 10;
     FIXTURES.absences = [
-      { id: 101, studentId: 11, classId: 1, date: '2026-09-20', period: '1', isJustified: false },
-      { id: 102, studentId: 12, classId: 2, date: '2026-09-21', period: '1', isJustified: false },
-      { id: 103, studentId: 13, classId: 3, date: '2026-09-22', period: '1', isJustified: false },
+      { id: 101, studentId: 11, classId: 1, schoolId: 10, date: '2026-09-20', period: '1', isJustified: false },
+      { id: 102, studentId: 12, classId: 2, schoolId: 10, date: '2026-09-21', period: '1', isJustified: false },
+      { id: 103, studentId: 13, classId: 3, schoolId: 10, date: '2026-09-22', period: '1', isJustified: false },
     ];
     FIXTURES.lateArrivals = [
-      { id: 201, studentId: 11, classId: 1, date: '2026-09-20', period: 'morning', expectedStartTime: '08:00', arrivalTime: '08:10', lateMinutes: 10 },
-      { id: 202, studentId: 12, classId: 2, date: '2026-09-21', period: 'morning', expectedStartTime: '08:00', arrivalTime: '08:10', lateMinutes: 10 },
-      { id: 203, studentId: 13, classId: 3, date: '2026-09-22', period: 'morning', expectedStartTime: '08:00', arrivalTime: '08:10', lateMinutes: 10 },
+      { id: 201, studentId: 11, classId: 1, schoolId: 10, date: '2026-09-20', period: 'morning', expectedStartTime: '08:00', arrivalTime: '08:10', lateMinutes: 10 },
+      { id: 202, studentId: 12, classId: 2, schoolId: 10, date: '2026-09-21', period: 'morning', expectedStartTime: '08:00', arrivalTime: '08:10', lateMinutes: 10 },
+      { id: 203, studentId: 13, classId: 3, schoolId: 10, date: '2026-09-22', period: 'morning', expectedStartTime: '08:00', arrivalTime: '08:10', lateMinutes: 10 },
     ];
     FIXTURES.absenceDeclarations = [
-      { id: 301, studentId: 11, parentId: 1, date: '2026-09-20', status: 'RECEIVED' },
-      { id: 302, studentId: 12, parentId: 1, date: '2026-09-21', status: 'RECEIVED' },
-      { id: 303, studentId: 13, parentId: 4, date: '2026-09-22', status: 'RECEIVED' },
+      { id: 301, studentId: 11, parentId: 1, schoolId: 10, date: '2026-09-20', status: 'RECEIVED' },
+      { id: 302, studentId: 12, parentId: 1, schoolId: 10, date: '2026-09-21', status: 'RECEIVED' },
+      { id: 303, studentId: 13, parentId: 4, schoolId: 10, date: '2026-09-22', status: 'RECEIVED' },
     ];
     FIXTURES.evaluations = [
       { id: 51, classId: 1, schoolId: 10, teacherId: 77, title: 'Evaluation A', subject: 'Math', maxScore: 20, date: '2026-09-20' },
@@ -4047,6 +4579,58 @@ describe('E2E security: auth & privilege checks', () => {
       .send({ parentId: 4, studentId: 13, date: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10), startTime: '08:00', endTime: '10:00', reason: 'IDOR test' })
       .expect(403);
     await parentAGet('/api/notifications/501/attachments/801').expect(403);
+  });
+
+  it('limits parent absences to the active school and retains tagged history after a student transfer', async () => {
+    FIXTURES.userSchools.push({ userId: 6, schoolId: 20, role: 'parent', isActive: null });
+    FIXTURES.schoolClasses.push({ id: 502, classId: 4, schoolId: 20, status: 'approved' });
+    FIXTURES.parents.splice(0, FIXTURES.parents.length,
+      { id: 1, userId: 6, studentId: 11, schoolId: 10 },
+      { id: 4, userId: 6, studentId: 17, schoolId: 20 },
+    );
+    FIXTURES.students.splice(0, FIXTURES.students.length,
+      { id: 11, schoolId: 10, classId: 1, firstName: 'Awa', lastName: 'One', isActive: true, parentId: 1 },
+      { id: 16, schoolId: 20, classId: 4, firstName: 'Awa', lastName: 'Transferred', isActive: true, parentId: 1 },
+      { id: 17, schoolId: 20, classId: 4, firstName: 'Awa', lastName: 'Two', isActive: true, parentId: 4 },
+    );
+    FIXTURES.absences = [
+      { id: 901, studentId: 11, classId: 1, schoolId: 10, date: '2026-09-20', period: '1' },
+      { id: 902, studentId: 16, classId: 4, schoolId: 10, date: '2025-09-20', period: '1' },
+      { id: 903, studentId: 17, classId: 4, schoolId: 20, date: '2026-09-20', period: '1' },
+    ];
+
+    const getAbsences = (schoolId?: number) => {
+      const requestBuilder = request(app)
+        .get('/api/absences')
+        .set('x-simulated-role', 'parent')
+        .set('x-simulated-uid', 'sim-parent')
+        .set('x-simulated-email', 'parent@x.test');
+      return schoolId == null
+        ? requestBuilder
+        : requestBuilder.set('x-simulated-school-id', String(schoolId));
+    };
+
+    const schoolA = await getAbsences(10);
+    expect(schoolA.status).toBe(200);
+    expect(schoolA.body.map((absence: any) => absence.studentId).sort()).toEqual([11, 16]);
+    expect(schoolA.body.map((absence: any) => absence.schoolId)).toEqual([10, 10]);
+
+    const clientSchoolOverride = await getAbsences(10).query({ schoolId: 20 });
+    expect(clientSchoolOverride.body.map((absence: any) => absence.studentId).sort()).toEqual([11, 16]);
+
+    const schoolB = await getAbsences(20);
+    expect(schoolB.status).toBe(200);
+    expect(schoolB.body.map((absence: any) => absence.studentId)).toEqual([17]);
+    expect(schoolB.body[0]?.schoolId).toBe(20);
+
+    FIXTURES.users.find((user) => user.id === 6)!.schoolId = null;
+    const noActiveSchool = await getAbsences();
+    expect(noActiveSchool.status).toBe(200);
+    expect(noActiveSchool.body).toEqual([]);
+
+    const unauthorizedSchool = await getAbsences(30);
+    expect(unauthorizedSchool.status).toBe(200);
+    expect(unauthorizedSchool.body).toEqual([]);
   });
 
   it('scopes school_admin justification downloads to the verified school and preserves super_admin access', async () => {
@@ -4672,6 +5256,59 @@ describe('E2E security: auth & privilege checks', () => {
     expect(teacher.status).toBe(400);
     expect(admin.status).toBe(400);
     expect(FIXTURES.users).toHaveLength(initialUserCount);
+  });
+
+  it('creates a school_admin without an academic year while attaching the school function', async () => {
+    const response = await request(app)
+      .post('/api/admin/users')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({
+        email: 'admin-without-year@x.test',
+        name: 'Admin Without Year',
+        role: 'school_admin',
+        schoolId: 10,
+        phone: '+22890123456',
+      });
+
+    expect(response.status).toBe(201);
+    const createdUser = FIXTURES.users.find((user) => user.id === response.body.id);
+    expect(createdUser?.role).toBe('school_admin');
+    expect((createdUser as any)?.academicYearId).toBeUndefined();
+    expect(FIXTURES.userSchools).toContainEqual(expect.objectContaining({
+      userId: response.body.id,
+      schoolId: 10,
+      role: 'school_admin',
+      isActive: true,
+    }));
+  });
+
+  it('preserves a school_admin academic year when an account update omits it', async () => {
+    const schoolAdmin = FIXTURES.users.find((user) => user.id === 2) as any;
+    schoolAdmin.academicYearId = 1;
+
+    const response = await request(app)
+      .put('/api/admin/users/2')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({ name: 'SchoolAdmin Updated', role: 'school_admin', schoolId: 10 });
+
+    expect(response.status).toBe(200);
+    expect((FIXTURES.users.find((user) => user.id === 2) as any)?.academicYearId).toBe(1);
+  });
+
+  it('validates an explicitly supplied school_admin year against the existing school when schoolId is omitted', async () => {
+    const schoolAdmin = FIXTURES.users.find((user) => user.id === 2) as any;
+    schoolAdmin.academicYearId = undefined;
+
+    const response = await request(app)
+      .put('/api/admin/users/2')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({ name: 'SchoolAdmin Updated', role: 'school_admin', academicYearId: 1 });
+
+    expect(response.status).toBe(200);
+    expect((FIXTURES.users.find((user) => user.id === 2) as any)?.academicYearId).toBe(1);
   });
 
   it('enforces canonical phone uniqueness across parents, administrators, and teachers', async () => {
@@ -5315,7 +5952,7 @@ describe('E2E security: auth & privilege checks', () => {
     const adminSessionRequest = await request(app)
       .get('/api/audit/events')
       .set('Authorization', 'Bearer token-super');
-    expect(adminSessionRequest.status).toBe(200);
+    expect(adminSessionRequest.status, JSON.stringify(adminSessionRequest.body)).toBe(200);
 
     const oldPasswordLogin = await request(app)
       .post('/api/auth/local-login')
@@ -6330,7 +6967,7 @@ describe('E2E security: auth & privilege checks', () => {
 
     expect(unauthenticated.status).toBe(401);
     expect(unauthorizedParent.status).toBe(403);
-    expect(sameSchoolAdmin.status).toBe(200);
+    expect(sameSchoolAdmin.status).toBe(403);
     expect(otherSchoolAdmin.status).toBe(403);
     expect(superAdmin.status).toBe(200);
   });
@@ -6565,7 +7202,8 @@ describe('E2E security: auth & privilege checks', () => {
       .set('x-simulated-uid', 'super-uid')
       .send({ schoolId: 10, role: 'parent' });
 
-    expect(reactivation.status).toBe(200);
+    expect(reactivation.status).toBe(201);
+    expect(reactivation.body.alreadyAssigned).toBe(false);
     expect(FIXTURES.userSchools.find((membership: any) => membership.id === 901)?.isActive).toBe(true);
     expect(FIXTURES.accessSessions.find((session) => session.id === 'parent-session')?.status).toBe('revoked');
     expect(FIXTURES.parents.filter((parent: any) => parent.userId === 6)).toEqual(parentProfilesBefore);
@@ -6790,6 +7428,41 @@ describe('E2E security: auth & privilege checks', () => {
     expect(FIXTURES.userSchools.filter((membership) => membership.userId === 2)).toEqual(schoolAdminMembershipsBefore);
   });
 
+  it('updates a School Admin profile without a role field, preserves an omitted year, and validates a supplied year', async () => {
+    const schoolAdmin = FIXTURES.users.find((user) => user.id === 2)! as any;
+    schoolAdmin.academicYearId = 1;
+    FIXTURES.academicYears.push({ id: 2, schoolId: 10, name: '2026-2027', isActive: false });
+
+    const identityUpdate = await request(app)
+      .put('/api/admin/users/2')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({
+        email: schoolAdmin.email,
+        name: 'School Admin Updated',
+        profileScope: { role: 'school_admin', schoolId: 10 },
+      });
+
+    expect(identityUpdate.status, JSON.stringify(identityUpdate.body)).toBe(200);
+    expect(FIXTURES.users.find((user) => user.id === 2))
+      .toMatchObject({ role: 'school_admin', name: 'School Admin Updated', academicYearId: 1 });
+
+    const yearUpdate = await request(app)
+      .put('/api/admin/users/2')
+      .set('x-simulated-role', 'super_admin')
+      .set('x-simulated-uid', 'super-uid')
+      .send({
+        email: schoolAdmin.email,
+        name: 'School Admin Updated',
+        profileScope: { role: 'school_admin', schoolId: 10 },
+        academicYearId: 2,
+      });
+
+    expect(yearUpdate.status, JSON.stringify(yearUpdate.body)).toBe(200);
+    expect(FIXTURES.users.find((user) => user.id === 2))
+      .toMatchObject({ role: 'school_admin', academicYearId: 2 });
+  });
+
   it('lets only a super admin deactivate and reactivate a parent without changing the parent-child relationship or restoring old sessions', async () => {
     const parentUser = FIXTURES.users.find((user) => user.id === 6)!;
     const parentBefore = structuredClone(FIXTURES.parents.find((parent) => parent.userId === parentUser.id));
@@ -6843,7 +7516,7 @@ describe('E2E security: auth & privilege checks', () => {
     expect(deactivation.status).toBe(200);
     expect(mockDb.db.__mobileParentSessionRevocationQueries).toHaveLength(1);
     expect(mockDb.db.__mobileParentSessionRevocationQueries[0].sql)
-      .toMatch(/WHERE parent_id = \$1 AND is_active = true/i);
+      .toMatch(/WHERE parent_id = \$1/i);
     expect(mockDb.db.__mobileParentSessionRevocationQueries[0].params).toEqual([String(parentUser.id)]);
     expect(FIXTURES.users.find((user) => user.id === parentUser.id)?.isDeleted).toBe(true);
     expect(FIXTURES.users.find((user) => user.id === parentUser.id)).toMatchObject({
@@ -7288,6 +7961,14 @@ describe('E2E security: auth & privilege checks', () => {
       { id: 902, schoolId: 10, name: 'Science', subjectTypeId: 12, status: 'approved' } as any,
       { id: 903, schoolId: 10, name: 'Math', subjectTypeId: 12, status: 'approved' } as any,
     );
+    const beforeInvalidClassSelections = {
+      users: FIXTURES.users.length,
+      localAuths: FIXTURES.localAuths.length,
+      memberships: FIXTURES.userSchools.length,
+      teachers: FIXTURES.teachers.length,
+      classTeachers: FIXTURES.classTeachers.length,
+      teacherClassSubjects: FIXTURES.teacherClassSubjects.length,
+    };
     const isolatedSchoolResponse = await request(app)
       .post('/api/admin/users')
       .set('Authorization', 'Bearer token-school')
@@ -7306,6 +7987,41 @@ describe('E2E security: auth & privilege checks', () => {
       });
     expect(isolatedSchoolResponse.status).toBe(400);
     expect(FIXTURES.users.some((user) => user.uid === 'teacher-cross-school-assignment')).toBe(false);
+    expect({
+      users: FIXTURES.users.length,
+      localAuths: FIXTURES.localAuths.length,
+      memberships: FIXTURES.userSchools.length,
+      teachers: FIXTURES.teachers.length,
+      classTeachers: FIXTURES.classTeachers.length,
+      teacherClassSubjects: FIXTURES.teacherClassSubjects.length,
+    }).toEqual(beforeInvalidClassSelections);
+
+    const unapprovedGlobalClassResponse = await request(app)
+      .post('/api/admin/users')
+      .set('Authorization', 'Bearer token-super')
+      .send({
+        uid: 'teacher-unapproved-global-class',
+        email: 'teacher-unapproved-global-class@x.test',
+        lastName: 'Global',
+        firstNames: 'Unapproved',
+        name: 'Unapproved Global',
+        role: 'teacher',
+        schoolId: 10,
+        phone: '+22890000039',
+        subjectIds: [902],
+        classIds: [5],
+        teachingAssignments: [{ classId: 5, subjectId: 902 }],
+      });
+    expect(unapprovedGlobalClassResponse.status).toBe(400);
+    expect(FIXTURES.users.some((user) => user.uid === 'teacher-unapproved-global-class')).toBe(false);
+    expect({
+      users: FIXTURES.users.length,
+      localAuths: FIXTURES.localAuths.length,
+      memberships: FIXTURES.userSchools.length,
+      teachers: FIXTURES.teachers.length,
+      classTeachers: FIXTURES.classTeachers.length,
+      teacherClassSubjects: FIXTURES.teacherClassSubjects.length,
+    }).toEqual(beforeInvalidClassSelections);
 
     const cases = [
       {
@@ -7316,6 +8032,15 @@ describe('E2E security: auth & privilege checks', () => {
         subjectIds: [902],
         teachingAssignments: [{ classId: 1, subjectId: 902 }],
         expected: [{ classId: 1, subjectId: 902 }],
+      },
+      {
+        uid: 'teacher-matrix-global-approved',
+        email: 'teacher-matrix-global-approved@x.test',
+        phone: '+22890000040',
+        classIds: [4],
+        subjectIds: [902],
+        teachingAssignments: [{ classId: 4, subjectId: 902 }],
+        expected: [{ classId: 4, subjectId: 902 }],
       },
       {
         uid: 'teacher-matrix-common',
@@ -7513,8 +8238,8 @@ describe('E2E security: auth & privilege checks', () => {
       { id: 903, schoolId: 10, name: 'Math', subjectTypeId: 12, status: 'approved' } as any,
     );
     FIXTURES.teacherSubjects.push(
-      { teacherId: 77, schoolId: 10, subjectId: 902 },
-      { teacherId: 77, schoolId: 10, subjectId: 903 },
+      { id: 1101, teacherId: 77, schoolId: 10, subjectId: 902 },
+      { id: 1102, teacherId: 77, schoolId: 10, subjectId: 903 },
     );
     FIXTURES.teachers.push({ id: 177, userId: 3, schoolId: 20, phone: '+22890000038', specialization: 'Other school' } as any);
     FIXTURES.classTeachers.push({ classId: 3, teacherId: 177, schoolId: 20 });
@@ -7921,7 +8646,15 @@ describe('E2E security: auth & privilege checks', () => {
     expect(FIXTURES.teachers).toHaveLength(teachersBefore);
     expect(FIXTURES.classTeachers).toHaveLength(classTeachersBefore);
     expect(FIXTURES.teacherClassSubjects).toHaveLength(teacherClassSubjectsBefore);
-    expect(FIXTURES.auditEvents).toHaveLength(auditEventsBefore);
+    expect(FIXTURES.auditEvents).toHaveLength(auditEventsBefore + 1);
+    expect(FIXTURES.auditEvents.slice(auditEventsBefore)).toEqual([
+      expect.objectContaining({
+        action: 'create',
+        resourceType: 'user',
+        result: 'failure',
+        description: 'Account creation failed.',
+      }),
+    ]);
     expect(FIXTURES.users.some((user) => user.uid === 'teacher-assignment-failure')).toBe(false);
     expect(mockDb.db.__transactionRollbackCount).toBe(rollbacksBefore + 1);
   });

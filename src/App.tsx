@@ -857,6 +857,7 @@ export default function App() {
       const studentsEndpoint = withSchoolFilter('/api/students?includeFormer=true');
       const homeroomClassesEndpoint = currentRole === 'teacher' ? '/api/my-homeroom-classes' : null;
       const disabledUsersEndpoint = currentRole === 'super_admin'
+        || currentRole === 'school_admin'
         ? '/api/simulation/users?includeDeleted=true'
         : null;
       const endpointRoutes = [
@@ -1052,7 +1053,17 @@ export default function App() {
       if (Array.isArray(map['/api/simulation/users'])) setUsersList(map['/api/simulation/users']);
       const disabledAccountRows = disabledUsersEndpoint && Array.isArray(map[disabledUsersEndpoint])
         ? map[disabledUsersEndpoint].filter((user: User) => (
-          user.isDeleted === true && ['teacher', 'school_admin', 'school_accountant', 'parent'].includes(user.role)
+          user.isDeleted === true
+          && ['teacher', 'school_admin', 'school_accountant', 'parent', 'surveillant'].includes(user.role)
+          && (currentRole === 'super_admin'
+            || (currentSchoolId != null
+              && (user.functions?.some((membership) => (
+                membership.schoolId === currentSchoolId
+                && ['teacher', 'school_admin', 'school_accountant', 'parent', 'surveillant'].includes(membership.role)
+              )) ?? (
+                user.schoolId === currentSchoolId
+                || user.schoolIds?.includes(currentSchoolId) === true
+              ))))
         ))
         : [];
       if (disabledAccountRows.length > 0) {
@@ -1145,9 +1156,18 @@ export default function App() {
       ]);
       if (!isCurrentRequest()) return;
 
-      const failedResult = results.find((result) => !Array.isArray(result) || result?.__error);
+      const failedResult: unknown = results.find((result: unknown) => (
+        !Array.isArray(result)
+        || ('__error' in result && Boolean(result.__error))
+      ));
       if (failedResult) {
-        throw failedResult.error ?? new TypeError('Invalid school-scoped data response.');
+        const failureError = (
+          ((typeof failedResult === 'object' && failedResult !== null) || typeof failedResult === 'function')
+          && 'error' in failedResult
+        )
+          ? failedResult.error
+          : undefined;
+        throw failureError ?? new TypeError('Invalid school-scoped data response.');
       }
       if (!Array.isArray(lateArrivalJustifications)) {
         throw lateArrivalJustifications?.error ?? new TypeError('Invalid late-arrival justifications response.');
@@ -1793,7 +1813,7 @@ export default function App() {
     }
   };
 
-  const handleUpdateUser = async (id: number, data: { email: string; name?: string; lastName?: string; firstNames?: string; role: string; schoolId?: number; academicYearId?: number; phone?: string; specialization?: string | string[]; subjectIds?: number[]; gender?: string; address?: string; studentId?: number; classIds?: number[]; teachingAssignments?: Array<{ classId: number; subjectId: number }> }) => {
+  const handleUpdateUser = async (id: number, data: { email: string; name?: string; lastName?: string; firstNames?: string; role?: string; schoolId?: number; academicYearId?: number; profileScope?: { role: 'teacher' | 'parent' | 'school_admin'; schoolId: number }; phone?: string; specialization?: string | string[]; subjectIds?: number[]; gender?: string; address?: string; studentId?: number; classIds?: number[]; classSelectionScopeIds?: number[]; teachingAssignments?: Array<{ classId: number; subjectId: number }>; teachingAssignmentScope?: Array<{ classId: number; subjectId: number }> }) => {
     try {
       const payload = {
         ...data,

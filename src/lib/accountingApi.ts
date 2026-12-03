@@ -337,6 +337,31 @@ const addAudit = async (
   });
 };
 
+const createIndividualizedTuitionAuditDetails = ({
+  referenceAmount,
+  amount,
+  reason,
+  installments,
+}: {
+  referenceAmount: number | null;
+  amount: number | null;
+  reason: string | null;
+  installments: Array<{ label: string; dueDate: string; amount: number; orderIndex: number }>;
+}) => {
+  if (referenceAmount == null || amount == null || !reason?.trim()) {
+    throw new TypeError('Individualized tuition audit details are incomplete.');
+  }
+  const discountAmount = referenceAmount - amount;
+  const installmentScheduleSnapshot = JSON.stringify(installments);
+  return {
+    referenceAmount,
+    discountAmount,
+    reason,
+    installmentScheduleSnapshot,
+    description: `referenceAmount=${referenceAmount} XOF discountAmount=${discountAmount} XOF amount=${amount} XOF justification=${reason} installments=${installmentScheduleSnapshot}`,
+  };
+};
+
 const getOrCreateAccountingCategory = async (
   tx: Parameters<Parameters<typeof defaultDb.transaction>[0]>[0],
   schoolId: number,
@@ -1064,6 +1089,30 @@ const ensureTariffObligation = async (
     amount: item.amount,
     dueDate: item.dueDate,
   })));
+  const individualizedTuitionAudit = initialTerms.individualized
+    ? createIndividualizedTuitionAuditDetails({
+      referenceAmount: tariff.amount,
+      amount: initialTerms.amount,
+      reason: initialTuitionJustification,
+      installments: planned,
+    })
+    : null;
+  const auditAfterValues = individualizedTuitionAudit
+    ? createAuditSnapshot({
+      ...created,
+      referenceAmount: individualizedTuitionAudit.referenceAmount,
+      discountAmount: individualizedTuitionAudit.discountAmount,
+      individualizationReason: individualizedTuitionAudit.reason,
+      installmentScheduleSnapshot: individualizedTuitionAudit.installmentScheduleSnapshot,
+    }, [
+      'studentId', 'academicYearId', 'classId', 'categoryId', 'tariffId', 'feeDefinitionId',
+      'label', 'amount', 'currency', 'classNameSnapshot', 'enrollmentKind', 'status',
+      'referenceAmount', 'discountAmount', 'individualizationReason', 'installmentScheduleSnapshot',
+    ])
+    : createAuditSnapshot(created, [
+      'studentId', 'academicYearId', 'classId', 'categoryId', 'tariffId', 'feeDefinitionId',
+      'label', 'amount', 'currency', 'classNameSnapshot', 'enrollmentKind', 'status',
+    ]);
   await addAudit(
     executor,
     actor,
@@ -1071,12 +1120,10 @@ const ensureTariffObligation = async (
     'create',
     'financial_obligation',
     created.id,
-    'Charge created from configured tariff.',
+    `Charge created from configured tariff.${individualizedTuitionAudit ? ` ${individualizedTuitionAudit.description}` : ''}`,
     null,
-    createAuditSnapshot(created, [
-      'studentId', 'academicYearId', 'classId', 'categoryId', 'tariffId', 'feeDefinitionId',
-      'label', 'amount', 'currency', 'classNameSnapshot', 'enrollmentKind', 'status',
-    ]),
+    auditAfterValues,
+    individualizedTuitionAudit?.reason,
   );
   return created;
 };
@@ -1965,13 +2012,39 @@ export const registerAccountingRoutes = (app: express.Express, options: Register
             amount: installment.amount,
             dueDate: installment.dueDate,
           })));
-          await addAudit(tx, actor, schoolId, 'create', 'financial_obligation', created.id,
-            'Batch financial obligation created.',
-            null,
-            createAuditSnapshot(created, [
+          if (row.discountAmount > 0
+            && (row.referenceAmount == null || row.amount == null || row.individualizationReason == null)) {
+            throw Object.assign(new Error('Individualized tuition audit details are incomplete'), { statusCode: 409 });
+          }
+          const individualizedTuitionAudit = row.discountAmount > 0
+            ? createIndividualizedTuitionAuditDetails({
+              referenceAmount: row.referenceAmount,
+              amount: row.amount,
+              reason: row.individualizationReason,
+              installments: row.installments,
+            })
+            : null;
+          const auditAfterValues = individualizedTuitionAudit
+            ? createAuditSnapshot({
+              ...created,
+              referenceAmount: individualizedTuitionAudit.referenceAmount,
+              discountAmount: individualizedTuitionAudit.discountAmount,
+              individualizationReason: individualizedTuitionAudit.reason,
+              installmentScheduleSnapshot: individualizedTuitionAudit.installmentScheduleSnapshot,
+            }, [
               'studentId', 'academicYearId', 'classId', 'categoryId', 'tariffId', 'label',
               'amount', 'currency', 'classNameSnapshot', 'enrollmentKind',
-            ]));
+              'referenceAmount', 'discountAmount', 'individualizationReason', 'installmentScheduleSnapshot',
+            ])
+            : createAuditSnapshot(created, [
+              'studentId', 'academicYearId', 'classId', 'categoryId', 'tariffId', 'label',
+              'amount', 'currency', 'classNameSnapshot', 'enrollmentKind',
+            ]);
+          await addAudit(tx, actor, schoolId, 'create', 'financial_obligation', created.id,
+            `Batch financial obligation created.${individualizedTuitionAudit ? ` ${individualizedTuitionAudit.description}` : ''}`,
+            null,
+            auditAfterValues,
+            individualizedTuitionAudit?.reason);
         }
         return {
           stale: false as const,
@@ -3047,6 +3120,30 @@ export const registerAccountingRoutes = (app: express.Express, options: Register
           amount: item.amount,
           dueDate: item.dueDate,
         })));
+        const individualizedTuitionAudit = initialTerms.individualized
+          ? createIndividualizedTuitionAuditDetails({
+            referenceAmount,
+            amount: initialTerms.amount,
+            reason: initialTuitionInput.justification,
+            installments: planned,
+          })
+          : null;
+        const auditAfterValues = individualizedTuitionAudit
+          ? createAuditSnapshot({
+            ...created,
+            referenceAmount: individualizedTuitionAudit.referenceAmount,
+            discountAmount: individualizedTuitionAudit.discountAmount,
+            individualizationReason: individualizedTuitionAudit.reason,
+            installmentScheduleSnapshot: individualizedTuitionAudit.installmentScheduleSnapshot,
+          }, [
+            'studentId', 'academicYearId', 'classId', 'categoryId', 'tariffId', 'feeDefinitionId',
+            'label', 'amount', 'currency', 'classNameSnapshot', 'enrollmentKind', 'status',
+            'referenceAmount', 'discountAmount', 'individualizationReason', 'installmentScheduleSnapshot',
+          ])
+          : createAuditSnapshot(created, [
+            'studentId', 'academicYearId', 'classId', 'categoryId', 'tariffId', 'feeDefinitionId',
+            'label', 'amount', 'currency', 'classNameSnapshot', 'enrollmentKind', 'status',
+          ]);
         await addAudit(
           tx,
           actor,
@@ -3054,12 +3151,10 @@ export const registerAccountingRoutes = (app: express.Express, options: Register
           'create',
           'financial_obligation',
           created.id,
-          'Financial obligation created.',
+          `Financial obligation created.${individualizedTuitionAudit ? ` ${individualizedTuitionAudit.description}` : ''}`,
           null,
-          createAuditSnapshot(created, [
-            'studentId', 'academicYearId', 'classId', 'categoryId', 'tariffId', 'feeDefinitionId',
-            'label', 'amount', 'currency', 'classNameSnapshot', 'enrollmentKind', 'status',
-          ]),
+          auditAfterValues,
+          individualizedTuitionAudit?.reason,
         );
         return { obligation: created, created: true };
       });

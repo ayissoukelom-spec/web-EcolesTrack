@@ -51,6 +51,7 @@ export default function AdminModal(props: any) {
     availableSchoolAdmins,
     sortedClasses,
     defaultAcademicYearId,
+    defaultStudentAcademicYearId,
     handleSaveNewParent,
     handleSaveNewTeacher,
     userRole,
@@ -166,6 +167,9 @@ export default function AdminModal(props: any) {
 
   const studentClassesSource = schoolScopedStudentClasses ?? sortedClasses;
   const selectedStudentClass = studentClassesSource.find((c: any) => c.id === selectedStudentClassId);
+  const displayedStudentAcademicYearId = selectedStudentClass?.academicYearId
+    ?? (studentForm.academicYearId ? Number(studentForm.academicYearId) : defaultStudentAcademicYearId);
+  const displayedStudentAcademicYear = yearsList.find((year: any) => Number(year.id) === displayedStudentAcademicYearId);
   const filteredStudentClasses = studentClassesSource.filter((c: any) => !currentStudentSchoolId || isClassVisibleToSchool(c, currentStudentSchoolId));
   const studentTeachersSource = userRole === 'super_admin'
     ? schoolScopedStudentTeachers ?? []
@@ -1327,6 +1331,9 @@ export default function AdminModal(props: any) {
                         setStudentForm({
                           ...studentForm,
                           classId: selectedClassId,
+                          academicYearId: selectedClass
+                            ? String(selectedClass.academicYearId)
+                            : String(defaultStudentAcademicYearId ?? ''),
                           schoolId: selectedClass?.schoolId ? String(selectedClass.schoolId) : studentForm.schoolId,
                           teacherIds: nextTeacherIds,
                           parentId: keepParent ? studentForm.parentId : '',
@@ -1415,16 +1422,12 @@ export default function AdminModal(props: any) {
                     <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
                       <RequiredLabel label="Année scolaire" required />
                     </label>
-                    {yearsList.length === 1 ? (
-                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">{yearsList[0]?.name}</div>
-                    ) : (
-                      <select required value={studentForm.academicYearId} onChange={e => setStudentForm({...studentForm, academicYearId: e.target.value})} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 text-xs sm:text-sm rounded-xl">
-                        <option value="">-- Choisissez l'année scolaire --</option>
-                        {yearsList.map((y: any) => (
-                          <option key={y.id} value={y.id}>{y.name}</option>
-                        ))}
-                      </select>
-                    )}
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">
+                      {displayedStudentAcademicYear?.name
+                        ?? (displayedStudentAcademicYearId != null
+                          ? `Année ${displayedStudentAcademicYearId}`
+                          : 'Déterminée par la classe sélectionnée')}
+                    </div>
                   </div>
                   <div>
                     <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Statut de l'élève</label>

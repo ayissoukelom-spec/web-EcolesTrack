@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import * as schema from '../src/db/schema.ts';
-import { registerAccountingRoutes } from '../src/lib/accountingApi.ts';
+import { registerAccountingRoutes, type RegisterAccountingApiOptions } from '../src/lib/accountingApi.ts';
 
 const readMigration = (name: string) => readFileSync(path.resolve(process.cwd(), 'drizzle', name), 'utf8');
 
@@ -15,7 +15,7 @@ const requiredTestDb = 'ecoletrack_test';
 let schemaName = '';
 let pool: Pool;
 let app: express.Express;
-let testDatabase: NodePgDatabase<typeof schema>;
+let testDatabase: NonNullable<RegisterAccountingApiOptions['database']>;
 let legacyTariffPreservedByRangeMigration = false;
 
 const makePool = (options?: string) => new Pool({
