@@ -44,15 +44,17 @@ async function computeTeacherClassIds(actor: Actor): Promise<number[]> {
   return scope ? Array.from(scope.teachingClassIds) : [];
 }
 
-export async function getAuthorizedStudentIds(actor: Actor, opts?: { classIds?: number[] }): Promise<number[]> {
+type StudentAccessOptions = { classIds?: number[]; schoolId?: number };
+
+export async function getAuthorizedStudentIds(actor: Actor, opts?: StudentAccessOptions): Promise<number[]> {
   // super_admin: full access — return all student ids (optionally filtered by classIds)
   if (actor.role === 'super_admin') {
-    const rows = await getActiveStudentsForClassScope(opts?.classIds, undefined);
+    const rows = await getActiveStudentsForClassScope(opts?.classIds, opts?.schoolId);
     return rows.map((row) => row.id);
   }
 
   if (actor.role === 'school_admin' || actor.role === 'school_accountant') {
-    if (actor.schoolId == null) return [];
+    if (actor.schoolId == null || (opts?.schoolId != null && opts.schoolId !== actor.schoolId)) return [];
     const rows = await getActiveStudentsForClassScope(opts?.classIds, actor.schoolId);
     return rows.map((row) => row.id);
   }
@@ -68,13 +70,23 @@ export async function getAuthorizedStudentIds(actor: Actor, opts?: { classIds?: 
   if (!allowedClassIds || allowedClassIds.length === 0) return [];
 
   const actorSchoolId = actor.schoolId ?? null;
+  if (opts?.schoolId != null && opts.schoolId !== actorSchoolId) return [];
   const rows = await getActiveStudentsForClassScope(allowedClassIds, actorSchoolId);
   return rows.map((row) => row.id);
 }
 
-export async function getAuthorizedStudents(actor: Actor, opts?: { classIds?: number[] }) {
+export async function getAuthorizedStudents(actor: Actor, opts?: StudentAccessOptions) {
   const ids = await getAuthorizedStudentIds(actor, opts);
   if (ids.length === 0) return [];
+  const conditions = [inArray(students.id, ids)];
+  if (opts?.classIds && opts.classIds.length > 0) {
+    conditions.push(inArray(students.classId, opts.classIds));
+  }
+  if (actor.role === 'super_admin' && opts?.schoolId != null) {
+    conditions.push(eq(students.schoolId, opts.schoolId));
+  } else if (actor.schoolId != null) {
+    conditions.push(eq(students.schoolId, actor.schoolId));
+  }
   const rows = await db.select({
     id: students.id,
     firstName: students.firstName,
@@ -83,7 +95,7 @@ export async function getAuthorizedStudents(actor: Actor, opts?: { classIds?: nu
     classId: students.classId,
     parentId: students.parentId,
     enrolledAt: students.enrolledAt,
-  }).from(students).where(inArray(students.id, ids));
+  }).from(students).where(and(...conditions));
   return rows;
 }
 

@@ -1,7 +1,7 @@
 import readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { db } from '../src/db/index.ts';
-import { sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import {
   academicYears,
   bulletinLines,
@@ -15,6 +15,7 @@ import {
   parents,
   schoolClasses,
   schoolSubjects,
+  schools,
   students,
   subjects,
   teachers,
@@ -22,6 +23,8 @@ import {
   absences,
   schoolTerms,
 } from '../src/db/schema.ts';
+
+type ResetTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 interface Args {
   schoolId: number;
@@ -375,7 +378,7 @@ async function executeCount(countQuery: ReturnType<typeof sql>): Promise<number>
   return Number(result.rows[0]?.cnt ?? 0);
 }
 
-async function executeDelete(tx: typeof db, deleteQuery: ReturnType<typeof sql>): Promise<number> {
+async function executeDelete(tx: ResetTransaction, deleteQuery: ReturnType<typeof sql>): Promise<number> {
   const result = await tx.execute(deleteQuery);
   return typeof result.rowCount === 'number' ? result.rowCount : 0;
 }
@@ -419,26 +422,26 @@ function formatCount(value: number): string {
 }
 
 async function getSchool(schoolId: number): Promise<{ id: number; name: string } | null> {
-  const result = await db.execute(sql`
-    select id, name
-    from schools
-    where id = ${schoolId}
-    limit 1
-  `);
-  return result.rows[0] ?? null;
+  const [school] = await db.select({
+    id: schools.id,
+    name: schools.name,
+  }).from(schools)
+    .where(eq(schools.id, schoolId))
+    .limit(1);
+  return school ?? null;
 }
 
-async function getOrCreateAcademicYear(tx: typeof db, schoolId: number): Promise<{ id: number; name: string; created: boolean }> {
-  const existing = await tx.execute(sql`
-    select id, name
-    from academic_years
-    where school_id = ${schoolId}
-    order by is_active desc nulls last, name desc
-    limit 1
-  `);
+async function getOrCreateAcademicYear(tx: ResetTransaction, schoolId: number): Promise<{ id: number; name: string; created: boolean }> {
+  const [existing] = await tx.select({
+    id: academicYears.id,
+    name: academicYears.name,
+  }).from(academicYears)
+    .where(eq(academicYears.schoolId, schoolId))
+    .orderBy(desc(academicYears.isActive), desc(academicYears.name))
+    .limit(1);
 
-  if (existing.rows.length > 0) {
-    return { ...existing.rows[0], created: false };
+  if (existing) {
+    return { ...existing, created: false };
   }
 
   const now = new Date();
@@ -458,7 +461,7 @@ async function getOrCreateAcademicYear(tx: typeof db, schoolId: number): Promise
   return { ...inserted[0], created: true };
 }
 
-async function ensureTerms(tx: typeof db, schoolId: number, academicYearId: number): Promise<number> {
+async function ensureTerms(tx: ResetTransaction, schoolId: number, academicYearId: number): Promise<number> {
   const existingTerms = await tx.execute(sql`
     select count(*)::int as cnt
     from school_terms
@@ -484,20 +487,22 @@ async function ensureTerms(tx: typeof db, schoolId: number, academicYearId: numb
   return inserted.length;
 }
 
-async function ensureGlobalSubjects(tx: typeof db): Promise<Array<{ id: number; name: string }>> {
+async function ensureGlobalSubjects(tx: ResetTransaction): Promise<Array<{ id: number; name: string }>> {
   const createdSubjects: Array<{ id: number; name: string }> = [];
 
   for (const subject of baseSubjectDefinitions) {
-    const existing = await tx.execute(sql`
-      select id, name
-      from subjects
-      where school_id is null
-        and lower(name) = lower(${subject.name})
-      limit 1
-    `);
+    const [existing] = await tx.select({
+      id: subjects.id,
+      name: subjects.name,
+    }).from(subjects)
+      .where(and(
+        isNull(subjects.schoolId),
+        sql`lower(${subjects.name}) = lower(${subject.name})`,
+      ))
+      .limit(1);
 
-    if (existing.rows.length > 0) {
-      createdSubjects.push(existing.rows[0]);
+    if (existing) {
+      createdSubjects.push(existing);
       continue;
     }
 
@@ -515,7 +520,7 @@ async function ensureGlobalSubjects(tx: typeof db): Promise<Array<{ id: number; 
   return createdSubjects;
 }
 
-async function ensureApprovedSchoolSubjects(tx: typeof db, schoolId: number, subjectIds: number[]): Promise<{ inserted: number; updated: number; activated: number }> {
+async function ensureApprovedSchoolSubjects(tx: ResetTransaction, schoolId: number, subjectIds: number[]): Promise<{ inserted: number; updated: number; activated: number }> {
   if (subjectIds.length === 0) {
     return { inserted: 0, updated: 0, activated: 0 };
   }
@@ -582,17 +587,19 @@ async function ensureApprovedSchoolSubjects(tx: typeof db, schoolId: number, sub
   return { inserted: insertedCount, updated: updatedCount, activated: activatedCount };
 }
 
-async function ensureBaseClasses(tx: typeof db, schoolId: number, academicYearId: number): Promise<{ rows: Array<{ id: number; name: string }>; insertedCount: number }> {
-  const existing = await tx.execute(sql`
-    select id, name
-    from classes
-    where school_id = ${schoolId}
-      and academic_year_id = ${academicYearId}
-      and name in (${sql.join(baseClassNames.map((name) => sql`${name}`), sql`, `)})
-  `);
+async function ensureBaseClasses(tx: ResetTransaction, schoolId: number, academicYearId: number): Promise<{ rows: Array<{ id: number; name: string }>; insertedCount: number }> {
+  const existing = await tx.select({
+    id: classes.id,
+    name: classes.name,
+  }).from(classes)
+    .where(and(
+      eq(classes.schoolId, schoolId),
+      eq(classes.academicYearId, academicYearId),
+      inArray(classes.name, baseClassNames),
+    ));
 
-  const existingNames = new Set<string>(existing.rows.map((row: any) => row.name));
-  const createdClasses: Array<{ id: number; name: string }> = [...existing.rows];
+  const existingNames = new Set(existing.map((row) => row.name));
+  const createdClasses: Array<{ id: number; name: string }> = [...existing];
   let insertedCount = 0;
 
   for (const className of baseClassNames) {
@@ -614,7 +621,7 @@ async function ensureBaseClasses(tx: typeof db, schoolId: number, academicYearId
   return { rows: createdClasses, insertedCount };
 }
 
-async function ensureActiveSchoolClasses(tx: typeof db, schoolId: number, classIds: number[]): Promise<{ inserted: number; updated: number }> {
+async function ensureActiveSchoolClasses(tx: ResetTransaction, schoolId: number, classIds: number[]): Promise<{ inserted: number; updated: number }> {
   if (classIds.length === 0) {
     return { inserted: 0, updated: 0 };
   }
@@ -659,7 +666,7 @@ async function ensureActiveSchoolClasses(tx: typeof db, schoolId: number, classI
   return { inserted: insertedCount, updated: updatedCount };
 }
 
-async function validateFinalState(tx: typeof db, schoolId: number, academicYearId: number): Promise<void> {
+async function validateFinalState(tx: ResetTransaction, schoolId: number, academicYearId: number): Promise<void> {
   const subjectCountResult = await tx.execute(sql`
     select count(*)::int as cnt
     from subjects
@@ -795,15 +802,17 @@ async function run() {
 
   const existingGlobalSubjects: Array<{ id: number; name: string }> = [];
   for (const subject of baseSubjectDefinitions) {
-    const existing = await db.execute(sql`
-      select id, name
-      from subjects
-      where school_id is null
-        and lower(name) = lower(${subject.name})
-      limit 1
-    `);
-    if (existing.rows.length > 0) {
-      existingGlobalSubjects.push(existing.rows[0]);
+    const [existing] = await db.select({
+      id: subjects.id,
+      name: subjects.name,
+    }).from(subjects)
+      .where(and(
+        isNull(subjects.schoolId),
+        sql`lower(${subjects.name}) = lower(${subject.name})`,
+      ))
+      .limit(1);
+    if (existing) {
+      existingGlobalSubjects.push(existing);
     }
   }
 

@@ -105,6 +105,44 @@ describe('studentAccess.getAuthorizedStudentIds (unit)', () => {
     expect(ids).toEqual([1]);
   });
 
+  it('narrows a Super Admin student query by both class and explicitly selected school', async () => {
+    mockState.studentRows = [
+      { id: 1, schoolId: 4, classId: 80, isActive: true },
+      { id: 2, schoolId: 9, classId: 80, isActive: true },
+    ];
+    await studentAccess.getAuthorizedStudentIds(
+      { role: 'super_admin' },
+      { classIds: [80], schoolId: 4 },
+    );
+    const query = new PgDialect().sqlToQuery(mockState.lastStudentWhere);
+
+    expect(query.sql).toContain('"students"."class_id"');
+    expect(query.sql).toContain('"students"."school_id"');
+    expect(query.params).toContain(4);
+  });
+
+  it('does not let a School Admin request a different student school scope', async () => {
+    const ids = await studentAccess.getAuthorizedStudentIds(
+      { id: 10, role: 'school_admin', schoolId: 4 },
+      { classIds: [80], schoolId: 9 },
+    );
+
+    expect(ids).toEqual([]);
+    expect(mockState.lastStudentWhere).toBeNull();
+  });
+
+  it('reapplies class and school filters when loading authorized student records', async () => {
+    await studentAccess.getAuthorizedStudents(
+      { role: 'super_admin' },
+      { classIds: [80], schoolId: 4 },
+    );
+    const query = new PgDialect().sqlToQuery(mockState.lastStudentWhere);
+
+    expect(query.sql).toContain('"students"."class_id"');
+    expect(query.sql).toContain('"students"."school_id"');
+    expect(query.params).toContain(4);
+  });
+
   it('keeps approved global-class assignments visible in the teacher school', async () => {
     const actor = { id: 10, role: 'teacher', schoolId: 4 };
     mockState.classAssignments = [{ teacherId: 5, classId: 80, schoolId: 4, classSchoolId: null, isApprovedForSchool: true }];

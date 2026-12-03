@@ -130,12 +130,82 @@ describe('useGenerateBulletin', () => {
 
     let generated: Awaited<ReturnType<typeof generateBulletinClass>> | null = null;
     await act(async () => {
-      generated = await result.current.runClass(4, 8);
+      generated = await result.current.runClass(4, 8, 21);
     });
 
     expect(generated?.bulletins).toHaveLength(13);
-    expect(generateBulletinClass).toHaveBeenCalledTimes(1);
+    expect(generateBulletinClass).toHaveBeenCalledWith(
+      4,
+      8,
+      21,
+      expect.any(String),
+      undefined,
+    );
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('clears only the preflight UI marker and reuses the same key through uncertain retries', async () => {
+    const classMock = vi.mocked(generateBulletinClass);
+    classMock
+      .mockRejectedValueOnce(Object.assign(new Error('School scope is required.'), {
+        code: 'BULLETIN_SCHOOL_SCOPE_REQUIRED',
+        generationStage: 'preflight_rejected',
+      }))
+      .mockRejectedValueOnce(new Error('Network request failed'))
+      .mockResolvedValueOnce({
+        generationId: 19,
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+        bulletinIds: [101],
+        bulletins: [{ id: 101, studentId: 10 }],
+      });
+    const onPreflightRejection = vi.fn();
+    const { result } = renderHook(() => useGenerateBulletin());
+
+    await act(async () => {
+      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+    });
+    expect(onPreflightRejection).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+    });
+    expect(onPreflightRejection).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+    });
+
+    const keys = classMock.mock.calls.map((call) => call[3]);
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[1]).toBe(keys[2]);
+  });
+
+  it('reuses the persisted class key after an older unclassified validation failure', async () => {
+    const classMock = vi.mocked(generateBulletinClass);
+    classMock
+      .mockRejectedValueOnce(new Error('Selected term is not compatible with the class cycle'))
+      .mockResolvedValueOnce({
+        generationId: 20,
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+        bulletinIds: [101],
+        bulletins: [{ id: 101, studentId: 10 }],
+      });
+    const onPreflightRejection = vi.fn();
+    const { result } = renderHook(() => useGenerateBulletin());
+
+    await act(async () => {
+      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+    });
+    await act(async () => {
+      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+    });
+
+    expect(onPreflightRejection).not.toHaveBeenCalled();
+    expect(classMock.mock.calls[0]?.[3]).toBe(classMock.mock.calls[1]?.[3]);
   });
 
   it('resumes the same monthly generation ID after an incomplete request', async () => {
@@ -218,5 +288,47 @@ describe('useGenerateBulletin', () => {
     });
     expect(monthlyMock.mock.calls[2]?.[1].generationId).toBeUndefined();
     expect(monthlyMock.mock.calls[2]?.[1].interrogationBySubject).toEqual(changedRules);
+  });
+
+  it('clears a stale monthly class generation ID only when the server confirms it is missing', async () => {
+    const monthlyMock = vi.mocked(generateMonthlyBulletin);
+    monthlyMock
+      .mockRejectedValueOnce(Object.assign(new Error('incomplete'), { generationId: 73 }))
+      .mockRejectedValueOnce(Object.assign(new Error('not found'), {
+        code: 'MONTHLY_GENERATION_NOT_FOUND',
+      }))
+      .mockResolvedValueOnce({
+        generationId: 74,
+        generationType: 'monthly',
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+        bulletins: [{ id: 'monthly-uuid', studentId: 10 }],
+        failedBulletins: [],
+      });
+    const { result } = renderHook(() => useGenerateBulletin());
+    const input = {
+      schoolId: 21,
+      classId: 4,
+      termId: 8,
+      month: 6,
+      year: 2026,
+      selectedEvaluationIds: [1],
+    };
+
+    await act(async () => {
+      await result.current.runMonthly('class', 'scope-monthly-class', input);
+    });
+    await act(async () => {
+      await result.current.runMonthly('class', 'scope-monthly-class', input);
+    });
+    expect(result.current.hasPendingMonthlyGeneration('scope-monthly-class')).toBe(false);
+
+    await act(async () => {
+      await result.current.runMonthly('class', 'scope-monthly-class', input);
+    });
+    expect(monthlyMock.mock.calls[0]?.[1].generationId).toBeUndefined();
+    expect(monthlyMock.mock.calls[1]?.[1].generationId).toBe(73);
+    expect(monthlyMock.mock.calls[2]?.[1].generationId).toBeUndefined();
   });
 });

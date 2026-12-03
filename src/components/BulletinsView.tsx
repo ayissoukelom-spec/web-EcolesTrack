@@ -618,10 +618,15 @@ export default function BulletinsView({
   const [schoolScopedClassesError, setSchoolScopedClassesError] = useState<string | null>(null);
   const schoolClassesRequestRef = useRef(0);
   const [lookupIdInput, setLookupIdInput] = useState('');
+  const [termsFromApi, setTermsFromApi] = useState<Array<{ id: number; name: string; startDate?: string | null; endDate?: string | null }>>([]);
+  const [availableTermIds, setAvailableTermIds] = useState<number[]>([]);
   useEffect(() => {
     setGenerateClassId('');
     setGenerateStudentId('');
     setGenerateTermId('');
+    setGenerateMonthId('');
+    setAvailableTermIds([]);
+    setSchoolScopedClasses(null);
   }, [generateSchoolId]);
   const [parentKnownItems, setParentKnownItems] = useState<BulletinListItem[]>([]);
   const [lastGeneratedClassSummary, setLastGeneratedClassSummary] = useState<Array<{ id: number; studentName: string; className: string; termName: string }>>([]);
@@ -698,10 +703,8 @@ export default function BulletinsView({
     });
   }, [generateClassId, generateSchoolId, studentsList]);
 
-  const [termsFromApi, setTermsFromApi] = useState<Array<{ id: number; name: string; startDate?: string | null; endDate?: string | null }>>([]);
-  const [availableTermIds, setAvailableTermIds] = useState<number[]>([]);
-
   useEffect(() => {
+    setAvailableTermIds([]);
     const schoolId = Number(generateSchoolId);
     if (currentRole === 'school_admin' || !generateSchoolId || !Number.isInteger(schoolId) || schoolId <= 0) {
       schoolClassesRequestRef.current += 1;
@@ -811,6 +814,9 @@ export default function BulletinsView({
   }, [evaluationsList, generateClassId, generateTermId, termsFromApi]);
 
   const selectedGenerateClass = generateClasses.find((klass) => String(klass.id) === generateClassId);
+  const selectedGenerateSchoolId = Number(generateSchoolId);
+  const hasSelectedGenerateSchool = Number.isSafeInteger(selectedGenerateSchoolId)
+    && selectedGenerateSchoolId > 0;
   const monthlySchoolId = Number(generateSchoolId)
     || selectedGenerateClass?.schoolId
     || (currentRole === 'school_admin' ? activeSchoolId : null);
@@ -1754,6 +1760,12 @@ export default function BulletinsView({
   const handleGenerateClassSubmit = async () => {
     const classId = Number(generateClassId);
     const termId = Number(generateTermId);
+    const schoolId = Number(generateSchoolId);
+
+    if (!Number.isSafeInteger(schoolId) || schoolId <= 0) {
+      generateHook.setError('Selectionnez un établissement valide pour la generation collective.');
+      return;
+    }
 
     if (!Number.isInteger(classId) || classId <= 0) {
       generateHook.setError('Selectionnez une classe valide pour la generation en lot.');
@@ -1771,14 +1783,28 @@ export default function BulletinsView({
       return;
     }
 
-    const generationScopeKey = `${classId}:${termId}`;
+    const generationScopeKey = `${schoolId}:${classId}:${termId}`;
+    const hadPendingGeneration = pendingClassGenerationScopes[generationScopeKey] === true;
     if (automaticIssuanceMode === true) {
       setPendingClassGenerationScopes((current) => ({
         ...current,
         [generationScopeKey]: true,
       }));
     }
-    const generation = await generateHook.runClass(classId, termId, classicInterrogationRules);
+    const generation = await generateHook.runClass(
+      classId,
+      termId,
+      schoolId,
+      classicInterrogationRules,
+      () => {
+        if (hadPendingGeneration) return;
+        setPendingClassGenerationScopes((current) => {
+          const next = { ...current };
+          delete next[generationScopeKey];
+          return next;
+        });
+      },
+    );
 
     setFilters((prev) => ({
       ...prev,
@@ -1937,6 +1963,7 @@ export default function BulletinsView({
   const handleGenerateMonthlyClassSubmit = async () => {
     const classId = Number(generateClassId);
     const termId = Number(generateTermId);
+    const schoolId = selectedGenerateSchoolId;
     const [year, month] = generateMonthId.split('-').map(Number);
     const classStudentCount = generateStudents.filter((student) => student.classId === classId).length;
     if (monthlySelectionMessage) {
@@ -1944,6 +1971,7 @@ export default function BulletinsView({
       return;
     }
     if (!Number.isSafeInteger(classId) || classId <= 0
+      || typeof schoolId !== 'number' || !Number.isSafeInteger(schoolId) || schoolId <= 0
       || !Number.isSafeInteger(termId) || termId <= 0
       || !Number.isSafeInteger(year) || !Number.isSafeInteger(month)
       || classStudentCount === 0
@@ -1954,6 +1982,7 @@ export default function BulletinsView({
 
     const scope = monthlyGenerationScope('class');
     const result = await generateHook.runMonthly('class', scope, {
+      schoolId,
       classId,
       termId,
       month,
@@ -2242,6 +2271,7 @@ export default function BulletinsView({
         generateSuccess={generateHook.success}
         canGenerateClassBulk={
           Boolean(generateClassId)
+          && hasSelectedGenerateSchool
           && Boolean(generateTermId)
           && generateStudents.some((student) => String(student.classId) === generateClassId)
           && !automaticGenerationUnavailable
@@ -2249,12 +2279,13 @@ export default function BulletinsView({
         generateClassStudentsCount={generateStudents.filter((student) => String(student.classId) === generateClassId).length}
         isResumingClassGeneration={
           automaticIssuanceMode === true
-          && pendingClassGenerationScopes[`${Number(generateClassId)}:${Number(generateTermId)}`] === true
+          && pendingClassGenerationScopes[`${selectedGenerateSchoolId}:${Number(generateClassId)}:${Number(generateTermId)}`] === true
         }
         compositionValidationMessage={compositionValidationMessage}
         monthlySelectionMessage={monthlySelectionMessage}
         canGenerateMonthlyClass={
-          Boolean(generateClassId)
+          hasSelectedGenerateSchool
+          && Boolean(generateClassId)
           && Boolean(generateTermId)
           && generateStudents.some((student) => String(student.classId) === generateClassId)
         }
@@ -2283,10 +2314,15 @@ export default function BulletinsView({
           setGenerateClassId('');
           setGenerateStudentId('');
           setGenerateTermId('');
+          setGenerateMonthId('');
+          setAvailableTermIds([]);
         }}
         onGenerateClassChange={(value) => {
           setGenerateClassId(value);
           setGenerateStudentId('');
+          setGenerateTermId('');
+          setGenerateMonthId('');
+          setAvailableTermIds([]);
         }}
         onGenerateStudentChange={setGenerateStudentId}
         onGenerateTermChange={setGenerateTermId}

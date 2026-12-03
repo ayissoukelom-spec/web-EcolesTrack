@@ -16,6 +16,7 @@ import {
   monthlyBulletins,
   officialBulletins,
   schoolTerms,
+  schools,
   students,
 } from '../db/schema.ts';
 import { db } from '../db/index.ts';
@@ -67,6 +68,9 @@ interface MonthlyApiFixture {
   gradeRows?: Array<Record<string, unknown>>;
   evaluationRows?: Array<Record<string, any>>;
   schoolTermDates?: { startDate: string; endDate: string };
+  classRecord?: Record<string, any>;
+  availableSchoolIds?: number[];
+  authorizedStudents?: Array<Record<string, any>>;
 }
 
 const classStudents: BulletinStudentLike[] = [
@@ -140,8 +144,11 @@ const configureMockDatabase = () => {
     if (table === students) {
       return [{ id: 1, classId: 10, schoolId: 1 }];
     }
+    if (table === schools) {
+      return (fixture.availableSchoolIds ?? [1]).map((id) => ({ id }));
+    }
     if (table === classes) {
-      return [{ id: 10, academicYearId: 3, schoolId: 1 }];
+      return [fixture.classRecord ?? { id: 10, academicYearId: 3, schoolId: 1 }];
     }
     if (table === schoolTerms) {
       return [{
@@ -201,11 +208,13 @@ const configureMockDatabase = () => {
     }),
   }) as any);
 
-  vi.mocked(studentAccess.getAuthorizedStudents).mockResolvedValue(classStudents as any);
+  vi.mocked(studentAccess.getAuthorizedStudents).mockImplementation(async () => (
+    (fixture.authorizedStudents ?? classStudents) as any
+  ));
   vi.mocked(isApprovedClassForSchool).mockResolvedValue(true);
 };
 
-const createMonthlyApiServer = async (actor: { id: number; role: string; schoolId: number }) => {
+const createMonthlyApiServer = async (actor: { id: number; role: string; schoolId: number | null }) => {
   const app = express();
   app.use(express.json());
   registerMonthlyBulletinRoutes(app, {
@@ -637,6 +646,129 @@ describe('monthlyBulletinApi', () => {
     expect(monthlyEvaluations.map((evaluation) => evaluation.countInBulletin)).toEqual([false, false, true]);
   });
 
+  it('requires a selected school for Super Admin class generation without persisting the rejected attempt', async () => {
+    fixture.classRecord = { id: 10, academicYearId: 3, schoolId: null };
+    fixture.authorizedStudents = [
+      { id: 1, classId: 10, schoolId: 1, firstName: 'Alice', lastName: 'A' },
+      { id: 2, classId: 10, schoolId: 2, firstName: 'Binta', lastName: 'B' },
+    ];
+    const baseUrl = await createMonthlyApiServer({ id: 5, role: 'super_admin', schoolId: null });
+    const request = {
+      classId: 10,
+      termId: 7,
+      month: 6,
+      year: 2026,
+      selectedEvaluationIds: [1, 2, 3],
+    };
+
+    const rejectedResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+
+    expect(rejectedResponse.status).toBe(400);
+    expect(await rejectedResponse.json()).toMatchObject({
+      code: 'MONTHLY_BULLETIN_SCHOOL_SCOPE_REQUIRED',
+    });
+    expect(fixture.insertTables).toEqual([]);
+    expect(fixture.generation).toBeNull();
+
+    const validResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...request, schoolId: 1 }),
+    });
+
+    expect(validResponse.status).toBe(201);
+    expect(fixture.monthlyWrites.map((row) => row.schoolId)).toEqual([1]);
+    expect(fixture.monthlyWrites.map((row) => row.studentId)).toEqual([1]);
+  });
+
+  it('keeps monthly collective generation inside the School Admin server scope', async () => {
+    const baseUrl = await createMonthlyApiServer({ id: 5, role: 'school_admin', schoolId: 1 });
+    const response = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        schoolId: 2,
+        classId: 10,
+        termId: 7,
+        month: 6,
+        year: 2026,
+        selectedEvaluationIds: [1, 2, 3],
+      }),
+    });
+
+    expect(response.status).toBe(403);
+    expect(fixture.insertTables).toEqual([]);
+    expect(studentAccess.getAuthorizedStudents).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 2])(
+    'isolates monthly collective results for a shared global class with %i selected-school student(s)',
+    async (selectedStudentCount) => {
+      fixture.classRecord = { id: 10, academicYearId: 3, schoolId: null };
+      fixture.authorizedStudents = [
+        { id: 1, classId: 10, schoolId: 1, firstName: 'Alice', lastName: 'A' },
+        ...(selectedStudentCount === 2
+          ? [{ id: 2, classId: 10, schoolId: 1, firstName: 'Binta', lastName: 'B' }]
+          : []),
+        { id: 3, classId: 10, schoolId: 2, firstName: 'Outside', lastName: 'School' },
+      ];
+      fixture.gradeRows = [
+        ...defaultGradeRows,
+        { id: 7, evaluationId: 1, studentId: 3, score: '40' },
+        { id: 8, evaluationId: 2, studentId: 3, score: '20' },
+        { id: 9, evaluationId: 3, studentId: 3, score: '20' },
+      ];
+      const baseUrl = await createMonthlyApiServer({ id: 5, role: 'super_admin', schoolId: null });
+      const response = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          schoolId: 1,
+          classId: 10,
+          termId: 7,
+          month: 6,
+          year: 2026,
+          selectedEvaluationIds: [1, 2, 3],
+        }),
+      });
+
+      expect(response.status).toBe(201);
+      expect(vi.mocked(studentAccess.getAuthorizedStudents)).toHaveBeenCalledWith(
+        expect.objectContaining({ role: 'super_admin' }),
+        { classIds: [10], schoolId: 1 },
+      );
+      expect(fixture.generation?.monthlySelectionSnapshot.calculationParameters).toMatchObject({
+        schoolId: 1,
+        classId: 10,
+        classSize: selectedStudentCount,
+        studentIds: selectedStudentCount === 1 ? [1] : [1, 2],
+      });
+      expect(fixture.monthlyWrites.map((row) => row.schoolId)).toEqual(
+        Array(selectedStudentCount).fill(1),
+      );
+      expect(fixture.monthlyWrites.map((row) => row.studentId)).toEqual(
+        selectedStudentCount === 1 ? [1] : [1, 2],
+      );
+      expect(fixture.monthlyWrites.map((row) => row.rank).sort((left, right) => left - right)).toEqual(
+        Array.from({ length: selectedStudentCount }, (_, index) => index + 1),
+      );
+      const averages = fixture.monthlyWrites.map((row) => Number(row.average));
+      expect(Number(fixture.monthlyWrites[0]?.classHighestAverage))
+        .toBeCloseTo(Math.max(...averages), 4);
+      expect(Number(fixture.monthlyWrites[0]?.classLowestAverage))
+        .toBeCloseTo(Math.min(...averages), 4);
+      expect(Number(fixture.monthlyWrites[0]?.classAverage))
+        .toBeCloseTo(averages.reduce((sum, average) => sum + average, 0) / selectedStudentCount, 4);
+      expect(fixture.monthlyWrites.every((row) => (
+        row.evaluationSelectionSnapshot.every((evaluation: Record<string, unknown>) => evaluation.schoolId === 1)
+      ))).toBe(true);
+    },
+  );
+
   it('saves monthly best-N averages and per-student retained interrogation traces', async () => {
     fixture.evaluationRows = [
       { id: 11, schoolId: 1, classId: 10, termId: 7, subjectId: 4, subject: 'Math', title: 'A', type: 'interrogation', coefficient: 1, maxScore: 20, countInBulletin: false, date: '2026-06-10' },
@@ -720,6 +852,38 @@ describe('monthlyBulletinApi', () => {
     expect(fixture.monthlyWrites).toHaveLength(initialWriteCount);
     expect(fixture.insertTables).toHaveLength(initialInsertCount);
     expect((await resumeResponse.json()).completedCount).toBe(2);
+  });
+
+  it('confirms a stale monthly class generation ID is absent before starting a fresh generation', async () => {
+    const baseUrl = await createMonthlyApiServer({ id: 5, role: 'school_admin', schoolId: 1 });
+    const request = {
+      classId: 10,
+      termId: 7,
+      month: 6,
+      year: 2026,
+      selectedEvaluationIds: [1, 2, 3],
+    };
+
+    const missingResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...request, generationId: 999 }),
+    });
+
+    expect(missingResponse.status).toBe(404);
+    const missingBody = await missingResponse.json();
+    expect(missingBody).toMatchObject({ code: 'MONTHLY_GENERATION_NOT_FOUND' });
+    expect(missingBody).not.toHaveProperty('generationId');
+    expect(fixture.insertTables).toEqual([]);
+
+    const freshResponse = await fetch(`${baseUrl}/api/bulletins/generate-monthly-class`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+
+    expect(freshResponse.status).toBe(201);
+    expect(fixture.generation?.id).toBe(700);
   });
 
   it('rejects resuming a generation after its calculation inputs have changed', async () => {

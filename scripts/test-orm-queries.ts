@@ -24,10 +24,11 @@ async function testOrmQueries() {
     console.log(`    - createdAt: ${sample.createdAt}\n`);
 
     // Test 2: Try to update subjectTypeId to a valid value
-    // First, get a valid subject type from the first school
-    const firstSubjectType = await db.query.subjectTypes.findFirst({
-      where: (t) => eq(t.schoolId, sample.schoolId),
-    });
+    // Subject types are global catalog entries, not school-scoped records.
+    const [firstSubjectType] = await db
+      .select({ id: subjectTypes.id })
+      .from(subjectTypes)
+      .limit(1);
 
     if (firstSubjectType) {
       console.log('Test 2: Updating subjectTypeId with ORM...');

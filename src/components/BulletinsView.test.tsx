@@ -370,6 +370,73 @@ describe('BulletinsView', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Aucune évaluation n’a été retirée automatiquement');
   });
 
+  it('clears incompatible class, student, period, and month selections when the school changes', async () => {
+    vi.mocked(apiFetch).mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/bulletins/generation-mode') return { automaticIssuanceEnabled: false } as any;
+      if (endpoint === '/api/school-terms') {
+        return [
+          { id: 7, name: 'Trimestre A', startDate: '2026-01-01', endDate: '2026-12-31' },
+          { id: 8, name: 'Trimestre B', startDate: '2026-01-01', endDate: '2026-12-31' },
+        ] as any;
+      }
+      if (endpoint.startsWith('/api/school-terms?')) {
+        return endpoint.includes('schoolId=2') ? [{ id: 8 }] as any : [{ id: 7 }] as any;
+      }
+      if (endpoint === '/api/classes?schoolId=1') {
+        return [{ id: 10, schoolId: 1, academicYearId: 1, name: 'Classe A' }] as any;
+      }
+      if (endpoint === '/api/classes?schoolId=2') {
+        return [{ id: 20, schoolId: 2, academicYearId: 2, name: 'Classe B' }] as any;
+      }
+      if (endpoint.startsWith('/api/monthly-bulletins?')) {
+        return { page: 1, pageSize: 20, total: 0, items: [] } as any;
+      }
+      return [] as any;
+    });
+
+    render(
+      <BulletinsView
+        schoolsList={[{ id: 1, name: 'École A' }, { id: 2, name: 'École B' }]}
+        classesList={[
+          { id: 10, schoolId: 1, academicYearId: 1, name: 'Classe A' },
+          { id: 20, schoolId: 2, academicYearId: 2, name: 'Classe B' },
+        ]}
+        studentsList={[
+          { id: 30, schoolId: 1, classId: 10, className: 'Classe A', firstName: 'Alice', lastName: 'A' },
+          { id: 40, schoolId: 2, classId: 20, className: 'Classe B', firstName: 'Binta', lastName: 'B' },
+        ]}
+        evaluationsList={[
+          ...monthlyTestEvaluations,
+          ...monthlyTestEvaluations.map((evaluation) => ({
+            ...evaluation,
+            id: evaluation.id + 100,
+            classId: 20,
+            schoolId: 2,
+            termId: 8,
+          })),
+        ]}
+        gradesList={[]}
+      />,
+    );
+
+    fireEvent.change(screen.getAllByRole('combobox')[0], { target: { value: '1' } });
+    await waitFor(() => expect(screen.getAllByRole('combobox')[1]).toHaveTextContent('Classe A'));
+    fireEvent.change(screen.getAllByRole('combobox')[1], { target: { value: '10' } });
+    await waitFor(() => expect(screen.getAllByRole('combobox')[3]).toHaveValue('7'));
+    fireEvent.change(screen.getAllByRole('combobox')[2], { target: { value: '30' } });
+    fireEvent.change(screen.getByLabelText('Mois'), { target: { value: '2026-06-01' } });
+
+    fireEvent.change(screen.getAllByRole('combobox')[0], { target: { value: '2' } });
+    await waitFor(() => expect(screen.getAllByRole('combobox')[1]).toHaveTextContent('Classe B'));
+    expect(screen.getAllByRole('combobox')[1]).toHaveValue('');
+    expect(screen.getAllByRole('combobox')[2]).toHaveValue('');
+    expect(screen.getAllByRole('combobox')[3]).toHaveValue('');
+    expect(screen.getByLabelText('Mois')).toHaveValue('');
+
+    fireEvent.change(screen.getAllByRole('combobox')[1], { target: { value: '20' } });
+    await waitFor(() => expect(screen.getAllByRole('combobox')[3]).toHaveValue('8'));
+  });
+
   it('defaults to all and offers only best-N choices below each subject candidate count', async () => {
     renderClassicRuleConfiguration();
     await selectClassicContext();
@@ -452,13 +519,97 @@ describe('BulletinsView', () => {
     await waitFor(() => expect(mockRunClass).toHaveBeenCalledWith(
       10,
       7,
+      1,
       expect.objectContaining({
         'subject:12': { mode: 'best_n', count: 1 },
         'subject:22': { mode: 'all' },
       }),
+      expect.any(Function),
     ));
     fireEvent.click(screen.getByRole('button', { name: 'Réinitialiser toutes les matières' }));
     expect(screen.getByLabelText('Interrogations à retenir — Mathématiques')).toHaveValue('all');
+  });
+
+  it('keeps resume state for uncertain requests and clears it only on an explicit preflight rejection', async () => {
+    mockRunClass
+      .mockImplementationOnce(async (...args: any[]) => {
+        args[4]?.();
+        return null;
+      })
+      .mockResolvedValueOnce({
+        generationId: 9,
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+        bulletinIds: [701],
+        bulletins: [{ id: 701, studentId: 30 }],
+      })
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(async (...args: any[]) => {
+        args[4]?.();
+        return null;
+      })
+      .mockResolvedValueOnce({
+        generationId: 9,
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+        bulletinIds: [701],
+        bulletins: [{ id: 701, studentId: 30 }],
+      });
+    renderClassicRuleConfiguration([10], true);
+    await selectClassicContext();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Générer la classe (1)' }));
+    await waitFor(() => expect(screen.getByRole('button', {
+      name: 'Générer la classe (1)',
+    })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Générer la classe (1)' }));
+    await waitFor(() => expect(screen.getByRole('button', {
+      name: 'Générer la classe (1)',
+    })).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Générer la classe (1)' }));
+    const resumeButton = await screen.findByRole('button', {
+      name: 'Reprendre la génération incomplète',
+    });
+    fireEvent.click(resumeButton);
+    await waitFor(() => expect(screen.getByRole('button', {
+      name: 'Reprendre la génération incomplète',
+    })).toBeInTheDocument());
+    expect(mockRunClass.mock.calls[0]?.[4]).toEqual(expect.any(Function));
+    expect(mockRunClass.mock.calls[3]?.[4]).toEqual(expect.any(Function));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reprendre la génération incomplète' }));
+    await waitFor(() => expect(screen.getByRole('button', {
+      name: 'Générer la classe (1)',
+    })).toBeInTheDocument());
+    expect(mockRunClass).toHaveBeenCalledTimes(5);
+  });
+
+  it('allows a legacy resume marker to retry and clears it after the server completes generation', async () => {
+    mockRunClass
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        generationId: 9,
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+        bulletinIds: [701],
+        bulletins: [{ id: 701, studentId: 30 }],
+      });
+    renderClassicRuleConfiguration([10], true);
+    await selectClassicContext();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Générer la classe (1)' }));
+    fireEvent.click(await screen.findByRole('button', {
+      name: 'Reprendre la génération incomplète',
+    }));
+
+    await waitFor(() => expect(screen.getByRole('button', {
+      name: 'Générer la classe (1)',
+    })).toBeInTheDocument());
+    expect(mockRunClass).toHaveBeenCalledTimes(2);
   });
 
   it('counts only explicitly selected monthly interrogations and passes their rules to both monthly modes', async () => {
@@ -490,7 +641,11 @@ describe('BulletinsView', () => {
     await waitFor(() => expect(mockRunMonthly).toHaveBeenCalledWith(
       'class',
       expect.any(String),
-      expect.objectContaining({ interrogationBySubject: { 'subject:12': { mode: 'best_n', count: 1 } } }),
+      expect.objectContaining({
+        schoolId: 1,
+        classId: 10,
+        interrogationBySubject: { 'subject:12': { mode: 'best_n', count: 1 } },
+      }),
     ));
 
     fireEvent.click(screen.getByRole('button', { name: 'Générer le bulletin mensuel' }));
@@ -713,6 +868,7 @@ describe('BulletinsView', () => {
       'class',
       expect.stringContaining('class'),
       {
+        schoolId: 1,
         classId: 10,
         termId: 7,
         month: 6,

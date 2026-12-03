@@ -87,6 +87,13 @@ function getInterrogationRulesScopeSuffix(rules?: InterrogationBySubject): strin
   return bestRules.length > 0 ? `:rules:${bestRules.join(',')}` : '';
 }
 
+function isPreflightGenerationRejection(error: unknown): boolean {
+  return typeof error === 'object'
+    && error !== null
+    && 'generationStage' in error
+    && error.generationStage === 'preflight_rejected';
+}
+
 export function useGenerateBulletin() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -206,7 +213,9 @@ export function useGenerateBulletin() {
   const runClass = async (
     classId: number,
     termId: number,
+    schoolId: number,
     interrogationBySubject?: InterrogationBySubject,
+    onPreflightRejection?: () => void,
   ) => {
     setLoading(true);
     setError(null);
@@ -214,7 +223,7 @@ export function useGenerateBulletin() {
     const scope = `class:${classId}:${termId}${getInterrogationRulesScopeSuffix(interrogationBySubject)}`;
     const idempotencyKey = getPendingKey(pendingKeys.current, scope);
     try {
-      const result = await generateBulletinClass(classId, termId, idempotencyKey, interrogationBySubject);
+      const result = await generateBulletinClass(classId, termId, schoolId, idempotencyKey, interrogationBySubject);
       if (result.status === 'completed') {
         clearPendingKey(pendingKeys.current, scope);
         setSuccess(result.bulletins.some((bulletin) => bulletin.officialIssuance)
@@ -236,6 +245,7 @@ export function useGenerateBulletin() {
       }
       return result;
     } catch (err: any) {
+      if (isPreflightGenerationRejection(err)) onPreflightRejection?.();
       if (!canResumeGenerationAfterError(err)) clearPendingKey(pendingKeys.current, scope);
       setError(getGenerationErrorMessage(err, 'La génération de classe a échoué.'));
       return null;
@@ -281,6 +291,8 @@ export function useGenerateBulletin() {
         record?.code === 'MONTHLY_GENERATION_SOURCE_CHANGED'
         || record?.code === 'MONTHLY_GENERATION_RULES_CHANGED'
       ) {
+        clearPendingMonthlyGeneration(scopedGenerationKey);
+      } else if (record?.code === 'MONTHLY_GENERATION_NOT_FOUND' && record.generationId == null) {
         clearPendingMonthlyGeneration(scopedGenerationKey);
       }
       setError(getGenerationErrorMessage(err, 'La génération mensuelle a échoué.'));

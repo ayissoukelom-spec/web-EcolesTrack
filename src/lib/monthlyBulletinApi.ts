@@ -769,6 +769,30 @@ const prepareMonthlyGeneration = async (
   let selectedEvaluationIds: number[];
   let targetStudentId: number | null;
   let storedParameters: MonthlyGenerationParameters | null = null;
+  const requestedSchoolId = requestBody.schoolId == null
+    ? null
+    : parsePositiveInteger(requestBody.schoolId);
+
+  if (generationMode === 'class') {
+    if (requestBody.schoolId != null && requestedSchoolId == null) {
+      throw requestError('schoolId est invalide.');
+    }
+    if (actor.role === 'super_admin' && requestedSchoolId == null) {
+      throw requestError(
+        'Un établissement valide est obligatoire pour la génération mensuelle collective.',
+        400,
+        'MONTHLY_BULLETIN_SCHOOL_SCOPE_REQUIRED',
+      );
+    }
+    if (actor.role !== 'super_admin') {
+      if (!isPositiveId(actor.schoolId)) {
+        throw requestError('Aucun établissement autorisé n’est associé à ce compte.', 403, 'MONTHLY_BULLETIN_FORBIDDEN');
+      }
+      if (requestedSchoolId != null && requestedSchoolId !== actor.schoolId) {
+        throw requestError('Classe hors du périmètre de l’établissement.', 403, 'MONTHLY_BULLETIN_FORBIDDEN');
+      }
+    }
+  }
 
   if (existingGeneration) {
     if (existingGeneration.generationType !== 'monthly') {
@@ -807,6 +831,11 @@ const prepareMonthlyGeneration = async (
     if (
       (requestedClassId != null && requestedClassId !== classId)
       || (generationMode === 'individual' && requestedStudentId != null && requestedStudentId !== targetStudentId)
+      || (
+        generationMode === 'class'
+        && requestedSchoolId != null
+        && requestedSchoolId !== storedParameters.schoolId
+      )
     ) {
       throw requestError('La portée fournie ne correspond pas à la génération à reprendre.', 409, 'MONTHLY_GENERATION_SCOPE_MISMATCH');
     }
@@ -858,16 +887,28 @@ const prepareMonthlyGeneration = async (
     }
   }
 
-  let schoolId = storedParameters?.schoolId
-    ?? requestedStudent?.schoolId
-    ?? classRecord.schoolId
-    ?? actor.schoolId
-    ?? null;
+  let schoolId = generationMode === 'class'
+    ? storedParameters?.schoolId
+      ?? (actor.role === 'super_admin' ? requestedSchoolId : actor.schoolId)
+      ?? null
+    : storedParameters?.schoolId
+      ?? requestedStudent?.schoolId
+      ?? classRecord.schoolId
+      ?? actor.schoolId
+      ?? null;
   if (schoolId != null && actor.role !== 'super_admin' && schoolId !== actor.schoolId) {
     throw requestError('Classe hors du périmètre de l’établissement.', 403, 'MONTHLY_BULLETIN_FORBIDDEN');
   }
 
-  const authorizedRows = await studentAccess.getAuthorizedStudents(actor as any, { classIds: [classId] });
+  if (generationMode === 'class') {
+    const [school] = await db.select({ id: schools.id }).from(schools).where(eq(schools.id, schoolId!));
+    if (!school) throw requestError('Établissement introuvable.', 404, 'SCHOOL_NOT_FOUND');
+  }
+
+  const authorizedRows = await studentAccess.getAuthorizedStudents(
+    actor as any,
+    generationMode === 'class' ? { classIds: [classId], schoolId: schoolId! } : { classIds: [classId] },
+  );
   let classStudents = authorizedRows
     .filter((row: any) => row.classId === classId)
     .map((row: any) => ({
@@ -880,6 +921,13 @@ const prepareMonthlyGeneration = async (
     .filter((row: BulletinStudentLike) => isPositiveId(row.id));
 
   if (schoolId == null) {
+    if (generationMode === 'class') {
+      throw requestError(
+        'Un établissement valide est obligatoire pour la génération mensuelle collective.',
+        400,
+        'MONTHLY_BULLETIN_SCHOOL_SCOPE_REQUIRED',
+      );
+    }
     const schoolIds = Array.from(new Set(classStudents
       .map((student: BulletinStudentLike) => student.schoolId)
       .filter((value): value is number => isPositiveId(value))));
@@ -1380,7 +1428,11 @@ export const registerMonthlyBulletinRoutes = (
       });
     } catch (error) {
       if (error instanceof MonthlyBulletinRequestError) {
-        return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        return res.status(error.statusCode).json({
+          error: error.message,
+          code: error.code,
+          ...(generationId == null ? {} : { generationId }),
+        });
       }
       console.error('Échec de la génération mensuelle des bulletins.', error);
       return res.status(500).json({ error: 'La génération mensuelle des bulletins a échoué.' });

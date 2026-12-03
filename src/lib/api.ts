@@ -490,6 +490,9 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}): Pro
     const error = new Error(errBody.error || `HTTP error! status: ${response.status}`);
     (error as any).status = response.status;
     if (typeof errBody.code === 'string') (error as any).code = errBody.code;
+    if (errBody.generationStage === 'preflight_rejected') {
+      (error as Error & { generationStage?: 'preflight_rejected' }).generationStage = 'preflight_rejected';
+    }
     if (Number.isSafeInteger(errBody.generationId) && errBody.generationId > 0) {
       (error as any).generationId = errBody.generationId;
     }
@@ -729,6 +732,7 @@ export async function generateBulletin(
 export async function generateBulletinClass(
   classId: number,
   termId: number,
+  schoolId: number,
   idempotencyKey?: string,
   interrogationBySubject?: InterrogationBySubject,
 ): Promise<{
@@ -749,6 +753,7 @@ export async function generateBulletinClass(
     body: JSON.stringify({
       classId,
       termId,
+      schoolId,
       ...(idempotencyKey ? { idempotencyKey } : {}),
       ...(interrogationBySubject ? { interrogationBySubject } : {}),
     }),
@@ -789,6 +794,7 @@ export interface MonthlyBulletinDetail extends MonthlyBulletinListItem {
 }
 
 export interface MonthlyBulletinGenerationInput {
+  schoolId?: number;
   termId: number;
   month: number;
   year: number;

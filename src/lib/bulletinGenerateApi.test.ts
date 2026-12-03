@@ -2,7 +2,7 @@ import express from 'express';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { db } from '../db/index.ts';
-import { bulletinGenerations } from '../db/schema.ts';
+import { bulletinGenerations, evaluations, schools } from '../db/schema.ts';
 import {
   createDbBulletinSnapshotPersistence,
   registerBulletinGenerateRoute,
@@ -35,9 +35,15 @@ let activeServer: any = null;
 type MockSelectResponse = Record<string, unknown>[]
   | ((table: unknown, condition: unknown) => Record<string, unknown>[]);
 
-const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], transactionSelectRows: any[] = []) => {
+const mockAutomaticGenerationDatabase = (
+  selectRows: MockSelectResponse[],
+  transactionSelectRows: any[] = [],
+  validSchoolIds?: number[],
+) => {
   let generationId = 700;
   const generationRows: any[] = [];
+  const generationInserts: any[] = [];
+  const selectQueries: Array<{ table: unknown; condition: unknown; numbers: number[] }> = [];
   const transactionEvents: string[] = [];
   let transactionCount = 0;
   const collectQueryValues = (value: any, strings: string[] = [], numbers: number[] = [], seen = new Set<object>()) => {
@@ -51,15 +57,26 @@ const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], trans
   const selectSpy = vi.spyOn(db, 'select').mockImplementation(() => ({
     from: (table: unknown) => ({
       where: (condition: unknown) => {
+        const queryValues = collectQueryValues(condition);
+        selectQueries.push({ table, condition, numbers: queryValues.numbers });
+        if (table === schools) {
+          const id = queryValues.numbers[queryValues.numbers.length - 1];
+          return Promise.resolve(
+            id != null && (validSchoolIds == null || validSchoolIds.includes(id)) ? [{ id }] : [],
+          );
+        }
         const next = selectRows.shift();
         return Promise.resolve(typeof next === 'function' ? next(table, condition) : next || []);
       },
     }),
   } as any));
-  const insertSpy = vi.spyOn(db, 'insert').mockImplementation(() => ({
-    values: (values: any) => ({
+  const insertSpy = vi.spyOn(db, 'insert').mockImplementation((table: any) => ({
+    values: (values: any) => {
+      generationInserts.push({ table, values });
+      return ({
       returning: async () => [{ id: ++generationId, ...values }],
-    }),
+      });
+    },
   } as any));
   let transactionTail = Promise.resolve();
   let failNextTransaction = false;
@@ -151,6 +168,8 @@ const mockAutomaticGenerationDatabase = (selectRows: MockSelectResponse[], trans
     transactionSpy.mockRestore();
   }, {
     generationRows,
+    generationInserts,
+    selectQueries,
     transactionEvents,
     getTransactionCount: () => transactionCount,
     failNextTransaction: () => {
@@ -856,7 +875,11 @@ describe('registerBulletinGenerateRoute', () => {
     ];
     let queryIndex = 0;
     const selectSpy = vi.spyOn(db, 'select').mockImplementation(() => ({
-      from: () => ({ where: vi.fn().mockResolvedValue(queryResults[queryIndex++]) }),
+      from: (table: unknown) => ({
+        where: vi.fn().mockResolvedValue(
+          table === schools ? [{ id: 10 }] : queryResults[queryIndex++],
+        ),
+      }),
     } as any));
     const insertSpy = vi.spyOn(db, 'insert');
     studentAccessMock.getAuthorizedStudents.mockResolvedValue([
@@ -878,7 +901,7 @@ describe('registerBulletinGenerateRoute', () => {
       const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate-class`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ classId: 80, termId: 2 }),
+        body: JSON.stringify({ classId: 80, termId: 2, schoolId: 10 }),
       });
       const body = await response.json();
 
@@ -894,6 +917,442 @@ describe('registerBulletinGenerateRoute', () => {
     } finally {
       selectSpy.mockRestore();
       insertSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { role: 'super_admin', actorSchoolId: null, studentCount: 1 },
+    { role: 'super_admin', actorSchoolId: null, studentCount: 2 },
+    { role: 'school_admin', actorSchoolId: 21, studentCount: 1 },
+  ])('scopes collective generation to the selected school for $role with $studentCount student(s)', async ({
+    role,
+    actorSchoolId,
+    studentCount,
+  }) => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([
+      [{ id: 61, academicYearId: 2027, schoolId: null }],
+      [{ id: 7, startDate: '2026-09-01', endDate: '2027-06-30' }],
+      [],
+    ]);
+    const scopedStudents = Array.from({ length: studentCount }, (_, index) => ({
+      id: 101 + index,
+      classId: 61,
+      schoolId: 21,
+      firstName: `Emmaus${index + 1}`,
+      lastName: 'Student',
+    }));
+    studentAccessMock.getAuthorizedStudents.mockResolvedValue([
+      ...scopedStudents,
+      { id: 201, classId: 61, schoolId: 22, firstName: 'Other', lastName: 'School' },
+      { id: 202, classId: 61, schoolId: 23, firstName: 'Another', lastName: 'School' },
+    ]);
+    const actor = { id: 1, role, schoolId: actorSchoolId };
+    const resolveAvailableTerm = vi.fn(async (input: any): Promise<any> => (
+      input.schoolId === 21
+        ? { term: { id: input.requestedTermId }, education: {} }
+        : { error: 'Selected term is not compatible with the class cycle' }
+    ));
+    const generateHandler = vi.fn(async (...args: any[]): Promise<any> => ({
+      bulletinId: 800 + Number(args[0]),
+      studentId: Number(args[0]),
+      termId: Number(args[1]),
+    }));
+    const readOfficialHistory = vi.fn(async (_input: any) => ({
+      issuances: [],
+      versions: [],
+      preparations: [],
+    }));
+    const issueOfficialAutomatically = vi.fn(async (input: any) => ({
+      decision: 'first_issuance_reserved',
+      preparationId: `preparation-${input.studentId}`,
+      officialBulletinId: 5101,
+      issuance: {
+        id: 6101,
+        state: 'completed',
+        versionId: 7101,
+        copyKind: 'first' as const,
+        copyNumber: 1,
+      },
+      resumed: false,
+      targetSchoolId: input.targetSchoolId,
+    }));
+
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => actor as any,
+        verifyMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        accessMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        resolveAvailableTerm,
+        generateHandler,
+        readOfficialHistory,
+        issueOfficialAutomatically,
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate-class`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          classId: 61,
+          termId: 7,
+          schoolId: 21,
+          idempotencyKey: '00000000-0000-4000-8000-000000000061',
+        }),
+      });
+      const body = await response.json();
+
+      expect(response.status, JSON.stringify(body)).toBe(201);
+      expect(body).toMatchObject({
+        status: 'completed',
+        expectedCount: studentCount,
+        completedCount: studentCount,
+      });
+      expect(studentAccessMock.getAuthorizedStudents).toHaveBeenCalledWith(actor, {
+        classIds: [61],
+        schoolId: 21,
+      });
+      expect(resolveAvailableTerm).toHaveBeenCalledTimes(1);
+      expect(resolveAvailableTerm).toHaveBeenCalledWith(expect.objectContaining({
+        classId: 61,
+        academicYearId: 2027,
+        schoolId: 21,
+        requestedTermId: 7,
+      }));
+      expect(generateHandler.mock.calls.map(([studentId]) => Number(studentId)))
+        .toEqual(scopedStudents.map((student) => student.id));
+      expect(readOfficialHistory).toHaveBeenCalled();
+      expect(readOfficialHistory.mock.calls.every(([input]) => (
+        input.targetSchoolId === 21 && scopedStudents.some((student) => student.id === input.studentId)
+      ))).toBe(true);
+      expect(issueOfficialAutomatically.mock.calls.map(([input]) => input.studentId))
+        .toEqual(scopedStudents.map((student) => student.id));
+      const generationSnapshot = generateHandler.mock.calls[0]?.[6];
+      expect(generationSnapshot).toMatchObject({
+        schoolIds: [21],
+        studentIds: scopedStudents.map((student) => student.id),
+      });
+      const evaluationQuery = restoreDb.selectQueries.find((query) => query.table === evaluations);
+      expect(evaluationQuery?.numbers).toContain(21);
+      expect(evaluationQuery?.numbers).not.toContain(22);
+      expect(evaluationQuery?.numbers).not.toContain(23);
+      expect(restoreDb.generationRows[0]?.calculationSnapshot.schoolIds).toEqual([21]);
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it('keeps automatic class issuance within the selected school and includes one local student only', async () => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([
+      [{ id: 61, academicYearId: 2027, schoolId: null }],
+      [{ id: 7, startDate: '2026-09-01', endDate: '2027-06-30' }],
+      [],
+    ]);
+    studentAccessMock.getAuthorizedStudents.mockResolvedValue([
+      { id: 101, classId: 61, schoolId: 21, firstName: 'Emmaus', lastName: 'Student' },
+      { id: 201, classId: 61, schoolId: 22, firstName: 'Other', lastName: 'School' },
+    ]);
+    const readOfficialHistory = vi.fn(async () => ({ issuances: [], versions: [], preparations: [] }));
+    const issueOfficialAutomatically = vi.fn(async (input: any) => ({
+      decision: 'first_issuance_reserved',
+      preparationId: 'emmaus-preparation',
+      officialBulletinId: 5101,
+      issuance: {
+        id: 6101,
+        state: 'completed',
+        versionId: 7101,
+        copyKind: 'first' as const,
+        copyNumber: 1,
+      },
+      resumed: false,
+      targetSchoolId: input.targetSchoolId,
+    }));
+    const generateHandler = vi.fn(async (studentId: number, termId: number) => ({
+      bulletinId: 900 + studentId,
+      studentId,
+      termId,
+    } as any));
+
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        accessMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        resolveAvailableTerm: async (input: any): Promise<any> => ({
+          term: { id: input.requestedTermId },
+          education: {},
+        }),
+        generateHandler,
+        readOfficialHistory,
+        issueOfficialAutomatically,
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate-class`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          classId: 61,
+          termId: 7,
+          schoolId: 21,
+          idempotencyKey: '00000000-0000-4000-8000-000000000061',
+        }),
+      });
+      const body = await response.json();
+
+      expect(response.status, JSON.stringify(body)).toBe(201);
+      expect(body).toMatchObject({ status: 'completed', expectedCount: 1, completedCount: 1 });
+      expect(readOfficialHistory).toHaveBeenCalled();
+      expect(readOfficialHistory).toHaveBeenCalledWith(expect.objectContaining({
+        targetSchoolId: 21,
+        studentId: 101,
+        academicYearId: 2027,
+        termId: 7,
+      }));
+      expect(issueOfficialAutomatically).toHaveBeenCalledTimes(1);
+      expect(issueOfficialAutomatically).toHaveBeenCalledWith(expect.objectContaining({
+        targetSchoolId: 21,
+        studentId: 101,
+        academicYearId: 2027,
+        termId: 7,
+      }), expect.any(Function));
+      expect(generateHandler.mock.calls.map(([studentId]) => studentId)).toEqual([101]);
+      expect(restoreDb.generationRows[0]?.calculationSnapshot).toMatchObject({
+        schoolIds: [21],
+        officialStudentIds: [101],
+      });
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it('retries a legacy resume marker after preflight rejection when no official operation exists', async () => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([
+      [{ id: 61, academicYearId: 2027, schoolId: null }],
+      [{ id: 7, startDate: '2026-09-01', endDate: '2027-06-30' }],
+      [{ id: 61, academicYearId: 2027, schoolId: null }],
+      [{ id: 7, startDate: '2026-09-01', endDate: '2027-06-30' }],
+      [],
+    ]);
+    studentAccessMock.getAuthorizedStudents.mockResolvedValue([
+      { id: 101, classId: 61, schoolId: 21, firstName: 'Emmaus', lastName: 'Student' },
+    ]);
+    const readOfficialHistory = vi.fn(async () => ({
+      issuances: [],
+      versions: [],
+      preparations: [],
+    }));
+    const issueOfficialAutomatically = vi.fn(async (input: any) => ({
+      decision: 'first_issuance_reserved',
+      preparationId: 'emmaus-preparation',
+      officialBulletinId: 5101,
+      issuance: {
+        id: 6101,
+        state: 'completed',
+        versionId: 7101,
+        copyKind: 'first' as const,
+        copyNumber: 1,
+      },
+      resumed: false,
+      targetSchoolId: input.targetSchoolId,
+    }));
+    const generateHandler = vi.fn(async (studentId: number, termId: number) => ({
+      bulletinId: 900 + studentId,
+      studentId,
+      termId,
+    } as any));
+    let termResolutionCount = 0;
+    const resolveAvailableTerm = vi.fn(async (input: any): Promise<any> => {
+      termResolutionCount += 1;
+      return termResolutionCount === 1
+        ? { error: 'Selected term is not compatible with the class cycle' }
+        : { term: { id: input.requestedTermId }, education: {} };
+    });
+
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        accessMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        resolveAvailableTerm,
+        generateHandler,
+        readOfficialHistory,
+        issueOfficialAutomatically,
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const url = `http://127.0.0.1:${port}/api/bulletins/generate-class`;
+      const requestBody = {
+        classId: 61,
+        termId: 7,
+        schoolId: 21,
+        idempotencyKey: '00000000-0000-4000-8000-000000000062',
+      };
+      const send = () => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+      });
+      const response = await send();
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        error: 'Selected term is not compatible with the class cycle',
+        generationStage: 'preflight_rejected',
+      });
+      expect(resolveAvailableTerm).toHaveBeenCalledTimes(1);
+      expect(resolveAvailableTerm).toHaveBeenCalledWith(expect.objectContaining({ schoolId: 21 }));
+      expect(restoreDb.generationInserts).toHaveLength(0);
+      expect(restoreDb.generationRows).toHaveLength(0);
+      expect(restoreDb.getTransactionCount()).toBe(0);
+      expect(readOfficialHistory).not.toHaveBeenCalled();
+      expect(issueOfficialAutomatically).not.toHaveBeenCalled();
+
+      const retryResponse = await send();
+      expect(retryResponse.status).toBe(201);
+      expect(await retryResponse.json()).toMatchObject({
+        status: 'completed',
+        expectedCount: 1,
+        completedCount: 1,
+      });
+      expect(resolveAvailableTerm).toHaveBeenCalledTimes(2);
+      expect(readOfficialHistory).toHaveBeenCalledWith(expect.objectContaining({
+        targetSchoolId: 21,
+        studentId: 101,
+      }));
+      expect(issueOfficialAutomatically).toHaveBeenCalledTimes(1);
+      expect(generateHandler.mock.calls.map(([studentId]) => studentId)).toEqual([101]);
+      expect(restoreDb.generationRows).toHaveLength(1);
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it('requires an explicit Super Admin school and rejects a different School Admin school', async () => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([]);
+    let actor: any = { id: 1, role: 'super_admin', schoolId: null };
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => actor,
+        verifyMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        accessMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        resolveAvailableTerm: resolveTestTerm,
+        generateHandler: vi.fn(),
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const url = `http://127.0.0.1:${port}/api/bulletins/generate-class`;
+      const send = (body: Record<string, unknown>) => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      const missingSchool = await send({ classId: 61, termId: 7 });
+      expect(missingSchool.status).toBe(400);
+      expect(await missingSchool.json()).toMatchObject({
+        code: 'BULLETIN_SCHOOL_SCOPE_REQUIRED',
+        generationStage: 'preflight_rejected',
+      });
+      expect(restoreDb.selectQueries).toHaveLength(0);
+
+      actor = { id: 2, role: 'school_admin', schoolId: 21 };
+      const mismatchedSchool = await send({ classId: 61, termId: 7, schoolId: 22 });
+      expect(mismatchedSchool.status).toBe(403);
+      expect(restoreDb.selectQueries).toHaveLength(0);
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it('rejects a school not found in the database before class lookup', async () => {
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([], [], []);
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        accessMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        resolveAvailableTerm: resolveTestTerm,
+        generateHandler: vi.fn(),
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate-class`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ classId: 61, termId: 7, schoolId: 21 }),
+      });
+
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ error: 'School not found' });
+      expect(restoreDb.selectQueries.map((query) => query.table)).toEqual([schools]);
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it.each([
+    { classSchoolId: 22, approved: true },
+    { classSchoolId: null, approved: false },
+  ])('rejects a private foreign class or an unapproved global class', async ({ classSchoolId, approved }) => {
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([
+      [{ id: 61, academicYearId: 2027, schoolId: classSchoolId }],
+    ]);
+    isApprovedClassForSchoolMock.mockResolvedValue(approved);
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        accessMiddleware: ((_req: any, _res: any, next: any) => next()) as any,
+        resolveAvailableTerm: resolveTestTerm,
+        generateHandler: vi.fn(),
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate-class`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ classId: 61, termId: 7, schoolId: 21 }),
+      });
+
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ error: 'Class is outside the school scope' });
+      expect(studentAccessMock.getAuthorizedStudents).not.toHaveBeenCalled();
+    } finally {
+      restoreDb();
     }
   });
 
@@ -1932,6 +2391,7 @@ describe('registerBulletinGenerateRoute', () => {
         body: JSON.stringify({
           classId: 80,
           termId: 2,
+          schoolId: 10,
           idempotencyKey: '00000000-0000-4000-8000-000000000013',
         }),
       });
@@ -2011,7 +2471,7 @@ describe('registerBulletinGenerateRoute', () => {
       const sendRequest = () => fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ classId: 80, termId: 2, idempotencyKey: requestKey }),
+        body: JSON.stringify({ classId: 80, termId: 2, schoolId: 10, idempotencyKey: requestKey }),
       });
 
       const firstResponse = await sendRequest();

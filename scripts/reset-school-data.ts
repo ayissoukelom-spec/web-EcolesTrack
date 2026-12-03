@@ -3,6 +3,8 @@ import { stdin, stdout } from 'node:process';
 import { db } from '../src/db/index.ts';
 import { sql } from 'drizzle-orm';
 
+type ResetTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 interface Args {
   schoolId: number;
   apply: boolean;
@@ -355,7 +357,7 @@ async function executeCount(countQuery: ReturnType<typeof sql>): Promise<number>
   return Number(result.rows[0]?.cnt ?? 0);
 }
 
-async function executeDelete(tx: typeof db, deleteQuery: ReturnType<typeof sql>): Promise<number> {
+async function executeDelete(tx: ResetTransaction, deleteQuery: ReturnType<typeof sql>): Promise<number> {
   const result = await tx.execute(deleteQuery);
   return typeof result.rowCount === 'number' ? result.rowCount : 0;
 }

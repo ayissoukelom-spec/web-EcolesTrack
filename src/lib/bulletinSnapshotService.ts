@@ -15,6 +15,7 @@ import {
   lateArrivals,
   schoolSubjects,
   schoolTerms,
+  schools,
   students,
   subjects,
   teachers,
@@ -2651,10 +2652,19 @@ export const registerBulletinGenerateRoute = (
     let auditActor: AuditEventActor | undefined;
     let auditSchoolId: number | null = null;
     let automaticGenerationStep: AutomaticGenerationStep = 'request';
+    let autoIssuance = false;
+    const rejectBeforeGeneration = (status: number, body: Record<string, unknown>) => (
+      res.status(status).json(autoIssuance
+        ? { ...body, generationStage: 'preflight_rejected' }
+        : body)
+    );
     try {
+      autoIssuance = automaticIssuanceEnabled();
       const actor = await resolveActor(req);
-      if (!actor) return res.status(404).json({ error: 'User not found' });
-      if (!['super_admin', 'school_admin', 'school_accountant'].includes(actor.role || '')) return res.status(403).json({ error: 'Forbidden' });
+      if (!actor) return rejectBeforeGeneration(404, { error: 'User not found' });
+      if (!['super_admin', 'school_admin', 'school_accountant'].includes(actor.role || '')) {
+        return rejectBeforeGeneration(403, { error: 'Forbidden' });
+      }
       const currentAuditActor: AuditEventActor = {
         userId: actor.id ?? null,
         role: actor.role,
@@ -2667,35 +2677,61 @@ export const registerBulletinGenerateRoute = (
       const classId = Number(req.body?.classId);
       const termId = Number(req.body?.termId);
       if (!Number.isInteger(classId) || classId <= 0 || !Number.isInteger(termId) || termId <= 0) {
-        return res.status(400).json({ error: 'classId and termId are required' });
+        return rejectBeforeGeneration(400, { error: 'classId and termId are required' });
       }
-      const autoIssuance = automaticIssuanceEnabled();
+      const hasRequestedSchoolId = req.body?.schoolId !== undefined && req.body?.schoolId !== null;
+      const requestedSchoolId = Number(req.body?.schoolId);
+      let schoolId: number;
+      if (actor.role === 'super_admin') {
+        if (!Number.isSafeInteger(requestedSchoolId) || requestedSchoolId <= 0) {
+          return rejectBeforeGeneration(400, {
+            error: 'A schoolId is required for collective bulletin generation.',
+            code: 'BULLETIN_SCHOOL_SCOPE_REQUIRED',
+          });
+        }
+        schoolId = requestedSchoolId;
+      } else {
+        if (actor.schoolId == null) {
+          return rejectBeforeGeneration(403, { error: 'A server-authorized school scope is required.' });
+        }
+        if (hasRequestedSchoolId && (
+          !Number.isSafeInteger(requestedSchoolId)
+          || requestedSchoolId !== actor.schoolId
+        )) {
+          return rejectBeforeGeneration(403, { error: 'The requested school is outside the actor school scope.' });
+        }
+        schoolId = actor.schoolId;
+      }
+      const [schoolRecord] = await db.select({ id: schools.id }).from(schools)
+        .where(eq(schools.id, schoolId));
+      if (!schoolRecord) return rejectBeforeGeneration(404, { error: 'School not found' });
+
       if (autoIssuance && actor.role === 'school_accountant') {
-        return res.status(403).json({
+        return rejectBeforeGeneration(403, {
           error: 'Automatic official bulletin issuance is not authorized for this role.',
           code: 'OFFICIAL_BULLETIN_ACTION_FORBIDDEN',
         });
       }
       const batchIdempotencyKey = req.body?.idempotencyKey;
       if (autoIssuance && !validAutomaticIdempotencyKey(batchIdempotencyKey)) {
-        return res.status(400).json({
+        return rejectBeforeGeneration(400, {
           error: 'A valid batch idempotency key is required for automatic official issuance.',
           code: 'INVALID_OFFICIAL_BULLETIN_REQUEST',
         });
       }
       if (autoIssuance && !options.issueOfficialAutomatically) {
-        return res.status(503).json({
+        return rejectBeforeGeneration(503, {
           error: 'Automatic official bulletin issuance is not configured.',
           code: 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED',
         });
       }
 
       const [classRecord] = await db.select({ id: classes.id, academicYearId: classes.academicYearId, schoolId: classes.schoolId }).from(classes).where(eq(classes.id, classId));
-      if (!classRecord) return res.status(404).json({ error: 'Class not found' });
-      if ((actor.role === 'school_admin' || actor.role === 'school_accountant') && (
-        actor.schoolId == null
-        || !(await isApprovedClassForSchool(classId, actor.schoolId))
-      )) return res.status(403).json({ error: 'Class is outside the school scope' });
+      if (!classRecord) return rejectBeforeGeneration(404, { error: 'Class not found' });
+      if (
+        (classRecord.schoolId != null && classRecord.schoolId !== schoolId)
+        || (classRecord.schoolId == null && !(await isApprovedClassForSchool(classId, schoolId)))
+      ) return rejectBeforeGeneration(403, { error: 'Class is outside the school scope' });
 
       const [termRecord] = await db.select({
         startDate: schoolTerms.startDate,
@@ -2705,27 +2741,25 @@ export const registerBulletinGenerateRoute = (
         validateBulletinTermPeriod(termRecord?.startDate, termRecord?.endDate);
       } catch (error) {
         if (error instanceof InvalidBulletinTermPeriodError) {
-          return res.status(400).json({ error: error.message, code: 'INVALID_BULLETIN_TERM_PERIOD' });
+          return rejectBeforeGeneration(400, { error: error.message, code: 'INVALID_BULLETIN_TERM_PERIOD' });
         }
         throw error;
       }
 
-      const classStudents = sortStudentsAlphabetically(
-        await studentAccess.getAuthorizedStudents(actor as any, { classIds: [classId] }),
-      );
+      const authorizedStudents = await studentAccess.getAuthorizedStudents(actor as any, {
+        classIds: [classId],
+        schoolId,
+      });
+      const classStudents = sortStudentsAlphabetically(authorizedStudents.filter((student: any) => (
+        student.classId === classId && student.schoolId === schoolId
+      )));
       const studentIds = classStudents.map((student: any) => Number(student.id)).filter((id) => Number.isInteger(id) && id > 0);
-      if (studentIds.length === 0) return res.status(400).json({ error: 'No authorized students found in class' });
-
-      const schoolIds = classRecord.schoolId != null
-        ? [classRecord.schoolId]
-        : actor.schoolId != null
-          ? [actor.schoolId]
-          : Array.from(new Set(classStudents.map((student: any) => Number(student.schoolId)).filter((id: number) => Number.isInteger(id) && id > 0)));
-      if (schoolIds.length === 0) return res.status(400).json({ error: 'School context is required to generate class bulletins' });
-      auditSchoolId = schoolIds.length === 1 ? schoolIds[0] : null;
-      if ((actor.role === 'school_admin' || actor.role === 'school_accountant') && (schoolIds.length !== 1 || schoolIds[0] !== actor.schoolId)) {
-        return res.status(403).json({ error: 'Class bulletins must stay within the actor school' });
+      if (studentIds.length === 0) {
+        return rejectBeforeGeneration(400, { error: 'No authorized students found in class' });
       }
+
+      const schoolIds = [schoolId];
+      auditSchoolId = schoolId;
       for (const schoolId of schoolIds) {
         const termAvailability = await resolveAvailableTerm({
           classId,
@@ -2734,7 +2768,9 @@ export const registerBulletinGenerateRoute = (
           date: '',
           requestedTermId: termId,
         });
-        if ('error' in termAvailability) return res.status(400).json({ error: termAvailability.error });
+        if ('error' in termAvailability) {
+          return rejectBeforeGeneration(400, { error: termAvailability.error });
+        }
       }
 
       const classEvaluations: BulletinEvaluationLike[] = [];
@@ -2773,7 +2809,7 @@ export const registerBulletinGenerateRoute = (
         ));
         const missingSubjects = findSubjectsMissingValidComposition(termEvaluations, classId, termId);
         if (missingSubjects.length > 0) {
-          return res.status(400).json({
+          return rejectBeforeGeneration(400, {
             error: formatMissingCompositionMessage(missingSubjects),
             code: 'MISSING_VALID_COMPOSITION',
             subjects: missingSubjects,
@@ -2801,18 +2837,12 @@ export const registerBulletinGenerateRoute = (
         });
       } catch (error) {
         if (error instanceof InterrogationRuleValidationError) {
-          return res.status(400).json({ error: error.message, code: 'INVALID_INTERROGATION_RULES' });
+          return rejectBeforeGeneration(400, { error: error.message, code: 'INVALID_INTERROGATION_RULES' });
         }
         throw error;
       }
 
       if (autoIssuance) {
-        if (schoolIds.length !== 1) {
-          return res.status(409).json({
-            error: 'Automatic class generation requires a single authorized school scope.',
-            code: 'OFFICIAL_BULLETIN_GENERATION_SINGLE_SCHOOL_REQUIRED',
-          });
-        }
         const result = await runAutomaticGeneration({
           request: req,
           scope: {
