@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+﻿import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import LoginView from './LoginView';
+import { markPasswordChanged } from '../lib/api';
 
 const mockOnLogin = vi.fn();
 
@@ -51,6 +52,16 @@ describe('LoginView', () => {
     expect(screen.getByText(
       'Le numéro de téléphone est réservé à la connexion des parents. Pour les autres comptes (enseignant, administrateur, surveillant), utilisez votre adresse e-mail.',
     )).toBeTruthy();
+  });
+
+  it('shows the one-time password-change message only after the success marker exists', async () => {
+    render(<LoginView onLogin={mockOnLogin} />);
+    expect(screen.queryByText(/Toutes vos anciennes sessions ont été fermées/)).toBeNull();
+    cleanup();
+    markPasswordChanged();
+    render(<LoginView onLogin={mockOnLogin} />);
+    expect(await screen.findByText(/Mot de passe modifié avec succès\. Toutes vos anciennes sessions ont été fermées\./)).toBeTruthy();
+    expect(sessionStorage.getItem('ecoletrack_password_changed_flash')).toBeNull();
   });
 
   it('stores JWT token from local-login response', async () => {
@@ -410,7 +421,7 @@ describe('LoginView', () => {
     fireEvent.change(screen.getByLabelText(/Mot de passe actuel/i, { selector: 'input' }), { target: { value: 'temporary-password' } });
     fireEvent.change(screen.getByLabelText(/^Nouveau mot de passe/i, { selector: 'input' }), { target: { value: 'Changed-Password-2026!' } });
     fireEvent.change(screen.getByLabelText(/Confirmer le nouveau mot de passe/i, { selector: 'input' }), { target: { value: 'Changed-Password-2026!' } });
-    fireEvent.click(screen.getByRole('button', { name: /Mettre à jour le mot de passe/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Modifier mon mot de passe/i }));
 
     await waitFor(() => expect(mockOnLogin).toHaveBeenCalledWith('parent'));
     const calls = (window.fetch as any).mock.calls;
@@ -418,6 +429,7 @@ describe('LoginView', () => {
     expect(JSON.parse(calls[1][1].body)).toEqual({
       currentPassword: 'temporary-password',
       newPassword: 'Changed-Password-2026!',
+      confirmPassword: 'Changed-Password-2026!',
     });
     expect(calls[1][1].headers.Authorization).toBe('Bearer parent-without-email-jwt');
     expect(calls[2][1].headers.Authorization).toBe('Bearer fresh-parent-session-jwt');
@@ -458,7 +470,7 @@ describe('LoginView', () => {
     fireEvent.change(screen.getByLabelText(/Mot de passe actuel/i, { selector: 'input' }), { target: { value: 'temporary-password' } });
     fireEvent.change(screen.getByLabelText(/^Nouveau mot de passe/i, { selector: 'input' }), { target: { value: 'Changed-Password-2026!' } });
     fireEvent.change(screen.getByLabelText(/Confirmer le nouveau mot de passe/i, { selector: 'input' }), { target: { value: 'Changed-Password-2026!' } });
-    fireEvent.click(screen.getByRole('button', { name: /Mettre à jour le mot de passe/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Modifier mon mot de passe/i }));
 
     const roleSelect = await screen.findByLabelText(/Fonction/i) as HTMLSelectElement;
     expect(localStorage.getItem('ecoletrack_jwt_access')).toBe('fresh-multi-session-jwt');
@@ -527,4 +539,4 @@ describe('LoginView', () => {
     localStorage.setItem('ecoletrack_session_expired_message', 'Votre session a expiré. Veuillez vous reconnecter.');
     render(<LoginView onLogin={mockOnLogin} />);
     expect(screen.getByText(/Votre session a expiré/i)).toBeTruthy();
-  });});
+  });});\n

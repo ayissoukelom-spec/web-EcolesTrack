@@ -1,13 +1,14 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Shield, Settings, Users, Bell, Smartphone, RefreshCw } from 'lucide-react';
+import { Shield, Settings, Users, Bell, Smartphone, RefreshCw, X } from 'lucide-react';
 import logoImage from '../assets/logo.png';
-import { setActiveSchoolId, setSimulatedRole, setSimulatedUser, clearSimulatedRole, clearSimulatedUser, apiFetch, findTeacherProfileFromSimulatedUser } from '../lib/api';
+import { setActiveSchoolId, setSimulatedRole, setSimulatedUser, clearSimulatedRole, clearSimulatedUser, clearAuthSession, apiFetch, findTeacherProfileFromSimulatedUser, markPasswordChanged } from '../lib/api';
 import { normalizeFirstName } from '../lib/studentImport.ts';
 import { School, AcademicYear, Class, Teacher, Student, Parent, User, UserRole } from '../types';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import CustomDropdown from './CustomDropdown';
 import RequiredLabel from './RequiredLabel';
 import ModalSurface from './ModalSurface';
+import PasswordChangeForm from './PasswordChangeForm';
 import TeachingAssignmentsEditor from './TeachingAssignmentsEditor';
 import type { TeachingAssignmentDraft } from './TeachingAssignmentsEditor';
 
@@ -52,6 +53,7 @@ export default function SimulatorHeader({
 
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profileEditOpen, setProfileEditOpen] = useState(false);
+  const [passwordChangeOpen, setPasswordChangeOpen] = useState(false);
   const [accessSwitcherOpen, setAccessSwitcherOpen] = useState(false);
   const [accessSwitcherLoading, setAccessSwitcherLoading] = useState(false);
   const [accessSwitcherError, setAccessSwitcherError] = useState<string | null>(null);
@@ -1670,6 +1672,7 @@ export default function SimulatorHeader({
                     </button>
                   )}
                   <button type="button" className="text-left px-2 py-2 text-sm hover:bg-slate-100 rounded text-indigo-600 font-medium" onClick={() => { setProfileEditOpen(true); setProfileMenuOpen(false); }}>✏️ Modifier mon profil</button>
+                  <button type="button" className="text-left px-2 py-2 text-sm hover:bg-slate-100 rounded text-indigo-600 font-medium" onClick={() => { setPasswordChangeOpen(true); setProfileMenuOpen(false); }}>Modifier mon mot de passe</button>
                   <button type="button" className="text-left px-2 py-2 text-sm hover:bg-slate-100 rounded text-indigo-600 font-medium" onClick={() => { if (onManageAccounts) onManageAccounts(); setProfileMenuOpen(false); }}>⚙️ Gestion des comptes</button>
                   <button type="button" className="text-left px-2 py-2 text-sm hover:bg-slate-100 rounded" onClick={async () => {
                     setProfileMenuOpen(false);
@@ -1816,6 +1819,29 @@ export default function SimulatorHeader({
                 Enregistrer
               </button>
             </div>
+        </ModalSurface>
+      )}
+      {passwordChangeOpen && (
+        <ModalSurface
+          isOpen={passwordChangeOpen}
+          onClose={() => setPasswordChangeOpen(false)}
+          ariaLabel="Modifier mon mot de passe"
+          disablePadding
+          contentClassName="w-full max-w-md overflow-hidden rounded-2xl bg-white text-slate-900 shadow-2xl"
+          overlayClassName="z-50 bg-slate-950/70"
+        >
+          <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+            <h2 className="text-lg font-semibold text-slate-900">Modifier mon mot de passe</h2>
+            <button type="button" onClick={() => setPasswordChangeOpen(false)} aria-label="Fermer la fenêtre" className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">
+              <X aria-hidden="true" className="h-5 w-5" />
+            </button>
+          </div>
+          <PasswordChangeForm
+            mode="voluntary"
+            showTitle={false}
+            onCancel={() => setPasswordChangeOpen(false)}
+            onSuccess={async () => { markPasswordChanged(); clearAuthSession(); setPasswordChangeOpen(false); if (onLogout) await onLogout(); }}
+          />
         </ModalSurface>
       )}
     </div>

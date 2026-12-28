@@ -95,6 +95,8 @@ const LOCAL_STORAGE_ACTIVE_SCHOOL_KEY = 'ecoletrack_active_school_id';
 const LOCAL_STORAGE_ACCESS_TOKEN_KEY = 'ecoletrack_jwt_access';
 const SESSION_EXPIRED_MESSAGE_KEY = 'ecoletrack_session_expired_message';
 const SESSION_EXPIRED_MESSAGE = 'Votre session a expiré. Veuillez vous reconnecter.';
+const PASSWORD_CHANGED_MESSAGE = 'Mot de passe modifié avec succès. Toutes vos anciennes sessions ont été fermées. Veuillez vous connecter avec votre nouveau mot de passe.';
+const PASSWORD_CHANGED_FLASH_KEY = 'ecoletrack_password_changed_flash';
 const ACCOUNT_DISABLED_MESSAGE = 'Ce compte est désactivé. Contactez votre administrateur.';
 const redirectedLocations = new WeakSet<Location>();
 const API_BASE_URL = typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL
@@ -235,6 +237,18 @@ export function getSessionExpiredMessage(): string | null {
 export function clearSessionExpiredMessage() {
   if (typeof localStorage === 'undefined') return;
   localStorage.removeItem(SESSION_EXPIRED_MESSAGE_KEY);
+}
+
+export function markPasswordChanged() {
+  if (typeof sessionStorage === 'undefined') return;
+  sessionStorage.setItem(PASSWORD_CHANGED_FLASH_KEY, '1');
+}
+
+export function consumePasswordChangedMessage(): string | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  const changed = sessionStorage.getItem(PASSWORD_CHANGED_FLASH_KEY) === '1';
+  sessionStorage.removeItem(PASSWORD_CHANGED_FLASH_KEY);
+  return changed ? PASSWORD_CHANGED_MESSAGE : null;
 }
 
 function handleStaleAuthenticationResponse(

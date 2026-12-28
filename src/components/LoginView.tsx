@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { apiFetch, clearAuthSession, setActiveSchoolId, setSimulatedRole, setSimulatedUser, getSessionExpiredMessage, clearSessionExpiredMessage } from '../lib/api.ts';
+import { apiFetch, clearAuthSession, setActiveSchoolId, setSimulatedRole, setSimulatedUser, getSessionExpiredMessage, clearSessionExpiredMessage, consumePasswordChangedMessage } from '../lib/api.ts';
 import ChangePasswordView from './ChangePasswordView';
 import RequiredLabel from './RequiredLabel';
 import logoImage from '../assets/logo.png';
@@ -43,7 +43,7 @@ export default function LoginView({ onLogin }: Props) {
   const [sessionExpiredMessage, setSessionExpiredMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    const message = getSessionExpiredMessage();
+    const message = consumePasswordChangedMessage() ?? getSessionExpiredMessage();
     if (message) {
       setSessionExpiredMessage(message);
       clearSessionExpiredMessage();

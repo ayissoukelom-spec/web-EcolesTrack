@@ -36,7 +36,8 @@ import { applyApiResponseCachePolicy } from './src/lib/apiResponseCachePolicy.ts
 import { shouldInitializeDatabaseAtStartup } from './src/lib/startupDatabasePolicy.ts';
 import { resolveActiveSchoolSelection } from './src/lib/activeSchool.ts';
 import { canonicalizeUserPhone, handleLocalLogin } from './src/lib/localLogin.ts';
-import { getNewPasswordPolicyError } from './src/lib/passwordPolicy.ts';
+import { createPasswordChangeLimiter } from './src/lib/passwordChangeLimiter.ts';
+import { validatePasswordChangeInput } from './src/lib/passwordChangeValidation.ts';
 import { createAccessSessionService, revokeAccessSessionToken } from './src/server/accessSessionRuntime.ts';
 import { calculateEvaluationScoreBounds, validateGradeScore } from './src/lib/gradeValidation.ts';
 import { getDateOnlyMs } from './src/lib/evaluationUtils.ts';
@@ -6760,6 +6761,8 @@ export async function createApp() {
   });
   app.post('/api/auth/local-login', loginLimiter, handleLocalLogin);
 
+  const passwordChangeLimiter = createPasswordChangeLimiter();
+
   // Web logout revokes the current server-side access session.
   app.post('/api/auth/logout', async (req, res) => {
     try {
@@ -6785,10 +6788,11 @@ export async function createApp() {
   });
 
   // Change password for a user (current password required)
-  app.post('/api/auth/change-password', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/auth/change-password', requireAuth, passwordChangeLimiter, async (req: AuthRequest, res) => {
     try {
-      const { email, currentPassword, newPassword } = req.body;
-      if (!currentPassword || !newPassword) return res.status(400).json({ error: 'Missing fields' });
+      const input = validatePasswordChangeInput(req.body);
+      if (input.ok === false) return res.status(400).json({ error: input.error });
+      const { currentPassword, newPassword } = input;
       const authenticatedUserId = req.user?.id;
       if (typeof authenticatedUserId !== 'number' || !Number.isInteger(authenticatedUserId)) {
         return res.status(401).json({ error: 'Unauthenticated' });
@@ -6796,29 +6800,20 @@ export async function createApp() {
       const [userRecord] = await db.select().from(users).where(eq(users.id, authenticatedUserId));
       if (!userRecord) return res.status(404).json({ error: 'Utilisateur non trouvé' });
 
-      if (email != null && String(email).trim()) {
-        const requestedEmail = normalizeEmail(email);
-        if (!userRecord.email || requestedEmail !== normalizeEmail(userRecord.email)) {
-          return res.status(403).json({ error: 'Forbidden: authenticated user does not match requested email' });
-        }
-      }
-
       const authRows = await db.select().from(localAuths).where(eq(localAuths.userId, userRecord.id));
       if (authRows.length === 0) return res.status(400).json({ error: 'Aucun mot de passe enregistré pour cet utilisateur' });
       const { passwordHash, salt, mustReset } = authRows[0] as any;
 
-      const crypto = await import('node:crypto');
-      const verifyHash = crypto.pbkdf2Sync(currentPassword, salt, 310000, 64, 'sha512').toString('hex');
-      if (verifyHash !== passwordHash) return res.status(401).json({ error: 'Mot de passe actuel incorrect' });
+      if (!verifyLocalPassword(currentPassword, salt, passwordHash)) {
+        return res.status(401).json({ error: 'Mot de passe actuel incorrect.' });
+      }
 
-      if (mustReset && hashLocalPassword(String(newPassword), salt) === passwordHash) {
+      if (verifyLocalPassword(newPassword, salt, passwordHash)) {
         return res.status(400).json({ error: 'Le nouveau mot de passe doit être différent du mot de passe actuel.' });
       }
 
-      const passwordPolicyError = getNewPasswordPolicyError(String(newPassword));
-      if (passwordPolicyError) return res.status(400).json({ error: passwordPolicyError });
-
       // Prepare credentials before entering the transaction; persist them with revocation.
+      const crypto = await import('node:crypto');
       const newSalt = crypto.randomBytes(16).toString('hex');
       const newHash = hashLocalPassword(newPassword, newSalt);
       const sessionStore = new DrizzleGenerationAwareAccessSessionStore(db);

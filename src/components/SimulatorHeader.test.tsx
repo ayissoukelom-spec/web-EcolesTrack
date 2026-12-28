@@ -183,6 +183,23 @@ function fillRequiredTeacherFields() {
   fireEvent.change(genderSelect, { target: { value: 'M' } });
 }
 
+describe('password change entry for authenticated Web roles', () => {
+  afterEach(() => cleanup());
+
+  it.each(['super_admin', 'school_admin', 'school_accountant', 'teacher', 'surveillant', 'parent'])(
+    'shows the self-service password option for %s',
+    async (role) => {
+      mockAuthState.role = role;
+      mockApi();
+      renderHeader({ currentRole: role });
+      const profileButton = document.getElementById('btn-sim-profile');
+      if (!profileButton) throw new Error('Profile menu button missing');
+      fireEvent.click(profileButton);
+      expect(await screen.findByRole('button', { name: 'Modifier mon mot de passe' })).toBeTruthy();
+    },
+  );
+});
+
 describe('SimulatorHeader Super Admin teacher account subjects', () => {
   beforeEach(() => {
     mockAuthState.user = { id: 1, uid: 'super-admin', email: 'super@example.test', name: 'Super Admin' };

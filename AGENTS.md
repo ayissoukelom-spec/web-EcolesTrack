@@ -16,6 +16,8 @@
 - Ne pas reconstruire un module ni modifier l’architecture sans autorisation et justification.
 - Ne jamais appliquer automatiquement une migration PostgreSQL. L’utilisateur exécute manuellement toute migration après validation.
 - Isoler les tests de toute connexion PostgreSQL réelle, sauf autorisation explicite de l’utilisateur.
+- Pour un changement personnel de mot de passe, dériver le compte cible exclusivement de la session serveur, exiger le mot de passe actuel et ne persister aucun mot de passe en clair.
+- Ne jamais conserver les mots de passe dans le stockage navigateur; après un changement réussi, invalider les anciennes sessions selon le mécanisme serveur existant.
 - Ne préparer des scripts SQL qu’après autorisation explicite. Ne jamais accéder aux bases distantes sans autorisation.
 - Ne modifier directement ni la production ni sa configuration. Aucun commit, push ou déploiement sans autorisation explicite.
 - Préserver les fichiers locaux non suivis; ne pas indexer ni supprimer `Logonew.png` sans instruction.

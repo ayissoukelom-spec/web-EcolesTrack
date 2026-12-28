@@ -4,12 +4,12 @@ Dernière consolidation documentaire : 2026-12-28. Ce fichier consigne les élé
 
 ## État Git courant
 
-- Branche de travail : `development`, HEAD `8b1f567129339f37f526a7f45926ca5979ccd84a`.
-- `origin/staging` : `8b1f567129339f37f526a7f45926ca5979ccd84a` au dernier fetch documenté.
-- `origin/main-corrigee-render` : `4798a3f136c3a5962aef68b2a4c776dfde9581fb` au dernier fetch documenté.
-- La branche locale historique `main-corrigee-render` reste sur `c3d47f3838d9c6ded940e7c25d74ffdefdb44853`; elle n’a pas été modifiée.
-- La correction ciblée de sécurité est locale et non publiée. Aucun changement de branche, commit, push ou déploiement n’a été fait.
-- Les modifications de cette intervention ne sont pas indexées. `Logonew.png` reste non suivi et intact.
+- Branche de travail : `development`, HEAD `cae70a04ccf696c943e3c2e3ad3a17e26a0f44c1`.
+- `origin/staging` et `origin/main-corrigee-render` ont été promues au même commit `cae70a04ccf696c943e3c2e3ad3a17e26a0f44c1` le 2026-12-28, selon le fetch final effectué après le push autorisé.
+- Les deux références distantes et `development` sont encore à ce commit de référence avant la publication de ce chantier.
+- La branche locale historique `main-corrigee-render` n’a pas été modifiée lors de la promotion.
+- Les changements de mot de passe sont locaux et non publiés. Aucun commit, push ou déploiement n’a été effectué pour ce chantier.
+- `Logonew.png` reste non suivi et intact.
 
 ## Corrections de sécurité ciblées — 2026-12-28
 
@@ -32,6 +32,23 @@ Dernière consolidation documentaire : 2026-12-28. Ce fichier consigne les élé
 - Un middleware placé avant l’authentification et les handlers applique `Cache-Control: private, no-store` aux chemins `/api` et `/api/**`, y compris refus d’accès, erreurs et documents.
 - Le handler de logo d’établissement a été aligné sur `private, no-store`; les protections déjà `no-store` restent compatibles.
 - Le middleware ne couvre pas les assets hors `/api`; `express.static(distPath)` reste inchangé. Aucun endpoint API n’avait de directive `public`/`max-age` à préserver dans le code inspecté.
+
+## Changement volontaire de mot de passe — implémentation locale
+
+- Ajouté au menu profil commun pour les six rôles Web authentifiés existants; aucun parcours étudiant n’a été ajouté.
+- Le formulaire partagé transmet le mot de passe actuel, le nouveau et sa confirmation; les valeurs restent en mémoire du composant et sont effacées après succès ou démontage/fermeture.
+- `POST /api/auth/change-password` conserve `requireAuth`, prend exclusivement `req.user.id`, valide les types/tailles, la confirmation, le mot de passe actuel, la différence ancien/nouveau et la politique existante (8 caractères, majuscule, chiffre). Le champ `email` n’est plus utilisé par le client ni par la route; l’unique consommateur de code source trouvé était le formulaire Web.
+- Vérification par `verifyLocalPassword`; les paramètres PBKDF2 restent inchangés. Aucun mot de passe n’est journalisé ou écrit dans un stockage navigateur.
+- Limiteur séparé : 5 échecs par compte authentifié sur 15 minutes, succès exclus du compteur. La clé est l’ID serveur du compte afin que des utilisateurs partageant une IP ne se bloquent pas mutuellement. Le compteur `express-rate-limit` est en mémoire du processus; son état se réinitialise au redémarrage et n’est pas partagé entre plusieurs instances.
+- Le changement réussi réutilise la révocation globale des sessions et la transaction de mise à jour existantes, y compris la révocation parent mobile déjà présente. Le poste courant est nettoyé et redirigé; le parcours obligatoire de première connexion garde son obtention de nouveau jeton.
+- L’utilisateur a validé la recette locale de la fonctionnalité et des corrections ergonomiques; aucun scénario manuel plus précis n’est consigné comme qualification.
+- Séries de tests, non cumulatives : (1) 54 tests initiaux sur 7 fichiers lors de l’implémentation, (2) 4 tests de formulaire après la première correction des icônes, (3) 23 tests ciblés sur formulaire et connexion après l’ergonomie et le message de réussite. Aucun de ces tests n’importe `server.ts` ni ne se connecte à PostgreSQL.
+- `npm.cmd run lint` (`tsc --noEmit`) a réussi après les changements UI de cette recette. `git diff --check` est vérifié avant indexation.
+- Le handler HTTP complet n’a pas été exercé avec une base réelle; les tests couvrent ses règles via helpers isolés, le formulaire, la limite et la primitive transactionnelle existante.
+- Recette manuelle restante : valider le parcours avec les six comptes Web réels sur staging, la reconnexion avec le nouveau mot de passe, le refus avec l’ancien, les sessions parallèles et le parcours obligatoire/admin. Aucun test réel avec base n’a été effectué.
+- Correction ergonomique locale : en-tête compact avec titre et fermeture, annulation à contraste explicite, retrait du padding modal doublé, et bascule automatique vers la page de connexion après confirmation serveur. La page de connexion consomme un marqueur temporaire de succès, jamais un mot de passe.
+- Révocation multiposte : l’incrément global de génération serveur invalide immédiatement les anciennes sessions pour toute nouvelle requête protégée. Le poste courant est nettoyé/redirigé immédiatement; les autres onglets du même navigateur reçoivent l’événement `storage`. Sur un autre appareil, la redirection existante par réponse HTTP 401 attend la prochaine requête authentifiée. Aucun polling/WebSocket/SSE n’est ajouté; un appareil inactif ne peut donc pas être visuellement déconnecté immédiatement sans mécanisme de détection supplémentaire.
+- Le contrôle HTTP complet avec une base réelle n’a pas été qualifié; aucun accès PostgreSQL n’a été effectué et aucune migration n’est nécessaire.
 
 ### Tests et contrôles
 
