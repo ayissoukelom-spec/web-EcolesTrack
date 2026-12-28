@@ -18,4 +18,4 @@ describe('validatePasswordChangeInput', () => {
     expect(validatePasswordChangeInput({ currentPassword: 'OldPass1', newPassword: 'NewPass2', confirmPassword: 'NewPass2' }))
       .toEqual({ ok: true, currentPassword: 'OldPass1', newPassword: 'NewPass2' });
   });
-});\n
+});

@@ -163,6 +163,18 @@ export function resolveSchoolTermByDate<T extends { startDate?: string | null; e
   return { error: 'No school term matches the evaluation date' };
 }
 
+export function resolveRequestedSchoolTermForDate<T extends { id: number; startDate?: string | null; endDate?: string | null }>(
+  terms: T[],
+  requestedTermId: number,
+  evaluationDate: string,
+): { term: T } | { error: 'La période sélectionnée ne correspond pas à la date de l’évaluation.' } {
+  const resolved = resolveSchoolTermByDate(terms, evaluationDate);
+  if ('error' in resolved || resolved.term.id !== requestedTermId) {
+    return { error: 'La période sélectionnée ne correspond pas à la date de l’évaluation.' };
+  }
+  return { term: resolved.term };
+}
+
 export function getPeriodTypeShortName(periodType: string | null | undefined, orderIndex: number, legacyName?: string | null): string {
   if (periodType === 'trimester') return `T${orderIndex}`;
   if (periodType === 'semester') return `S${orderIndex}`;
@@ -256,6 +268,12 @@ export async function resolveSchoolTermForClass(params: {
   if (params.requestedTermId != null) {
     const selected = eligibleTerms.find((term) => term.id === params.requestedTermId);
     if (!selected) return { error: 'Selected term is not compatible with the class cycle' as const };
+    // Some callers only check that a term is available and intentionally pass
+    // an empty date. When a date is supplied, the selected term must contain it.
+    if (params.date.trim() !== '') {
+      const dateMatch = resolveRequestedSchoolTermForDate(eligibleTerms, selected.id, params.date);
+      if ('error' in dateMatch) return dateMatch;
+    }
     return { term: selected, education };
   }
 

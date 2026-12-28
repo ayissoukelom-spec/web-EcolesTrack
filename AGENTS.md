@@ -45,6 +45,13 @@
 - Chaque QR code est vérifié côté serveur contre une référence officielle réellement enregistrée. Une référence inexistante ne doit jamais être validée.
 - Distinguer les états valide, remplacé, révoqué, non reconnu et service temporairement indisponible.
 
+### Évaluations et périodes scolaires
+
+- Une évaluation est rattachée au trimestre ou semestre dont les bornes calendaires contiennent sa date, selon le calendrier de son établissement et de son année scolaire.
+- Un `termId` explicitement fourni doit correspondre à la date de l’évaluation; le serveur refuse une incohérence au lieu de corriger silencieusement le trimestre.
+- La date de saisie ou de publication des notes ne modifie jamais le rattachement de l’évaluation.
+- Préserver les chemins qui vérifient seulement la disponibilité d’une période sans date d’évaluation.
+
 ### Localisation et présence
 
 - Priorité à l’emplacement configuré par le School Admin.

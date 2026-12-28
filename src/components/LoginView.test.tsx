@@ -539,4 +539,5 @@ describe('LoginView', () => {
     localStorage.setItem('ecoletrack_session_expired_message', 'Votre session a expiré. Veuillez vous reconnecter.');
     render(<LoginView onLogin={mockOnLogin} />);
     expect(screen.getByText(/Votre session a expiré/i)).toBeTruthy();
-  });});\n
+  });
+});

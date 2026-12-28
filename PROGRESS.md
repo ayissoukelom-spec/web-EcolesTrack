@@ -2,13 +2,26 @@
 
 Dernière consolidation documentaire : 2026-12-28. Ce fichier consigne les éléments disponibles localement; il ne certifie pas l’état des services Render ni celui des bases distantes.
 
+## Cohérence date d’évaluation et période scolaire — chantier local
+
+- Cause : `resolveSchoolTermForClass` acceptait un `requestedTermId` compatible avec le cycle de classe sans vérifier que la date fournie appartenait à ses bornes.
+- Correction locale : quand un appel fournit une date et un `termId`, le service exige que la date résolve vers ce même terme; sinon il renvoie `La période sélectionnée ne correspond pas à la date de l’évaluation.` La sélection automatique sans `termId` conserve sa résolution par date.
+- Les appelants qui vérifient uniquement la disponibilité d’un terme transmettent encore une date vide et ne sont pas soumis à ce contrôle. Les publications groupées continuent d’imposer qu’un seul terme couvre toute leur période.
+- La correction ne modifie aucune donnée historique, note, bulletin ou instantané et ne requiert aucune migration.
+- Périmètre des fichiers modifiés : `src/lib/educationStructure.ts`, son test unitaire, `AGENTS.md` et ce suivi. Aucun fichier APK ou API mobile visé.
+- Tests ciblés isolés réussis : 98 tests au total — 61 dans `educationStructure`, publications groupées et bulletins mensuels, puis 37 dans `bulletinService`. Les tests de `educationStructure` remplacent le module DB par un mock. Aucun accès PostgreSQL n’a été effectué.
+- Contrôle TypeScript ciblé réussi pour `educationStructure.ts` et son test. Le premier contrôle global a identifié deux TS1127 préexistantes; elles sont corrigées et requalifiées ci-dessous.
+- La vérification de conservation du trimestre à la saisie tardive repose sur le code de la route des notes : les notes référencent l’évaluation et cette route ne met pas à jour son `termId`. Aucune qualification HTTP de cette route avec une base n’a été effectuée.
+- Correction préalable au commit : deux suffixes littéraux `\n` (U+005C U+006E) causaient TS1127 dans `LoginView.test.tsx` et `passwordChangeValidation.test.ts`. Ils étaient déjà présents à l’identique dans `HEAD`; seuls ces suffixes ont été retirés et les fermetures de blocs du premier test ont été remises sur des lignes distinctes, sans changement d’assertion.
+- Tests ciblés réussis : 26 au total — `LoginView.test.tsx` (18) et `passwordChangeValidation.test.ts` (8). `npm.cmd run lint` (`tsc --noEmit`) a ensuite réussi globalement. `git diff --check` réussi.
+- L’utilisateur a validé la correction date/trimestre et ses résultats de tests, puis autorisé le commit et le push normal de ce chantier vers `origin/staging`. Le déploiement automatique staging est autorisé; son état Render n’est pas affirmé ici.
+
 ## État Git courant
 
-- Branche de travail : `development`, HEAD `cae70a04ccf696c943e3c2e3ad3a17e26a0f44c1`.
-- `origin/staging` et `origin/main-corrigee-render` ont été promues au même commit `cae70a04ccf696c943e3c2e3ad3a17e26a0f44c1` le 2026-12-28, selon le fetch final effectué après le push autorisé.
-- Les deux références distantes et `development` sont encore à ce commit de référence avant la publication de ce chantier.
+- Avant le chantier date/trimestre, `development`, `origin/staging` et `origin/main-corrigee-render` étaient à `078a4f92b9e320d8fde22734947223dd428eb76e`, confirmé par fetch ciblé du 2026-12-28.
+- La référence Git de production a donc bien reçu la promotion du changement volontaire de mot de passe. Cela confirme la promotion de branche, pas le commit réellement servi par Render; ce dernier n’a pas été vérifié dans cette intervention.
 - La branche locale historique `main-corrigee-render` n’a pas été modifiée lors de la promotion.
-- Les changements de mot de passe sont locaux et non publiés. Aucun commit, push ou déploiement n’a été effectué pour ce chantier.
+- Le chantier date/trimestre et les corrections TS1127 sont autorisés pour publication vers `origin/staging`; l’état Render reste à confirmer séparément.
 - `Logonew.png` reste non suivi et intact.
 
 ## Corrections de sécurité ciblées — 2026-12-28

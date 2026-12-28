@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { filterAvailableSchoolTerms, getExpectedPeriodTypeForCycle, getPeriodTypeShortName, inferLevelCodeFromClassName, isTermCompatibleWithCycle, normalizeSchoolDate, resolveSchoolPeriodTypeStates, resolveSchoolTermByDate } from './educationStructure';
+import { describe, expect, it, vi } from 'vitest';
+import { filterAvailableSchoolTerms, getExpectedPeriodTypeForCycle, getPeriodTypeShortName, inferLevelCodeFromClassName, isTermCompatibleWithCycle, normalizeSchoolDate, resolveRequestedSchoolTermForDate, resolveSchoolPeriodTypeStates, resolveSchoolTermByDate } from './educationStructure';
+
+vi.mock('../db/index.ts', () => ({ db: {} }));
 
 describe('educationStructure', () => {
   it('maps each cycle to its expected period type', () => {
@@ -193,6 +195,23 @@ describe('educationStructure', () => {
   it('selects the period inclusively on its final day when the evaluation has a time', () => {
     const semester = { id: 7, cycleId: 2, periodType: 'semester', startDate: '2026-09-23', endDate: '2026-09-25' };
     expect(resolveSchoolTermByDate([semester], '2026-09-25T14:30')).toEqual({ term: semester });
+  });
+
+  it('accepts an explicitly selected term when the evaluation date is on either boundary', () => {
+    const term = { id: 7, startDate: '2026-09-01', endDate: '2026-11-30' };
+
+    expect(resolveRequestedSchoolTermForDate([term], 7, '2026-09-01')).toEqual({ term });
+    expect(resolveRequestedSchoolTermForDate([term], 7, '2026-11-30')).toEqual({ term });
+  });
+
+  it('rejects an explicitly selected term when the evaluation date belongs to another term or no term', () => {
+    const firstTerm = { id: 7, startDate: '2026-09-01', endDate: '2026-11-30' };
+    const secondTerm = { id: 8, startDate: '2026-12-01', endDate: '2027-02-28' };
+    const expectedError = { error: 'La période sélectionnée ne correspond pas à la date de l’évaluation.' };
+
+    expect(resolveRequestedSchoolTermForDate([firstTerm, secondTerm], 7, '2026-12-01')).toEqual(expectedError);
+    expect(resolveRequestedSchoolTermForDate([firstTerm, secondTerm], 7, '2027-03-01')).toEqual(expectedError);
+    expect(resolveRequestedSchoolTermForDate([firstTerm], 7, 'not-a-date')).toEqual(expectedError);
   });
 
   it('ignores college trimesters with identical dates for a lycee class', () => {
