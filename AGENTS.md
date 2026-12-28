@@ -15,6 +15,7 @@
 - Appliquer les permissions côté serveur; une restriction d’interface seule ne constitue pas un contrôle d’accès.
 - Ne pas reconstruire un module ni modifier l’architecture sans autorisation et justification.
 - Ne jamais appliquer automatiquement une migration PostgreSQL. L’utilisateur exécute manuellement toute migration après validation.
+- Isoler les tests de toute connexion PostgreSQL réelle, sauf autorisation explicite de l’utilisateur.
 - Ne préparer des scripts SQL qu’après autorisation explicite. Ne jamais accéder aux bases distantes sans autorisation.
 - Ne modifier directement ni la production ni sa configuration. Aucun commit, push ou déploiement sans autorisation explicite.
 - Préserver les fichiers locaux non suivis; ne pas indexer ni supprimer `Logonew.png` sans instruction.
@@ -55,4 +56,4 @@
 
 - Le dépôt contient des migrations Drizzle et des scripts SQL manuels/consolidés. Leur présence ne prouve pas qu’ils ont été exécutés dans un environnement.
 - Vérifier le contexte et les procédures manuelles de l’utilisateur avant de préparer un changement SQL autorisé.
-- `drizzle.config.json` contient un risque d’identifiants PostgreSQL en clair suivi dans Git. Ne jamais afficher, copier ou réutiliser ces valeurs; signaler le risque sans modifier la configuration sans autorisation.
+- Un ancien `drizzle.config.json` racine contenant des identifiants PostgreSQL littéraux a été retiré de l’arbre de travail après confirmation que les scripts du projet utilisent `src/db/drizzle.config.ts`. Son contenu antérieur reste dans l’historique Git jusqu’à un commit autorisé; ne jamais l’afficher ni le réutiliser. S’il a pu être valide, le traiter comme exposé et organiser sa rotation avec le propriétaire DB autorisé. Ne pas réécrire l’historique Git sans autorisation.

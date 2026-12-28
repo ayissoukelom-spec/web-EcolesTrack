@@ -32,6 +32,7 @@ import { db, withNotificationRecipientAccountLock } from './src/db/index.ts';
 import { seedDatabaseIfEmpty, ensureEducationStructureSchema, ensureSchoolClassesTableExists, ensureClassHomeroomAssignmentsTableExists, ensureUsersTableSchema, ensureUserSchoolsTableExists, ensureSchoolsTableSchema, ensureTokenBlacklistTableExists, ensureStudentAcademicYearStatusesTableExists, ensureStudentMatriculesSchema, ensureAbsenceDeclarationsSchema, ensureAbsenceTeachingAssignmentsSchema, verifyRestrictedRuntimeSchema } from './src/db/helpers.ts';
 import { requireAuth, AuthRequest, assertSimulatedAuthConfiguration } from './src/middleware/auth.ts';
 import { buildContentSecurityPolicy } from './src/lib/securityPolicy.ts';
+import { applyApiResponseCachePolicy } from './src/lib/apiResponseCachePolicy.ts';
 import { shouldInitializeDatabaseAtStartup } from './src/lib/startupDatabasePolicy.ts';
 import { resolveActiveSchoolSelection } from './src/lib/activeSchool.ts';
 import { canonicalizeUserPhone, handleLocalLogin } from './src/lib/localLogin.ts';
@@ -2866,6 +2867,7 @@ export async function createApp() {
     }
     next();
   });
+  app.use(applyApiResponseCachePolicy);
 
   // ==========================================
   // AUTH GATE: Require authentication for non-API routes
@@ -8289,7 +8291,7 @@ export async function createApp() {
       const contentType = extension === '.png' ? 'image/png' : 'image/jpeg';
       res.setHeader('Content-Type', contentType);
       res.setHeader('Content-Disposition', `inline; filename="${logoFileName}"`);
-      res.setHeader('Cache-Control', 'private, no-cache');
+      res.setHeader('Cache-Control', 'private, no-store');
       return res.send(logoContent);
     } catch (err: any) {
       console.error('Failed to retrieve school logo:', err);
