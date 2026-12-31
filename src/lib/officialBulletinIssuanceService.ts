@@ -70,6 +70,7 @@ import type {
 } from './bulletinPdfApi.ts';
 import {
   bindOfficialBulletinPdfDataToRenderResources,
+  OfficialBulletinSnapshotProducerError,
   prepareOfficialBulletinSnapshotV1,
   verifyOfficialBulletinSnapshotRenderAssetsV1,
 } from './officialBulletinSnapshotProducer.ts';
@@ -132,6 +133,7 @@ export type OfficialBulletinIssuanceServiceErrorCode =
   | 'OFFICIAL_BULLETIN_ARCHIVE_ATTESTATION_INVALID'
   | 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED'
   | 'OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_DISABLED'
+  | 'OFFICIAL_BULLETIN_SNAPSHOT_INVALID'
   | 'OFFICIAL_BULLETIN_OPERATION_IN_PROGRESS'
   | 'OFFICIAL_BULLETIN_RECTIFICATION_REQUIRED'
   | 'OFFICIAL_BULLETIN_VERSION_REVOKED'
@@ -689,6 +691,8 @@ export interface OfficialBulletinSecureIssuanceInput {
   readonly idempotencyKey: string;
   readonly recoverExisting?: boolean;
   readonly trustedSourceData?: BulletinPdfData;
+  /** Server-created render resources already validated before automatic-operation reservation. */
+  readonly prevalidatedRenderResources?: OfficialBulletinSnapshotRenderResourceInput;
   readonly automaticRequestSha256?: string;
   readonly resume?: {
     readonly preparationId: string;
@@ -2630,6 +2634,8 @@ function officialBulletinRouteErrorStatus(error: OfficialBulletinIssuanceService
       return 403;
     case 'OFFICIAL_BULLETIN_NOT_FOUND':
       return 404;
+    case 'OFFICIAL_BULLETIN_SNAPSHOT_INVALID':
+      return 422;
     case 'OFFICIAL_BULLETIN_ISSUANCE_MISMATCH':
     case 'OFFICIAL_BULLETIN_SOURCE_REQUIRED':
     case 'OFFICIAL_BULLETIN_SOURCE_MISMATCH':
@@ -2690,6 +2696,7 @@ export type OfficialBulletinIssuanceDiagnosticStage =
   | 'finalization';
 
 export type OfficialBulletinIssuanceDiagnosticSubstage =
+  | 'snapshot_preflight'
   | 'render_standard_font_preflight'
   | 'render_descriptor_validation'
   | 'render_font_probe_create'
@@ -2721,6 +2728,7 @@ export type OfficialBulletinIssuanceDiagnosticSubstage =
   | 'render_bundle_deserialize';
 
 const OFFICIAL_BULLETIN_DIAGNOSTIC_SUBSTAGES: ReadonlySet<string> = new Set([
+    'snapshot_preflight',
     'render_standard_font_preflight',
     'render_descriptor_validation',
     'render_font_probe_create',
@@ -4430,6 +4438,64 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
     ?? loadOfficialBulletinQrTokenCipher(environment);
   const loadRenderResources = dependencies.renderResourceLoader
     ?? loadOfficialBulletinSnapshotRenderResources;
+  const prevalidateSnapshot = async (input: {
+    readonly request: AuthRequest;
+    readonly targetSchoolId: number;
+    readonly sourceData: BulletinPdfData;
+    readonly onDiagnosticStage: (stage: OfficialBulletinIssuanceDiagnosticStage, substage?: string) => void;
+  }): Promise<OfficialBulletinSnapshotRenderResourceInput> => {
+    input.onDiagnosticStage('render_resource_archive', 'snapshot_preflight');
+    const actor = assertAuthorizedOfficialBulletinAction({
+      request: input.request,
+      targetSchoolId: input.targetSchoolId,
+      action: 'issue',
+    });
+    const renderResources = await loadRenderResources(input.sourceData, (substage) => {
+      input.onDiagnosticStage('render_resource_archive', substage);
+    });
+    const generatedAtSource = input.sourceData.generatedAt;
+    const generatedAt = generatedAtSource == null
+      ? new Date().toISOString()
+      : typeof generatedAtSource === 'string'
+        ? generatedAtSource
+        : 'invalid-generated-at';
+    const pdfData = bindOfficialBulletinPdfDataToRenderResources({
+      ...input.sourceData,
+      generatedAt,
+    }, renderResources);
+    try {
+      prepareOfficialBulletinSnapshotV1({
+        pdfData,
+        identity: {
+          schoolId: input.targetSchoolId,
+          studentId: input.sourceData.studentId,
+          classId: input.sourceData.classId,
+          academicYearId: input.sourceData.schoolYearId,
+          termId: input.sourceData.termId,
+          sourceBulletinId: input.sourceData.id,
+        },
+        provenance: {
+          authenticatedUserId: actor.userId,
+          accessContext: input.request.user?.accessContext!,
+          schoolId: input.targetSchoolId,
+          simulated: input.request.user?.simulated,
+        },
+        renderResources,
+      });
+    } catch (error) {
+      if (error instanceof OfficialBulletinSnapshotProducerError) {
+        const message = error.path === '$.pdf.average'
+          ? 'La moyenne générale ne peut pas être calculée. Vérifiez les notes retenues avant l’émission officielle.'
+          : 'Les données du bulletin ou les ressources de rendu ne permettent pas de préparer une émission officielle valide.';
+        throw Object.assign(
+          new OfficialBulletinIssuanceServiceError('OFFICIAL_BULLETIN_SNAPSHOT_INVALID', message),
+          { status: 422, producerCode: error.code, producerPath: error.path },
+        );
+      }
+      throw error;
+    }
+    return renderResources;
+  };
   const automaticRuntimeServicesConfigured = (): boolean => Boolean(
     dependencies.encryptedArchive
     && dependencies.dataProvider?.getById
@@ -4824,6 +4890,13 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           }
         }
       }
+      const prevalidatedRenderResources = input.prevalidatedRenderResources
+        ?? (input.resume ? undefined : await prevalidateSnapshot({
+          request: input.request,
+          targetSchoolId: input.targetSchoolId,
+          sourceData,
+          onDiagnosticStage: setDiagnosticStage,
+        }));
       setDiagnosticStage('render_resource_archive', 'render_standard_font_preflight');
       await preflightOfficialBulletinStandardFonts();
       setDiagnosticStage('preparation_reservation_assertion');
@@ -4974,7 +5047,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
       if (preparation.state === 'reserved') {
         if (encryptedRenderCommitment == null) {
           setDiagnosticStage('render_resource_archive', 'render_font_probe_create');
-          renderResources = await loadRenderResources(
+          renderResources = prevalidatedRenderResources ?? await loadRenderResources(
             sourceData,
             (substage) => setDiagnosticStage('render_resource_archive', substage),
           );
@@ -6907,6 +6980,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
       let legacyPreparationRequestSha256: string | undefined;
       let sourceBulletinId = input.sourceBulletinId;
       let trustedSourceData: BulletinPdfData | undefined;
+      let prevalidatedRenderResources: OfficialBulletinSnapshotRenderResourceInput | undefined;
       let matchingReservedPreparation: {
         readonly preparationId: string;
         readonly versionId: number;
@@ -7335,6 +7409,20 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
         };
       }
 
+      if (
+        trustedSourceData
+        && context === null
+        && matchingPreparation === null
+        && matchingIssuance === null
+        && !firstIssuanceSucceeded
+      ) {
+        prevalidatedRenderResources = await prevalidateSnapshot({
+          request: input.request,
+          targetSchoolId: identity.schoolId,
+          sourceData: trustedSourceData,
+          onDiagnosticStage: setDiagnosticStage,
+        });
+      }
       setDiagnosticStage('render_resource_archive', 'render_standard_font_preflight');
       await preflightOfficialBulletinStandardFonts();
       setDiagnosticStage('automatic_operation_assertion');
@@ -7410,6 +7498,7 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           targetSchoolId: identity.schoolId,
           sourceBulletinId,
           trustedSourceData,
+          prevalidatedRenderResources,
           automaticRequestSha256: legacyPreparationRequestSha256 ?? requestSha256,
           idempotencyKey: input.idempotencyKey,
           ...(reservation.decision === 'already_completed'

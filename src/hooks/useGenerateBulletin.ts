@@ -214,13 +214,23 @@ export function useGenerateBulletin() {
     classId: number,
     termId: number,
     schoolId: number,
+    academicYearId: number,
     interrogationBySubject?: InterrogationBySubject,
     onPreflightRejection?: () => void,
   ) => {
+    if (
+      !Number.isSafeInteger(classId) || classId <= 0
+      || !Number.isSafeInteger(termId) || termId <= 0
+      || !Number.isSafeInteger(schoolId) || schoolId <= 0
+      || !Number.isSafeInteger(academicYearId) || academicYearId <= 0
+    ) {
+      setError('Sélectionnez une école, une année, une classe et une période valides.');
+      return null;
+    }
     setLoading(true);
     setError(null);
     setSuccess(null);
-    const scope = `class:${classId}:${termId}${getInterrogationRulesScopeSuffix(interrogationBySubject)}`;
+    const scope = `class:${schoolId}:${academicYearId}:${classId}:${termId}${getInterrogationRulesScopeSuffix(interrogationBySubject)}`;
     const idempotencyKey = getPendingKey(pendingKeys.current, scope);
     try {
       const result = await generateBulletinClass(classId, termId, schoolId, idempotencyKey, interrogationBySubject);
@@ -231,11 +241,23 @@ export function useGenerateBulletin() {
           : `${result.completedCount} bulletin(s) généré(s) avec succès.`);
       } else if (result.status === 'incomplete') {
         const failureCount = result.failedBulletins?.length ?? result.expectedCount - result.completedCount;
+        const hasRequestConflict = result.failedBulletins?.some((failure) => [
+          'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+          'OFFICIAL_BULLETIN_CALCULATION_SOURCE_CHANGED',
+          'OFFICIAL_BULLETIN_CALCULATION_SOURCE_UNAVAILABLE',
+        ].includes(failure.code)) ?? false;
+        if (hasRequestConflict) clearPendingKey(pendingKeys.current, scope);
         const failures = result.failedBulletins?.slice(0, 3)
           .map((failure) => `Élève ${failure.studentId} : ${failure.message}`)
           .join('; ');
         setError(`Génération incomplète : ${result.completedCount}/${result.expectedCount} bulletin(s) généré(s).${failures ? ` ${failureCount} échec(s) : ${failures}` : ''}`);
       } else {
+        const hasRequestConflict = result.failedBulletins?.some((failure) => [
+          'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+          'OFFICIAL_BULLETIN_CALCULATION_SOURCE_CHANGED',
+          'OFFICIAL_BULLETIN_CALCULATION_SOURCE_UNAVAILABLE',
+        ].includes(failure.code)) ?? false;
+        if (hasRequestConflict) clearPendingKey(pendingKeys.current, scope);
         const failures = result.failedBulletins?.slice(0, 3)
           .map((failure) => `Élève ${failure.studentId} : ${failure.message}`)
           .join('; ');

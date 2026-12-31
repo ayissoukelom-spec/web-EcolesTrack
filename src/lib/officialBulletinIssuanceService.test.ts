@@ -14,6 +14,7 @@ import {
   resolveCompletedOfficialBulletinStatus,
 } from './officialBulletinIssuanceService.ts';
 import type { BulletinPdfData } from './bulletinPdfApi.ts';
+import { loadOfficialBulletinSnapshotRenderResources } from './bulletinPdfApi.ts';
 import type {
   OfficialBulletinIssuanceRegistry,
   OfficialBulletinPublicationRegistry,
@@ -196,8 +197,9 @@ function createAutomaticIssuanceHarness(input: {
   readonly history: unknown;
   readonly reservation?: unknown;
   readonly request?: AuthRequest;
+  readonly source?: BulletinPdfData;
 }) {
-  const source = automaticIssuanceSource();
+  const source = input.source ?? automaticIssuanceSource();
   const digest = createOfficialBulletinAcademicFingerprintV2(source);
   const readHistory = vi.fn(async () => input.history);
   const readPreparationRecovery = vi.fn(async () => null);
@@ -224,6 +226,9 @@ function createAutomaticIssuanceHarness(input: {
     throw new Error('Version context should not be read in this test.');
   });
   const dataProviderGetById = vi.fn(async () => source);
+  const renderResourceLoader = vi.fn(async (data: BulletinPdfData) => (
+    loadOfficialBulletinSnapshotRenderResources(data)
+  ));
   const orchestrator = createOfficialBulletinSecureIssuanceOrchestrator({
     issuanceRegistry: { loadVersionContext } as never,
     publicationRegistry: {
@@ -235,6 +240,7 @@ function createAutomaticIssuanceHarness(input: {
     } as never,
     encryptedArchive: {} as never,
     dataProvider: { getById: dataProviderGetById } as never,
+    renderResourceLoader,
     environment: hostedAutomaticIssuanceEnvironment(),
     assertionKeyring: {
       createV2: vi.fn(() => ({ encoded: 'test-assertion' })),
@@ -252,6 +258,7 @@ function createAutomaticIssuanceHarness(input: {
     reservePreparation,
     loadVersionContext,
     dataProviderGetById,
+    renderResourceLoader,
     request: input.request ?? superAdminRequest(),
   };
 }
@@ -832,6 +839,140 @@ describe('official bulletin issuance and rectification', () => {
       resume: { preparationId: newPreparationId },
     });
     expect(harness.reservePreparation).not.toHaveBeenCalled();
+  });
+
+  it('rejects a bulletin without a calculable overall average before reserving any official operation', async () => {
+    const source = {
+      ...automaticIssuanceSource(),
+      average: null,
+      totalPoints: 0,
+      totalCoefficients: 0,
+    };
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([]),
+      source,
+    });
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toMatchObject({
+      code: 'OFFICIAL_BULLETIN_SNAPSHOT_INVALID',
+      status: 422,
+      producerCode: 'INVALID_PDF_VALUE',
+      producerPath: '$.pdf.average',
+      message: 'La moyenne générale ne peut pas être calculée. Vérifiez les notes retenues avant l’émission officielle.',
+    });
+
+    expect(harness.renderResourceLoader).toHaveBeenCalledOnce();
+    expect(harness.reserveAutomaticOperation).not.toHaveBeenCalled();
+    expect(harness.reservePreparation).not.toHaveBeenCalled();
+  });
+
+  it('allows a corrected generation with the same idempotency key after prevalidation rejected without a reservation', async () => {
+    const invalidSource = {
+      ...automaticIssuanceSource(),
+      average: null,
+      totalPoints: 0,
+      totalCoefficients: 0,
+    };
+    const validSource = automaticIssuanceSource();
+    const harness = createAutomaticIssuanceHarness({
+      history: automaticIssuanceHistory([]),
+    });
+    vi.mocked(harness.dataProviderGetById)
+      .mockResolvedValueOnce(invalidSource)
+      .mockResolvedValueOnce(validSource);
+    const handoff = new Error('Stop after the corrected request reservation handoff.');
+    const issueFirst = vi.spyOn(harness.orchestrator, 'issueFirst').mockRejectedValue(handoff);
+    const request = {
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    };
+
+    await expect(harness.orchestrator.issueAutomatically(request)).rejects.toMatchObject({
+      code: 'OFFICIAL_BULLETIN_SNAPSHOT_INVALID',
+      producerPath: '$.pdf.average',
+    });
+    expect(harness.reserveAutomaticOperation).not.toHaveBeenCalled();
+
+    await expect(harness.orchestrator.issueAutomatically(request)).rejects.toBe(handoff);
+    expect(harness.reserveAutomaticOperation).toHaveBeenCalledOnce();
+    expect(issueFirst).toHaveBeenCalledOnce();
+  });
+
+  it('prevalidates the overall average but permits a subject without a mark when the bulletin remains valid', async () => {
+    const source = {
+      ...automaticIssuanceSource(),
+      average: 12,
+      totalPoints: 12,
+      totalCoefficients: 1,
+      lines: [
+        {
+          id: 1,
+          bulletinId: 41,
+          subjectId: 1,
+          subjectName: 'Mathématiques',
+          coefficient: 1,
+          average: 12,
+          rank: 1,
+          teacherName: null,
+          teacherLastName: null,
+          teacherFirstNames: null,
+          interrogation: null,
+          devoir: null,
+          composition: null,
+          classAverage: null,
+          teacherComment: null,
+        },
+        {
+          id: 2,
+          bulletinId: 41,
+          subjectId: 2,
+          subjectName: 'Histoire',
+          coefficient: null,
+          average: null,
+          rank: null,
+          teacherName: null,
+          teacherLastName: null,
+          teacherFirstNames: null,
+          interrogation: null,
+          devoir: null,
+          composition: null,
+          classAverage: null,
+          teacherComment: null,
+        },
+      ],
+      subjectGroups: [{ subjectTypeId: null, subjectTypeName: 'Matières générales', sortOrder: 0, lines: [] }],
+    } satisfies BulletinPdfData;
+    source.subjectGroups[0].lines = source.lines;
+    const harness = createAutomaticIssuanceHarness({ history: automaticIssuanceHistory([]), source });
+    const handoff = new Error('Stop after the prevalidated reservation handoff.');
+    const issueFirst = vi.spyOn(harness.orchestrator, 'issueFirst').mockRejectedValue(handoff);
+
+    await expect(harness.orchestrator.issueAutomatically({
+      request: harness.request,
+      targetSchoolId: 5,
+      studentId: 12,
+      academicYearId: 3,
+      termId: 2,
+      sourceBulletinId: 41,
+      idempotencyKey: automaticIdempotencyKey,
+    })).rejects.toBe(handoff);
+
+    expect(harness.reserveAutomaticOperation).toHaveBeenCalledOnce();
+    expect(issueFirst).toHaveBeenCalledOnce();
+    expect(issueFirst.mock.calls[0]?.[0].prevalidatedRenderResources).toBeDefined();
   });
 
   it('does not read a version for an abandoned preparation', async () => {

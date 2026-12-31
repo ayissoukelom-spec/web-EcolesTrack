@@ -149,7 +149,7 @@ describe('useGenerateBulletin', () => {
 
     let generated: Awaited<ReturnType<typeof generateBulletinClass>> | null = null;
     await act(async () => {
-      generated = await result.current.runClass(4, 8, 21);
+      generated = await result.current.runClass(4, 8, 21, 3);
     });
 
     expect(generated?.bulletins).toHaveLength(13);
@@ -161,6 +161,85 @@ describe('useGenerateBulletin', () => {
       undefined,
     );
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('scopes a class request key by school, academic year, class and period', async () => {
+    vi.mocked(generateBulletinClass).mockRejectedValue(new Error('temporary failure'));
+    const { result } = renderHook(() => useGenerateBulletin());
+
+    await act(async () => {
+      await result.current.runClass(4, 8, 21, 3);
+      await result.current.runClass(4, 8, 22, 3);
+      await result.current.runClass(4, 8, 21, 4);
+      await result.current.runClass(4, 9, 21, 3);
+      await result.current.runClass(5, 8, 21, 3);
+      await result.current.runClass(4, 8, 21, 3, {
+        'subject:12': { mode: 'best_n', count: 1 },
+      });
+    });
+
+    const keys = vi.mocked(generateBulletinClass).mock.calls.map((call) => call[3]);
+    expect(new Set(keys).size).toBe(6);
+  });
+
+  it('reuses a class key for a partial retry and rotates it after an explicit server idempotency conflict', async () => {
+    const classMock = vi.mocked(generateBulletinClass);
+    classMock
+      .mockResolvedValueOnce({
+        generationId: 21,
+        status: 'incomplete',
+        expectedCount: 2,
+        completedCount: 1,
+        bulletinIds: [110],
+        bulletins: [{ id: 110, studentId: 10 }],
+        failedBulletins: [{
+          studentId: 11,
+          code: 'OFFICIAL_BULLETIN_GENERATION_FAILED',
+          message: 'Échec technique.',
+        }],
+      })
+      .mockResolvedValueOnce({
+        generationId: 21,
+        status: 'completed',
+        expectedCount: 2,
+        completedCount: 2,
+        bulletinIds: [110, 111],
+        bulletins: [{ id: 110, studentId: 10 }, { id: 111, studentId: 11 }],
+      })
+      .mockResolvedValueOnce({
+        generationId: 21,
+        status: 'failed',
+        expectedCount: 2,
+        completedCount: 0,
+        bulletinIds: [],
+        bulletins: [],
+        failedBulletins: [{
+          studentId: 11,
+          code: 'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+          message: 'Cette demande ne correspond plus aux paramètres précédents.',
+        }],
+      })
+      .mockResolvedValueOnce({
+        generationId: 22,
+        status: 'completed',
+        expectedCount: 2,
+        completedCount: 2,
+        bulletinIds: [110, 111],
+        bulletins: [{ id: 110, studentId: 10 }, { id: 111, studentId: 11 }],
+      });
+    const { result } = renderHook(() => useGenerateBulletin());
+
+    await act(async () => {
+      await result.current.runClass(4, 8, 21, 3);
+      await result.current.runClass(4, 8, 21, 3);
+    });
+    expect(classMock.mock.calls[0]?.[3]).toBe(classMock.mock.calls[1]?.[3]);
+
+    await act(async () => {
+      await result.current.runClass(4, 8, 21, 3);
+      await result.current.runClass(4, 8, 21, 3);
+    });
+    expect(classMock.mock.calls[2]?.[3]).not.toBe(classMock.mock.calls[1]?.[3]);
   });
 
   it('clears only the preflight UI marker and reuses the same key through uncertain retries', async () => {
@@ -183,17 +262,17 @@ describe('useGenerateBulletin', () => {
     const { result } = renderHook(() => useGenerateBulletin());
 
     await act(async () => {
-      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+      await result.current.runClass(4, 8, 21, 3, undefined, onPreflightRejection);
     });
     expect(onPreflightRejection).toHaveBeenCalledOnce();
 
     await act(async () => {
-      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+      await result.current.runClass(4, 8, 21, 3, undefined, onPreflightRejection);
     });
     expect(onPreflightRejection).toHaveBeenCalledOnce();
 
     await act(async () => {
-      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+      await result.current.runClass(4, 8, 21, 3, undefined, onPreflightRejection);
     });
 
     const keys = classMock.mock.calls.map((call) => call[3]);
@@ -217,10 +296,10 @@ describe('useGenerateBulletin', () => {
     const { result } = renderHook(() => useGenerateBulletin());
 
     await act(async () => {
-      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+      await result.current.runClass(4, 8, 21, 3, undefined, onPreflightRejection);
     });
     await act(async () => {
-      await result.current.runClass(4, 8, 21, undefined, onPreflightRejection);
+      await result.current.runClass(4, 8, 21, 3, undefined, onPreflightRejection);
     });
 
     expect(onPreflightRejection).not.toHaveBeenCalled();

@@ -1600,6 +1600,26 @@ export const registerBulletinGenerateRoute = (
       && /^OFFICIAL_BULLETIN_[A-Z0-9_]{1,48}$/.test(record.code)
       ? record.code
       : null;
+    const allowedProducerCodes = new Set([
+      'IDENTITY_MISMATCH',
+      'INVALID_PROVENANCE',
+      'INVALID_PDF_VALUE',
+      'INCONSISTENT_PDF_LINES',
+      'MISSING_PDF_SUBJECT_GROUPS',
+      'MISSING_LOGO_BYTES',
+      'UNEXPECTED_LOGO_BYTES',
+      'INVALID_LOGO_BYTES',
+      'MISSING_RENDER_RESOURCE',
+      'INVALID_RENDER_RESOURCE',
+    ]);
+    const producerCode = typeof record?.producerCode === 'string'
+      && allowedProducerCodes.has(record.producerCode)
+      ? record.producerCode
+      : null;
+    const producerPath = typeof record?.producerPath === 'string'
+      && /^\$(?:\.(?:input|provenance|pdf|renderResources))(?:\.[A-Za-z][A-Za-z0-9]*|\[\d{1,4}\]){0,8}$/.test(record.producerPath)
+      ? record.producerPath
+      : null;
     const safeStage = stage && /^[a-z][a-z0-9_]{0,63}$/.test(stage) ? stage : null;
     const safeSubstage = substage && /^[a-z][a-z0-9_]{0,63}$/.test(substage)
       ? substage
@@ -1623,6 +1643,8 @@ export const registerBulletinGenerateRoute = (
         : null,
       exceptionType: diagnostics?.exceptionCategory ?? safeExceptionType,
       diagnosticId,
+      ...(producerCode ? { producerCode } : {}),
+      ...(producerPath ? { producerPath } : {}),
       ...(diagnostics?.systemError ?? {}),
       ...(diagnostics?.storageError ?? {}),
       ...(diagnostics?.cause ? { cause: diagnostics.cause } : {}),

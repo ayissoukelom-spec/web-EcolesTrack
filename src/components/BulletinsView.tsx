@@ -1809,6 +1809,17 @@ export default function BulletinsView({
       return;
     }
 
+    const academicYearId = Number(selectedGenerateClass?.academicYearId);
+    if (
+      !selectedGenerateClass
+      || selectedGenerateClass.id !== classId
+      || !Number.isSafeInteger(academicYearId)
+      || academicYearId <= 0
+    ) {
+      generateHook.setError('Selectionnez une classe et une annee scolaire valides pour la generation en lot.');
+      return;
+    }
+
     if (!Number.isInteger(termId) || termId <= 0) {
       generateHook.setError('Selectionnez une période valide pour la generation en lot.');
       return;
@@ -1820,7 +1831,7 @@ export default function BulletinsView({
       return;
     }
 
-    const generationScopeKey = `${schoolId}:${classId}:${termId}`;
+    const generationScopeKey = `${schoolId}:${academicYearId}:${classId}:${termId}`;
     const hadPendingGeneration = pendingClassGenerationScopes[generationScopeKey] === true;
     if (automaticIssuanceMode === true) {
       setPendingClassGenerationScopes((current) => ({
@@ -1832,6 +1843,7 @@ export default function BulletinsView({
       classId,
       termId,
       schoolId,
+      academicYearId,
       classicInterrogationRules,
       () => {
         if (hadPendingGeneration) return;

@@ -2534,6 +2534,8 @@ describe('registerBulletinGenerateRoute', () => {
       throw Object.assign(new Error('private assertion and snapshot payload'), {
         code: 'ECONNRESET',
         syscall: 'connect',
+        producerCode: 'MISSING_PDF_SUBJECT_GROUPS',
+        producerPath: '$.pdf.subjectGroups',
       });
     });
 
@@ -2580,6 +2582,8 @@ describe('registerBulletinGenerateRoute', () => {
         diagnosticId: 'render_nonce_reservation_failed',
         systemCode: 'ECONNRESET',
         syscall: 'connect',
+        producerCode: 'MISSING_PDF_SUBJECT_GROUPS',
+        producerPath: '$.pdf.subjectGroups',
       });
       expect(JSON.stringify(log)).not.toContain('private assertion and snapshot payload');
       expect(JSON.stringify(log)).not.toContain('00000000-0000-4000-8000-000000000010');

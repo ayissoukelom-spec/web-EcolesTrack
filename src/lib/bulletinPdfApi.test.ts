@@ -2905,6 +2905,67 @@ async function prepareBulletinWithStandardFontResources(
   });
 }
 
+describe('prévalidation du snapshot officiel sans notes', () => {
+  it('identifie une moyenne générale absente comme cause de rejet avec son chemin exact', async () => {
+    const sourceWithoutAnyNote: BulletinPdfData = {
+      ...snapshotData,
+      average: null,
+      totalPoints: 0,
+      totalCoefficients: 0,
+      rank: null,
+      lines: [{
+        ...snapshotData.lines[0],
+        coefficient: null,
+        average: null,
+        rank: null,
+      }],
+    };
+
+    await expect(prepareBulletinWithStandardFontResources(sourceWithoutAnyNote)).rejects.toMatchObject({
+      name: 'OfficialBulletinSnapshotProducerError',
+      code: 'INVALID_PDF_VALUE',
+      path: '$.pdf.average',
+    });
+  });
+
+  it('accepte une matière sans note lorsque le bulletin possède une moyenne générale calculable', async () => {
+    const sourceWithOneUnscoredSubject: BulletinPdfData = {
+      ...snapshotData,
+      average: 12,
+      totalPoints: 12,
+      totalCoefficients: 1,
+      lines: [
+        {
+          ...snapshotData.lines[0],
+          id: 1,
+          subjectName: 'Mathématiques',
+          coefficient: 1,
+          average: 12,
+          rank: 1,
+        },
+        {
+          ...snapshotData.lines[0],
+          id: 2,
+          subjectName: 'Histoire',
+          coefficient: null,
+          average: null,
+          rank: null,
+        },
+      ],
+    };
+
+    await expect(prepareBulletinWithStandardFontResources(sourceWithOneUnscoredSubject))
+      .resolves.toMatchObject({
+        snapshot: {
+          pdf: {
+            average: { value: '12.00' },
+            subjectGroups: [{ lines: [{ average: { value: '12.00' } }, { average: null }] }],
+          },
+        },
+      });
+  });
+});
+
 function makeVerifiedSuperAdminContext(userId: number) {
   const candidate = {
     sessionId: `bulletin-snapshot-test-${userId}`,
