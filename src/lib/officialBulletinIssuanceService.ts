@@ -2663,6 +2663,7 @@ type OfficialBulletinRouteDiagnosticPhase =
   | 'duplicate_issuance'
   | 'issuance_status_read'
   | 'official_history_read'
+  | 'preparation_recovery_status'
   | 'preparation_abandon'
   | 'official_pdf_download';
 
@@ -3372,6 +3373,107 @@ export function registerOfficialBulletinSecureIssuanceRoutes(
         response.json(projectedHistory);
       } catch (error) {
         sendOfficialBulletinRouteError(request, response, error, 'official_history_read');
+      }
+    },
+  );
+
+  app.get(
+    '/api/official-bulletins/preparations/:preparationId/recovery-status',
+    verifyMiddleware,
+    administrativeRoles,
+    async (request, response) => {
+      const targetSchoolId = parsePositiveSafeInteger(request.query.schoolId);
+      const studentId = parsePositiveSafeInteger(request.query.studentId);
+      const academicYearId = parsePositiveSafeInteger(request.query.academicYearId);
+      const termId = parsePositiveSafeInteger(request.query.termId);
+      const preparationId = request.params.preparationId;
+      if (
+        targetSchoolId === undefined
+        || studentId === undefined
+        || academicYearId === undefined
+        || termId === undefined
+        || typeof preparationId !== 'string'
+        || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(preparationId)
+      ) {
+        response.status(400).json({
+          error: 'A complete bulletin identity and preparation identifier are required.',
+          code: 'INVALID_OFFICIAL_BULLETIN_REQUEST',
+        });
+        return;
+      }
+
+      try {
+        if (!dependencies.recoveryReader) {
+          throw new OfficialBulletinIssuanceServiceError(
+            'OFFICIAL_BULLETIN_RECOVERY_UNAVAILABLE',
+            'The official preparation recovery reader is not configured.',
+          );
+        }
+        const history = await dependencies.recoveryReader.readHistory({
+          request: getRequest(request),
+          targetSchoolId,
+          studentId,
+          academicYearId,
+          termId,
+        });
+        if (history == null) {
+          throw new OfficialBulletinIssuanceServiceError(
+            'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+            'The official preparation history could not be confirmed.',
+          );
+        }
+        const historyRecord = parseRecoveryObject(history, 'official bulletin history');
+        const preparations = historyRows(historyRecord.preparations, 'preparations');
+        const preparation = preparations.find((row) => row.preparationId === preparationId);
+        if (
+          !preparation
+          || typeof preparation.preparationKey !== 'string'
+          || typeof preparation.requestSha256 !== 'string'
+        ) {
+          throw new OfficialBulletinIssuanceServiceError(
+            'OFFICIAL_BULLETIN_NOT_FOUND',
+            'No preparation matching this authorized bulletin identity was found.',
+          );
+        }
+        const recovery = await dependencies.recoveryReader.readPreparation({
+          request: getRequest(request),
+          targetSchoolId,
+          studentId,
+          academicYearId,
+          termId,
+          preparationId,
+          preparationKey: preparation.preparationKey,
+          requestSha256: preparation.requestSha256,
+        });
+        const recoveryRecord = parseRecoveryObject(recovery, 'preparation recovery status');
+        const recoveryPreparation = parseRecoveryObject(
+          recoveryRecord.preparation,
+          'preparation recovery identity',
+        );
+        if (
+          recoveryPreparation.preparationId !== preparationId
+          || parseRegistryInteger(recoveryPreparation.schoolId, 'preparation school ID') !== targetSchoolId
+          || parseRegistryInteger(recoveryPreparation.studentId, 'preparation student ID') !== studentId
+          || parseRegistryInteger(recoveryPreparation.academicYearId, 'preparation academic year ID') !== academicYearId
+          || parseRegistryInteger(recoveryPreparation.termId, 'preparation term ID') !== termId
+        ) {
+          throw new OfficialBulletinIssuanceServiceError(
+            'OFFICIAL_BULLETIN_SCOPE_MISMATCH',
+            'The preparation recovery status is outside the requested bulletin identity.',
+          );
+        }
+        const nonceReservations = Array.isArray(recoveryRecord.renderNonceReservations)
+          ? recoveryRecord.renderNonceReservations
+          : [];
+        response.setHeader('Cache-Control', 'private, no-store');
+        response.json({
+          state: recoveryPreparation.state,
+          renderArchiveCommitted: recoveryRecord.renderArchiveCommitment != null,
+          renderArchiveProofRecorded: recoveryRecord.renderArchiveProof != null,
+          renderNonceReservationCount: nonceReservations.length,
+        });
+      } catch (error) {
+        sendOfficialBulletinRouteError(request, response, error, 'preparation_recovery_status');
       }
     },
   );

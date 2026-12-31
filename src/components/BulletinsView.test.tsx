@@ -11,6 +11,8 @@ import type { BulletinDetail, BulletinListItem, Evaluation } from '../types.ts';
 const mockRole = vi.hoisted(() => ({ value: 'super_admin' }));
 const mockResetBulletinDetail = vi.hoisted(() => vi.fn());
 const mockBulletinItems = vi.hoisted(() => ({ value: [] as BulletinListItem[] }));
+const mockBulletinDetail = vi.hoisted(() => ({ value: null as BulletinDetail | null }));
+const mockResetIndividualGenerationKeys = vi.hoisted(() => vi.fn());
 const mockRunOfficialMany = vi.hoisted(() => vi.fn());
 const mockRunMonthly = vi.hoisted(() => vi.fn());
 const mockRunClassic = vi.hoisted(() => vi.fn());
@@ -41,13 +43,14 @@ vi.mock('../hooks/useBulletinsList.ts', () => ({
     loading: false,
     error: null,
     setError: vi.fn(),
+    setSuccess: vi.fn(),
     refresh: vi.fn(),
   }),
 }));
 
 vi.mock('../hooks/useBulletinDetail.ts', () => ({
   useBulletinDetail: () => ({
-    detail: null,
+    detail: mockBulletinDetail.value,
     loading: false,
     error: null,
     setError: vi.fn(),
@@ -66,6 +69,7 @@ vi.mock('../hooks/useGenerateBulletin.ts', () => ({
     run: mockRunClassic,
     runMany: vi.fn(),
     runClass: mockRunClass,
+    resetIndividualGenerationKeys: mockResetIndividualGenerationKeys,
     runMonthly: mockRunMonthly,
     hasPendingMonthlyGeneration: mockHasPendingMonthlyGeneration,
   }),
@@ -80,6 +84,7 @@ vi.mock('../hooks/useDownloadBulletinPDF.ts', () => ({
     error: null,
     isDownloading: () => false,
     setError: vi.fn(),
+    setSuccess: vi.fn(),
     run: vi.fn(),
     runMany: vi.fn(),
     runOfficialMany: mockRunOfficialMany,
@@ -112,6 +117,8 @@ describe('BulletinsView', () => {
     mockHasPendingMonthlyGeneration.mockReset().mockReturnValue(false);
     mockRole.value = 'super_admin';
     mockBulletinItems.value = [];
+    mockBulletinDetail.value = null;
+    mockResetIndividualGenerationKeys.mockReset();
     vi.mocked(fetchBulletinDetail).mockReset();
     vi.mocked(apiFetch).mockReset().mockImplementation(async (endpoint: string) => {
       if (endpoint === '/api/bulletins/generation-mode') {
@@ -1224,6 +1231,245 @@ describe('BulletinsView', () => {
     expect(screen.getByText('Chargement des évaluations et des notes…')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Générer le bulletin' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Générer la classe (1)' })).toBeDisabled();
+  });
+
+  it('offers a server-confirmed retry for an interrupted official preparation after reload', async () => {
+    mockBulletinDetail.value = {
+      id: 900,
+      studentId: 889,
+      classId: 61,
+      schoolYearId: 2,
+      termId: 9,
+      schoolId: 21,
+      studentName: 'Eleve Test',
+      className: '5eme',
+      schoolYearName: '2026-2027',
+      termName: 'Trimestre 3',
+      average: null,
+      rank: null,
+      mention: null,
+      appreciation: null,
+      generatedAt: null,
+      createdAt: null,
+      updatedAt: null,
+      totalPoints: 0,
+      totalCoefficients: 0,
+      absences: 0,
+      retards: 0,
+      lines: [],
+    } as BulletinDetail;
+    vi.mocked(apiFetch).mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/bulletins/generation-mode') return { automaticIssuanceEnabled: true } as any;
+      if (endpoint === '/api/official-bulletins/issuances/availability') {
+        return { canReadHistory: true, canIssue: true, issueCode: null } as any;
+      }
+      if (endpoint.startsWith('/api/official-bulletins/history?')) {
+        return {
+          state: 'not_finalized',
+          officialBulletinId: null,
+          versions: [],
+          events: [],
+          issuances: [],
+          preparations: [{
+            preparationId: '71a66e28-cc05-4b16-aa14-4f4eba7c7783',
+            state: 'reserved',
+            createdAt: '2026-12-31T13:37:44Z',
+            closureReasonCode: null,
+            canResumeByCurrentActor: true,
+            canAbandonByCurrentActor: false,
+          }],
+        } as any;
+      }
+      if (endpoint === '/api/official-bulletins/issuances/first/recover') {
+        return { status: 'completed', resumed: true } as any;
+      }
+      return [] as any;
+    });
+
+    render(
+      <BulletinsView
+        schoolsList={[{ id: 21, name: 'Ecole test' }]}
+        schoolFilterId={21}
+        classesList={[{ id: 61, schoolId: null, academicYearId: 2, name: '5eme' }]}
+        studentsList={[{ id: 889, schoolId: 21, classId: 61, className: '5eme', firstName: 'Test', lastName: 'Eleve' }]}
+        evaluationsList={[]}
+        gradesList={[]}
+      />,
+    );
+
+    const resumeButton = await screen.findByRole('button', { name: 'Reprendre cette préparation' });
+    fireEvent.click(resumeButton);
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(
+      '/api/official-bulletins/issuances/first/recover',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ targetSchoolId: 21, sourceBulletinId: 900 }),
+      }),
+    ));
+  });
+
+  it('shows audited abandonment only to a Super Admin and resets that student retry key after server success', async () => {
+    mockRole.value = 'school_admin';
+    mockBulletinDetail.value = {
+      id: 901,
+      studentId: 889,
+      classId: 61,
+      schoolYearId: 2,
+      termId: 9,
+      schoolId: 21,
+      studentName: 'Eleve Test',
+      className: '5eme',
+      schoolYearName: '2026-2027',
+      termName: 'Trimestre 3',
+      average: null,
+      rank: null,
+      mention: null,
+      appreciation: null,
+      generatedAt: null,
+      createdAt: null,
+      updatedAt: null,
+      totalPoints: 0,
+      totalCoefficients: 0,
+      absences: 0,
+      retards: 0,
+      lines: [],
+    } as BulletinDetail;
+    vi.mocked(apiFetch).mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/bulletins/generation-mode') return { automaticIssuanceEnabled: true } as any;
+      if (endpoint === '/api/official-bulletins/issuances/availability') {
+        return { canReadHistory: true, canIssue: true, issueCode: null } as any;
+      }
+      if (endpoint.startsWith('/api/official-bulletins/history?')) {
+        return {
+          state: 'not_finalized',
+          officialBulletinId: null,
+          versions: [],
+          events: [],
+          issuances: [],
+          preparations: [{
+            preparationId: '71a66e28-cc05-4b16-aa14-4f4eba7c7783',
+            state: 'reserved',
+            createdAt: '2026-12-31T13:37:44Z',
+            closureReasonCode: null,
+            canResumeByCurrentActor: false,
+            canAbandonByCurrentActor: true,
+          }],
+        } as any;
+      }
+      if (endpoint.includes('/recovery-status?')) {
+        return {
+          state: 'reserved',
+          renderArchiveCommitted: true,
+          renderArchiveProofRecorded: true,
+          renderNonceReservationCount: 1,
+        } as any;
+      }
+      return [] as any;
+    });
+    const props = {
+      schoolsList: [{ id: 1, name: 'Ecole test' }],
+      schoolFilterId: 1,
+      classesList: [{ id: 61, schoolId: null, academicYearId: 2, name: '5eme' }],
+      studentsList: [{ id: 889, schoolId: 1, classId: 61, className: '5eme', firstName: 'Test', lastName: 'Eleve' }],
+      evaluationsList: [],
+      gradesList: [],
+    };
+    const { rerender } = render(<BulletinsView {...props} />);
+
+    await screen.findByText(/Préparation officielle à traiter/);
+    expect(screen.queryByRole('button', { name: 'Abandonner avec audit' })).not.toBeInTheDocument();
+
+    mockRole.value = 'super_admin';
+    props.schoolFilterId = 21;
+    rerender(<BulletinsView {...props} />);
+    const abandonButton = await screen.findByRole('button', { name: 'Abandonner avec audit' });
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    fireEvent.click(abandonButton);
+
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(
+      expect.stringContaining('/api/official-bulletins/preparations/71a66e28-cc05-4b16-aa14-4f4eba7c7783/recovery-status?'),
+    ));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('archive chiffrée'));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(
+      '/api/official-bulletins/preparations/71a66e28-cc05-4b16-aa14-4f4eba7c7783/abandon',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          targetSchoolId: 21,
+          studentId: 889,
+          academicYearId: 2,
+          termId: 9,
+          reasonCode: 'SOURCE_DATA_INVALID',
+        }),
+      }),
+    ));
+    expect(mockResetIndividualGenerationKeys).toHaveBeenCalledWith(889, 9);
+    confirm.mockRestore();
+  });
+
+  it('does not offer abandonment for a completed official preparation', async () => {
+    mockBulletinDetail.value = {
+      id: 902,
+      studentId: 890,
+      classId: 61,
+      schoolYearId: 2,
+      termId: 9,
+      schoolId: 21,
+      studentName: 'Eleve Test',
+      className: '5eme',
+      schoolYearName: '2026-2027',
+      termName: 'Trimestre 3',
+      average: 15,
+      rank: 1,
+      mention: 'Bien',
+      appreciation: null,
+      generatedAt: '2026-12-31T13:37:44Z',
+      createdAt: '2026-12-31T13:37:44Z',
+      updatedAt: '2026-12-31T13:37:44Z',
+      totalPoints: 15,
+      totalCoefficients: 1,
+      absences: 0,
+      retards: 0,
+      lines: [],
+    } as BulletinDetail;
+    vi.mocked(apiFetch).mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/bulletins/generation-mode') return { automaticIssuanceEnabled: true } as any;
+      if (endpoint === '/api/official-bulletins/issuances/availability') {
+        return { canReadHistory: true, canIssue: true, issueCode: null } as any;
+      }
+      if (endpoint.startsWith('/api/official-bulletins/history?')) {
+        return {
+          state: 'issued',
+          officialBulletinId: 65,
+          versions: [{ id: 67, versionNumber: 1, status: 'issued' }],
+          events: [],
+          issuances: [],
+          preparations: [{
+            preparationId: '71a66e28-cc05-4b16-aa14-4f4eba7c7784',
+            state: 'completed',
+            createdAt: '2026-12-31T13:37:44Z',
+            closureReasonCode: null,
+            canResumeByCurrentActor: false,
+            canAbandonByCurrentActor: false,
+          }],
+        } as any;
+      }
+      return [] as any;
+    });
+    render(
+      <BulletinsView
+        schoolsList={[{ id: 21, name: 'Ecole test' }]}
+        schoolFilterId={21}
+        classesList={[{ id: 61, schoolId: null, academicYearId: 2, name: '5eme' }]}
+        studentsList={[{ id: 890, schoolId: 21, classId: 61, className: '5eme', firstName: 'Test', lastName: 'Eleve' }]}
+        evaluationsList={[]}
+        gradesList={[]}
+      />,
+    );
+
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(expect.stringContaining('/api/official-bulletins/history?')));
+    expect(screen.queryByRole('button', { name: 'Abandonner avec audit' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reprendre cette préparation' })).not.toBeInTheDocument();
   });
 
   it('distinguishes loading, empty, and failed student lookups without evaluations or grades', () => {

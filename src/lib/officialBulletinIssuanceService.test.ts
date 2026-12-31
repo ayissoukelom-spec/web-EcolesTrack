@@ -307,6 +307,145 @@ function createFailingOfficialBulletinStatusApp(error: unknown) {
 }
 
 describe('official bulletin issuance and rectification', () => {
+  it('returns only archive-presence indicators for a scoped preparation recovery check', async () => {
+    const preparationId = '71a66e28-cc05-4b16-aa14-4f4eba7c7783';
+    const readHistory = vi.fn(async () => ({
+      preparations: [{
+        preparationId,
+        preparationKey: 'recovery-key',
+        requestSha256: 'a'.repeat(64),
+      }],
+    }));
+    const readPreparation = vi.fn(async () => ({
+      preparation: {
+        preparationId,
+        schoolId: 21,
+        studentId: 889,
+        academicYearId: 2,
+        termId: 9,
+        state: 'reserved',
+      },
+      renderNonceReservations: [{ encryptionKeyId: 'hidden', nonce: 'hidden' }],
+      renderArchiveCommitment: { storageKey: 'must-not-leak' },
+      renderArchiveProof: { ciphertextSha256: 'must-not-leak' },
+    }));
+    const app = express();
+    const verifyForTest: RequestHandler = (req, _res, next) => {
+      (req as AuthRequest).user = superAdminRequest().user;
+      next();
+    };
+    registerOfficialBulletinSecureIssuanceRoutes(
+      app,
+      {
+        orchestrator: null,
+        recoveryReader: { readHistory, readPreparation } as never,
+        encryptedArchive: null,
+      },
+      { verifyMiddleware: verifyForTest },
+    );
+
+    const response = await request(app)
+      .get(`/api/official-bulletins/preparations/${preparationId}/recovery-status?schoolId=21&studentId=889&academicYearId=2&termId=9`);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({
+      state: 'reserved',
+      renderArchiveCommitted: true,
+      renderArchiveProofRecorded: true,
+      renderNonceReservationCount: 1,
+    });
+    expect(JSON.stringify(response.body)).not.toContain('must-not-leak');
+    expect(readPreparation).toHaveBeenCalledWith(expect.objectContaining({
+      targetSchoolId: 21,
+      studentId: 889,
+      academicYearId: 2,
+      termId: 9,
+      preparationId,
+      preparationKey: 'recovery-key',
+      requestSha256: 'a'.repeat(64),
+    }));
+  });
+
+  it('refuses preparation abandonment by a School Admin before invoking the audited closure', async () => {
+    const closePreparation = vi.fn(async () => {});
+    const app = express();
+    app.use(express.json());
+    const verifyForTest: RequestHandler = (req, _res, next) => {
+      (req as AuthRequest).user = schoolAdminRequest(21).user;
+      next();
+    };
+    registerOfficialBulletinSecureIssuanceRoutes(
+      app,
+      {
+        orchestrator: null,
+        recoveryReader: { closePreparation } as never,
+        encryptedArchive: null,
+      },
+      { verifyMiddleware: verifyForTest },
+    );
+
+    const response = await request(app)
+      .post(`/api/official-bulletins/preparations/${reservedPreparationId}/abandon`)
+      .send({
+        targetSchoolId: 21,
+        studentId: 889,
+        academicYearId: 2,
+        termId: 9,
+        reasonCode: 'SOURCE_DATA_INVALID',
+      });
+
+    expect(response.status).toBe(403);
+    expect(closePreparation).not.toHaveBeenCalled();
+  });
+
+  it('rejects recovery status returned for a different school identity', async () => {
+    const preparationId = '71a66e28-cc05-4b16-aa14-4f4eba7c7783';
+    const readPreparation = vi.fn(async () => ({
+      preparation: {
+        preparationId,
+        schoolId: 21,
+        studentId: 889,
+        academicYearId: 2,
+        termId: 9,
+        state: 'reserved',
+      },
+      renderNonceReservations: [],
+      renderArchiveCommitment: null,
+      renderArchiveProof: null,
+    }));
+    const app = express();
+    app.use(express.json());
+    const verifyForTest: RequestHandler = (req, _res, next) => {
+      (req as AuthRequest).user = superAdminRequest().user;
+      next();
+    };
+    registerOfficialBulletinSecureIssuanceRoutes(
+      app,
+      {
+        orchestrator: null,
+        recoveryReader: {
+          readHistory: async () => ({
+            preparations: [{
+              preparationId,
+              preparationKey: 'recovery-key',
+              requestSha256: 'a'.repeat(64),
+            }],
+          }),
+          readPreparation,
+        } as never,
+        encryptedArchive: null,
+      },
+      { verifyMiddleware: verifyForTest },
+    );
+
+    const response = await request(app)
+      .get(`/api/official-bulletins/preparations/${preparationId}/recovery-status?schoolId=22&studentId=889&academicYearId=2&termId=9`);
+
+    expect(response.status).toBe(403);
+    expect(response.body.code).toBe('OFFICIAL_BULLETIN_SCOPE_MISMATCH');
+    expect(readPreparation).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects invalid hosted signing configuration before reading or reserving an operation', async () => {
     const readHistory = vi.fn(async () => null);
     const reserveAutomaticOperation = vi.fn(async () => {

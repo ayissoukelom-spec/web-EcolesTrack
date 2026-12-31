@@ -75,6 +75,25 @@ describe('useGenerateBulletin', () => {
     expect(generateBulletinMock.mock.calls[0]?.[2]).not.toBe(generateBulletinMock.mock.calls[1]?.[2]);
   });
 
+  it('rotates only the individual retry key after an audited preparation abandonment', async () => {
+    const generateBulletinMock = vi.mocked(generateBulletin)
+      .mockRejectedValueOnce(new Error('interrupted after reservation'))
+      .mockResolvedValueOnce({ id: 560 });
+    const { result } = renderHook(() => useGenerateBulletin());
+
+    await act(async () => {
+      await result.current.run(889, 9);
+    });
+    const previousKey = generateBulletinMock.mock.calls[0]?.[2];
+
+    act(() => result.current.resetIndividualGenerationKeys(889, 9));
+
+    await act(async () => {
+      await result.current.run(889, 9);
+    });
+    expect(generateBulletinMock.mock.calls[1]?.[2]).not.toBe(previousKey);
+  });
+
   it('uses a fresh idempotency key for each intentional generation after success', async () => {
     const generateBulletinMock = vi.mocked(generateBulletin)
       .mockResolvedValue({ id: 560 });

@@ -254,6 +254,33 @@ export function useGenerateBulletin() {
     }
   };
 
+  const resetIndividualGenerationKeys = (studentId: number, termId: number): void => {
+    if (!Number.isSafeInteger(studentId) || studentId <= 0
+      || !Number.isSafeInteger(termId) || termId <= 0) return;
+    const scopePrefix = `individual:${studentId}:${termId}`;
+    for (const scope of Array.from(pendingKeys.current.keys())) {
+      if (scope === scopePrefix || scope.startsWith(`${scopePrefix}:rules:`)) {
+        clearPendingKey(pendingKeys.current, scope);
+      }
+    }
+    if (typeof localStorage === 'undefined') return;
+    const storagePrefix = 'ecoletrack_bulletin_generation_key:';
+    try {
+      const keysToRemove: string[] = [];
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const storageKey = localStorage.key(index);
+        if (!storageKey?.startsWith(storagePrefix)) continue;
+        const scope = storageKey.slice(storagePrefix.length);
+        if (scope === scopePrefix || scope.startsWith(`${scopePrefix}:rules:`)) {
+          keysToRemove.push(storageKey);
+        }
+      }
+      keysToRemove.forEach((storageKey) => localStorage.removeItem(storageKey));
+    } catch {
+      // The server remains authoritative; a later request is still checked against the registry.
+    }
+  };
+
   const runMonthly = async (
     mode: 'individual' | 'class',
     scope: string,
@@ -312,6 +339,7 @@ export function useGenerateBulletin() {
     run,
     runMany,
     runClass,
+    resetIndividualGenerationKeys,
     runMonthly,
     hasPendingMonthlyGeneration,
   };

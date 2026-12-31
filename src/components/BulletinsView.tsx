@@ -159,6 +159,15 @@ interface OfficialBulletinHistoryIssuance {
   downloadStatus: string;
 }
 
+interface OfficialBulletinPreparation {
+  preparationId: string;
+  state: 'reserved' | 'prepared' | 'published' | 'completed' | 'abandoned';
+  createdAt: string;
+  closureReasonCode: string | null;
+  canResumeByCurrentActor: boolean;
+  canAbandonByCurrentActor: boolean;
+}
+
 interface OfficialBulletinHistory {
   state: OfficialBulletinHistoryState;
   officialBulletinId: number | null;
@@ -168,6 +177,7 @@ interface OfficialBulletinHistory {
     status: string;
   }>;
   issuances: OfficialBulletinHistoryIssuance[];
+  preparations: OfficialBulletinPreparation[];
 }
 
 type BulletinHistoryType = 'all' | 'classic' | 'monthly';
@@ -372,6 +382,7 @@ function parseOfficialBulletinHistory(value: unknown): OfficialBulletinHistory {
       && !['not_issued_confirmed', 'not_finalized'].includes(String(value.state)))
     || !Array.isArray(value.versions)
     || !Array.isArray(value.issuances)
+    || !Array.isArray(value.preparations)
   ) {
     throw new Error('La réponse d’historique officiel est invalide.');
   }
@@ -411,12 +422,32 @@ function parseOfficialBulletinHistory(value: unknown): OfficialBulletinHistory {
       downloadStatus: entry.downloadStatus,
     };
   });
+  const preparations = value.preparations.map((entry) => {
+    if (!isRecord(entry)
+      || typeof entry.preparationId !== 'string'
+      || !entry.preparationId
+      || !['reserved', 'prepared', 'published', 'completed', 'abandoned'].includes(String(entry.state))
+      || typeof entry.createdAt !== 'string'
+      || !(entry.closureReasonCode === null || typeof entry.closureReasonCode === 'string')
+      || typeof entry.canResumeByCurrentActor !== 'boolean'
+      || typeof entry.canAbandonByCurrentActor !== 'boolean'
+    ) throw new Error('La réponse contient une préparation officielle invalide.');
+    return {
+      preparationId: entry.preparationId,
+      state: entry.state as OfficialBulletinPreparation['state'],
+      createdAt: entry.createdAt,
+      closureReasonCode: typeof entry.closureReasonCode === 'string' ? entry.closureReasonCode : null,
+      canResumeByCurrentActor: entry.canResumeByCurrentActor,
+      canAbandonByCurrentActor: entry.canAbandonByCurrentActor,
+    };
+  });
 
   return {
     state: value.state as OfficialBulletinHistoryState,
     officialBulletinId: identityMissing ? null : value.officialBulletinId as number,
     versions,
     issuances,
+    preparations,
   };
 }
 
@@ -1351,6 +1382,11 @@ export default function BulletinsView({
   const [automaticIssuanceModeError, setAutomaticIssuanceModeError] = useState<string | null>(null);
   const [officialHistory, setOfficialHistory] = useState<OfficialBulletinHistory | null>(null);
   const [officialHistoryState, setOfficialHistoryState] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
+  const [officialHistoryRefreshKey, setOfficialHistoryRefreshKey] = useState(0);
+  const [preparationActionId, setPreparationActionId] = useState<string | null>(null);
+  const [preparationClosureReason, setPreparationClosureReason] = useState<
+    'IRRECOVERABLE_RENDER' | 'SOURCE_DATA_INVALID' | 'POLICY_ABORTED' | 'OTHER'
+  >('SOURCE_DATA_INVALID');
   const officialHistoryScopeRef = useRef<string | null>(null);
   const officialDownloadInFlightRef = useRef(false);
 
@@ -1471,6 +1507,7 @@ export default function BulletinsView({
     officialAvailabilityState,
     officialSchoolId,
     isOfficialAdmin,
+    officialHistoryRefreshKey,
   ]);
 
   useEffect(() => {
@@ -2035,6 +2072,94 @@ export default function BulletinsView({
       }
     }
     await pdfHook.run(selectedId);
+  };
+
+  const handleResumeOfficialPreparation = async (preparation: OfficialBulletinPreparation) => {
+    const detail = detailHook.detail;
+    if (!detail || !officialSchoolId || !preparation.canResumeByCurrentActor) return;
+    setPreparationActionId(preparation.preparationId);
+    pdfHook.setError(null);
+    try {
+      const result = await apiFetch(
+        '/api/official-bulletins/issuances/first/recover',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            targetSchoolId: officialSchoolId,
+            sourceBulletinId: detail.id,
+          }),
+        },
+      ) as { status?: string; resumed?: boolean };
+      if (result.status !== 'completed') {
+        throw new Error('Le serveur n’a pas confirmé la finalisation de la reprise.');
+      }
+      generateHook.setSuccess('La préparation officielle interrompue a été reprise et finalisée.');
+      setOfficialHistoryRefreshKey((current) => current + 1);
+      await listHook.refresh();
+    } catch (error) {
+      pdfHook.setError(officialBulletinErrorMessage(error));
+      setOfficialHistoryRefreshKey((current) => current + 1);
+    } finally {
+      setPreparationActionId(null);
+    }
+  };
+
+  const handleAbandonOfficialPreparation = async (preparation: OfficialBulletinPreparation) => {
+    const detail = detailHook.detail;
+    if (!detail || !officialSchoolId || currentRole !== 'super_admin'
+      || !preparation.canAbandonByCurrentActor
+      || !['reserved', 'prepared'].includes(preparation.state)) return;
+    setPreparationActionId(preparation.preparationId);
+    pdfHook.setError(null);
+    try {
+      const statusParams = new URLSearchParams({
+        schoolId: String(officialSchoolId),
+        studentId: String(detail.studentId),
+        academicYearId: String(detail.schoolYearId),
+        termId: String(detail.termId),
+      });
+      const recoveryStatus = await apiFetch(
+        `/api/official-bulletins/preparations/${encodeURIComponent(preparation.preparationId)}/recovery-status?${statusParams.toString()}`,
+      ) as {
+        state?: string;
+        renderArchiveCommitted?: boolean;
+        renderArchiveProofRecorded?: boolean;
+        renderNonceReservationCount?: number;
+      };
+      if (recoveryStatus.state !== preparation.state
+        || typeof recoveryStatus.renderArchiveCommitted !== 'boolean'
+        || typeof recoveryStatus.renderArchiveProofRecorded !== 'boolean'
+        || !Number.isSafeInteger(recoveryStatus.renderNonceReservationCount)
+        || Number(recoveryStatus.renderNonceReservationCount) < 0) {
+        throw new Error('Le serveur n’a pas confirmé l’état complet de cette préparation; aucun abandon n’a été demandé.');
+      }
+      const archiveSummary = recoveryStatus.renderArchiveCommitted
+        ? `Une archive chiffrée de ressources de rendu${recoveryStatus.renderArchiveProofRecorded ? ' avec preuve de lecture' : ' sans preuve de lecture confirmée'} est enregistrée; elle sera conservée.`
+        : recoveryStatus.renderNonceReservationCount > 0
+          ? `Aucun engagement d’archive n’est enregistré, mais ${recoveryStatus.renderNonceReservationCount} nonce(s) réservé(s) restent brûlés et un objet non engagé peut subsister dans le stockage; aucun objet ne sera supprimé.`
+          : 'Le registre ne montre ni engagement d’archive ni réservation de nonce; l’abandon ne supprime aucun objet du stockage.';
+      if (!window.confirm(
+        `État serveur : ${recoveryStatus.state}. ${archiveSummary} Confirmer l’abandon audité de cette préparation ? Aucune version officielle émise ne sera supprimée.`,
+      )) return;
+      await apiFetch(`/api/official-bulletins/preparations/${encodeURIComponent(preparation.preparationId)}/abandon`, {
+        method: 'POST',
+        body: JSON.stringify({
+          targetSchoolId: officialSchoolId,
+          studentId: detail.studentId,
+          academicYearId: detail.schoolYearId,
+          termId: detail.termId,
+          reasonCode: preparationClosureReason,
+        }),
+      });
+      generateHook.resetIndividualGenerationKeys(detail.studentId, detail.termId);
+      generateHook.setSuccess('La préparation a été abandonnée avec une trace d’audit. Vous pouvez corriger les paramètres puis lancer une nouvelle demande.');
+      setOfficialHistoryRefreshKey((current) => current + 1);
+    } catch (error) {
+      pdfHook.setError(officialBulletinErrorMessage(error));
+      setOfficialHistoryRefreshKey((current) => current + 1);
+    } finally {
+      setPreparationActionId(null);
+    }
   };
 
   const handleDownloadMonthlyPdf = async () => {
@@ -2711,6 +2836,86 @@ export default function BulletinsView({
             });
           }}
         />
+
+        {isOfficialAdmin && officialHistoryState === 'ready' && officialHistory && detailHook.detail
+          && officialHistory.preparations.some((preparation) => (
+            ['reserved', 'prepared', 'published'].includes(preparation.state)
+          )) && (
+          <section
+            className="rounded-2xl border border-amber-200 bg-amber-50 p-4"
+            aria-label="Reprise des préparations officielles"
+            aria-live="polite"
+          >
+            <h3 className="text-sm font-semibold text-amber-950">Préparation officielle à traiter</h3>
+            <p className="mt-1 text-xs text-amber-900">
+              Le registre confirme une préparation non finalisée pour ce bulletin. Une reprise vérifie de nouveau l’identité et les données; aucun nouveau snapshot n’est lié avant cette vérification.
+            </p>
+            <ul className="mt-3 space-y-3">
+              {officialHistory.preparations
+                .filter((preparation) => ['reserved', 'prepared', 'published'].includes(preparation.state))
+                .map((preparation) => (
+                  <li key={preparation.preparationId} className="rounded-xl border border-amber-200 bg-white p-3">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="text-xs text-slate-700">
+                        <span className="font-semibold">État : {preparation.state}</span>
+                        <span className="ml-2 text-slate-500">
+                          Créée le {new Date(preparation.createdAt).toLocaleString('fr-FR')}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {preparation.canResumeByCurrentActor && (
+                          <button
+                            type="button"
+                            disabled={preparationActionId !== null}
+                            onClick={() => void handleResumeOfficialPreparation(preparation)}
+                            className="rounded-lg bg-indigo-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                          >
+                            {preparationActionId === preparation.preparationId ? 'Reprise en cours…' : 'Reprendre cette préparation'}
+                          </button>
+                        )}
+                        {currentRole === 'super_admin'
+                          && ['reserved', 'prepared'].includes(preparation.state)
+                          && preparation.canAbandonByCurrentActor && (
+                          <>
+                            <label className="sr-only" htmlFor={`preparation-close-reason-${preparation.preparationId}`}>
+                              Motif d’abandon de la préparation
+                            </label>
+                            <select
+                              id={`preparation-close-reason-${preparation.preparationId}`}
+                              value={preparationClosureReason}
+                              disabled={preparationActionId !== null}
+                              onChange={(event) => setPreparationClosureReason(
+                                event.target.value as typeof preparationClosureReason,
+                              )}
+                              className="rounded-lg border border-amber-300 bg-white px-2 py-2 text-xs"
+                            >
+                              <option value="SOURCE_DATA_INVALID">Données source invalides</option>
+                              <option value="IRRECOVERABLE_RENDER">Rendu irrécupérable</option>
+                              <option value="POLICY_ABORTED">Interruption selon la politique</option>
+                              <option value="OTHER">Autre motif</option>
+                            </select>
+                            <button
+                              type="button"
+                              disabled={preparationActionId !== null}
+                              onClick={() => void handleAbandonOfficialPreparation(preparation)}
+                              className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-800 disabled:opacity-50"
+                            >
+                              {preparationActionId === preparation.preparationId ? 'Abandon en cours…' : 'Abandonner avec audit'}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    {!preparation.canResumeByCurrentActor && currentRole !== 'super_admin' && (
+                      <p className="mt-2 text-xs text-slate-600">
+                        Cette préparation n’est pas reprenable par votre session. Un Super Admin peut examiner la possibilité d’un abandon audité si le registre l’autorise.
+                      </p>
+                    )}
+                  </li>
+                ))}
+            </ul>
+          </section>
+        )}
 
         <BulletinDetailView
           detail={detailHook.detail}
