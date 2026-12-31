@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   calculateAnnualBulletinResults,
+  buildSubjectTeacherNameMap,
   generateBulletinSnapshot,
   groupBulletinLinesBySubjectType,
   resolveAnnualPeriodScope,
+  resolveSubjectTeacherForBulletin,
   resolveSubjectTeacherName,
   type BulletinLineSnapshotInput,
   type BulletinSnapshotContext,
@@ -814,12 +816,12 @@ describe('generateBulletinSnapshot', () => {
     expect(frenchLine?.rank).toBe(2);
   });
 
-  it('choisit l enseignant principal d une matière par fréquence d affectation et non par la dernière occurrence', () => {
+  it('does not choose an arbitrary teacher when multiple teachers contributed to a subject', () => {
     expect(resolveSubjectTeacherName([7, 8, 7, 9], new Map([
       [7, 'Mme Aline'],
       [8, 'M. Benoit'],
       [9, 'Mme Celine'],
-    ]))).toBe('Mme Aline');
+    ]))).toBeNull();
   });
 
   it('n’exige pas de nom d’enseignant pour une évaluation administrative sans teacherId', () => {
@@ -838,6 +840,93 @@ describe('generateBulletinSnapshot', () => {
       [23, teacherName],
       [12, oldName],
     ]))).not.toBe(oldName);
+  });
+
+  it('uses a unique valid evaluation teacher before a different current assignment', () => {
+    expect(resolveSubjectTeacherForBulletin(
+      [23, 23, null],
+      [12],
+      new Map([[23, 'Teacher from evaluations'], [12, 'Current assignment']]),
+    )).toBe('Teacher from evaluations');
+  });
+
+  it('falls back to one active exact assignment when evaluation teacher ids are absent', () => {
+    expect(resolveSubjectTeacherForBulletin(
+      [null, null, null],
+      [12],
+      new Map([[12, 'Authorized teacher']]),
+    )).toBe('Authorized teacher');
+  });
+
+  it('does not choose between multiple active exact assignments', () => {
+    expect(resolveSubjectTeacherForBulletin(
+      [null, null],
+      [12, 13],
+      new Map([[12, 'Teacher A'], [13, 'Teacher B']]),
+    )).toBeNull();
+  });
+
+  it('does not use an out-of-school evaluation teacher and refuses ambiguous assignments', () => {
+    expect(resolveSubjectTeacherForBulletin(
+      [99],
+      [12, 13],
+      new Map([[12, 'Teacher A'], [13, 'Teacher B']]),
+    )).toBeNull();
+  });
+
+  it('resolves a missing evaluation teacher through one active assignment in the exact school, class, subject and year scope', async () => {
+    const makeQuery = (rows: unknown[]) => {
+      const query: Record<string, any> = {};
+      query.from = vi.fn(() => query);
+      query.innerJoin = vi.fn(() => query);
+      query.where = vi.fn(async () => rows);
+      return query;
+    };
+
+    mockedDb.select.mockReset();
+    mockedDb.select
+      .mockReturnValueOnce(makeQuery([{ subject: 'Math', subjectId: 41, teacherId: null }]))
+      .mockReturnValueOnce(makeQuery([{
+        subjectId: 41,
+        teacherId: 23,
+        name: 'MASSEDA Ghislain',
+        lastName: 'MASSEDA',
+        firstNames: 'Ghislain',
+      }]));
+
+    const result = await buildSubjectTeacherNameMap(13, 57, 8, 2);
+
+    expect(result.get('Math')).toEqual({
+      name: 'MASSEDA Ghislain',
+      lastName: 'MASSEDA',
+      firstNames: 'Ghislain',
+    });
+    expect(mockedDb.select).toHaveBeenCalledTimes(2);
+    mockedDb.select.mockReset();
+  });
+
+  it('leaves the bulletin teacher blank when the exact active subject assignment is ambiguous', async () => {
+    const makeQuery = (rows: unknown[]) => {
+      const query: Record<string, any> = {};
+      query.from = vi.fn(() => query);
+      query.innerJoin = vi.fn(() => query);
+      query.where = vi.fn(async () => rows);
+      return query;
+    };
+
+    mockedDb.select.mockReset();
+    mockedDb.select
+      .mockReturnValueOnce(makeQuery([{ subject: 'Math', subjectId: 41, teacherId: null }]))
+      .mockReturnValueOnce(makeQuery([
+        { subjectId: 41, teacherId: 23, name: 'Teacher A', lastName: 'A', firstNames: null },
+        { subjectId: 41, teacherId: 24, name: 'Teacher B', lastName: 'B', firstNames: null },
+      ]));
+
+    const result = await buildSubjectTeacherNameMap(13, 57, 8, 2);
+
+    expect(result.has('Math')).toBe(false);
+    expect(mockedDb.select).toHaveBeenCalledTimes(2);
+    mockedDb.select.mockReset();
   });
 
   it('retourne null pour le rang si aucune moyenne valide n\'existe', async () => {

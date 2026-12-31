@@ -1307,7 +1307,12 @@ export const createDbBulletinPdfDataProvider = (): BulletinPdfDataProvider => ({
       )
       : new Map<string, { id: number; name: string | null; code: string | null; schoolId: number | null }>();
 
-    const subjectTeacherMap = await buildSubjectTeacherNameMap(header.classId, header.termId);
+    const subjectTeacherMap = await buildSubjectTeacherNameMap(
+      header.studentSchoolId ?? header.classSchoolId ?? 0,
+      header.classId,
+      header.termId,
+      header.schoolYearId,
+    );
 
     const subjectTypeNames = header.studentSchoolId == null
       ? new Map<string, SubjectTypeMetadata>()

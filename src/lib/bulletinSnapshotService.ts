@@ -1,6 +1,6 @@
 import type express from 'express';
 import { createHash } from 'node:crypto';
-import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { requireRole, verifyToken } from '../middleware/auth.ts';
 import studentAccess, { isApprovedClassForSchool } from './studentAccess';
@@ -18,6 +18,7 @@ import {
   schools,
   students,
   subjects,
+  teacherClassSubjects,
   teachers,
   users,
 } from '../db/schema.ts';
@@ -528,58 +529,114 @@ export const resolveSubjectTeacherName = <T>(
   teacherIds: number[],
   teacherNameMap: Map<number, T>,
 ): T | null => {
-  if (!teacherIds || teacherIds.length === 0) return null;
+  const possibleTeacherIds = [...new Set(teacherIds.filter((teacherId) => teacherNameMap.has(teacherId)))];
+  if (possibleTeacherIds.length !== 1) return null;
+  return teacherNameMap.get(possibleTeacherIds[0]) ?? null;
+};
 
-  const counts = new Map<number, number>();
-  for (const teacherId of teacherIds) {
-    if (teacherId == null) continue;
-    counts.set(teacherId, (counts.get(teacherId) ?? 0) + 1);
+export const resolveSubjectTeacherForBulletin = <T>(
+  evaluationTeacherIds: readonly (number | null)[],
+  activeAssignmentTeacherIds: readonly number[],
+  teacherNameMap: Map<number, T>,
+): T | null => {
+  const evaluationTeacherIdsInSchool = [...new Set(
+    evaluationTeacherIds.filter((teacherId): teacherId is number => (
+      Number.isInteger(teacherId) && teacherId > 0 && teacherNameMap.has(teacherId)
+    )),
+  )];
+
+  if (evaluationTeacherIdsInSchool.length > 0) {
+    return resolveSubjectTeacherName(evaluationTeacherIdsInSchool, teacherNameMap);
   }
 
-  const bestTeacher = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
-  if (!bestTeacher) return null;
-
-  return teacherNameMap.get(bestTeacher[0]) ?? null;
+  return resolveSubjectTeacherName([...activeAssignmentTeacherIds], teacherNameMap);
 };
 
 export const buildSubjectTeacherNameMap = async (
+  schoolId: number,
   classId: number,
   termId: number,
+  academicYearId: number,
 ): Promise<Map<string, { name: string; lastName: string | null; firstNames: string | null }>> => {
+  if (![schoolId, classId, termId, academicYearId].every((value) => Number.isInteger(value) && value > 0)) {
+    return new Map();
+  }
+
   const rows = await db
     .select({
       subject: evaluations.subject,
+      subjectId: evaluations.subjectId,
       teacherId: evaluations.teacherId,
     })
     .from(evaluations)
+    .innerJoin(classes, eq(evaluations.classId, classes.id))
+    .innerJoin(schoolTerms, eq(evaluations.termId, schoolTerms.id))
     .where(and(
+      eq(evaluations.schoolId, schoolId),
       eq(evaluations.classId, classId),
       eq(evaluations.termId, termId),
       eq(evaluations.countInBulletin, true),
+      eq(classes.academicYearId, academicYearId),
+      or(isNull(classes.schoolId), eq(classes.schoolId, schoolId)),
+      eq(schoolTerms.academicYearId, academicYearId),
+      or(isNull(schoolTerms.schoolId), eq(schoolTerms.schoolId, schoolId)),
     ));
 
   if (rows.length === 0) {
     return new Map();
   }
 
-  const teacherIds = Array.from(new Set(rows.map((row) => row.teacherId).filter((id): id is number => Number.isInteger(id) && id > 0)));
-  if (teacherIds.length === 0) {
-    return new Map();
-  }
+  const subjectIds = [...new Set(rows
+    .map((row) => row.subjectId)
+    .filter((subjectId): subjectId is number => Number.isInteger(subjectId) && subjectId > 0))];
+  const evaluationTeacherIds = [...new Set(rows
+    .map((row) => row.teacherId)
+    .filter((teacherId): teacherId is number => Number.isInteger(teacherId) && teacherId > 0))];
 
-  const teacherRows = await db
-    .select({
-      teacherId: teachers.id,
-      name: users.name,
-      lastName: users.lastName,
-      firstNames: users.firstNames,
-    })
-    .from(teachers)
-    .innerJoin(users, eq(teachers.userId, users.id))
-    .where(inArray(teachers.id, teacherIds));
+  const directTeacherRows = evaluationTeacherIds.length === 0
+    ? []
+    : await db
+      .select({
+        teacherId: teachers.id,
+        name: users.name,
+        lastName: users.lastName,
+        firstNames: users.firstNames,
+      })
+      .from(teachers)
+      .innerJoin(users, eq(teachers.userId, users.id))
+      .where(and(
+        inArray(teachers.id, evaluationTeacherIds),
+        eq(teachers.schoolId, schoolId),
+        eq(users.isDeleted, false),
+      ));
+
+  const assignmentRows = subjectIds.length === 0
+    ? []
+    : await db
+      .select({
+        subjectId: teacherClassSubjects.subjectId,
+        teacherId: teachers.id,
+        name: users.name,
+        lastName: users.lastName,
+        firstNames: users.firstNames,
+      })
+      .from(teacherClassSubjects)
+      .innerJoin(teachers, eq(teacherClassSubjects.teacherId, teachers.id))
+      .innerJoin(users, eq(teachers.userId, users.id))
+      .innerJoin(classes, eq(teacherClassSubjects.classId, classes.id))
+      .where(and(
+        eq(teacherClassSubjects.schoolId, schoolId),
+        eq(teacherClassSubjects.classId, classId),
+        eq(teacherClassSubjects.isActive, true),
+        eq(teachers.schoolId, schoolId),
+        eq(users.isDeleted, false),
+        eq(classes.academicYearId, academicYearId),
+        or(isNull(classes.schoolId), eq(classes.schoolId, schoolId)),
+        inArray(teacherClassSubjects.subjectId, subjectIds),
+      ));
 
   const teacherNameMap = new Map<number, { name: string; lastName: string | null; firstNames: string | null }>();
-  for (const row of teacherRows) {
+  for (const row of [...directTeacherRows, ...assignmentRows]) {
     teacherNameMap.set(row.teacherId, {
       name: row.name || `Teacher ${row.teacherId}`,
       lastName: row.lastName,
@@ -587,17 +644,26 @@ export const buildSubjectTeacherNameMap = async (
     });
   }
 
-  const bySubject = new Map<string, number[]>();
+  const bySubject = new Map<string, Array<{ subjectId: number | null; teacherId: number | null }>>();
   for (const row of rows) {
-    if (row.teacherId == null) continue;
     const current = bySubject.get(row.subject) ?? [];
-    current.push(row.teacherId);
+    current.push({ subjectId: row.subjectId, teacherId: row.teacherId });
     bySubject.set(row.subject, current);
   }
 
   const result = new Map<string, { name: string; lastName: string | null; firstNames: string | null }>();
-  for (const [subject, teacherIdsForSubject] of bySubject.entries()) {
-    const teacherName = resolveSubjectTeacherName(teacherIdsForSubject, teacherNameMap);
+  for (const [subject, subjectRows] of bySubject.entries()) {
+    const subjectIdsForName = new Set(subjectRows
+      .map((row) => row.subjectId)
+      .filter((subjectId): subjectId is number => subjectId !== null));
+    const assignmentTeacherIds = assignmentRows
+      .filter((assignment) => subjectIdsForName.has(assignment.subjectId))
+      .map((assignment) => assignment.teacherId);
+    const teacherName = resolveSubjectTeacherForBulletin(
+      subjectRows.map((row) => row.teacherId),
+      assignmentTeacherIds,
+      teacherNameMap,
+    );
     if (teacherName) result.set(subject, teacherName);
   }
 

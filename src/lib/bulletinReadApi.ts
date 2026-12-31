@@ -269,6 +269,7 @@ export const createDbBulletinReadService = (): BulletinReadService => ({
         className: classes.name,
         schoolYearId: bulletins.schoolYearId,
         schoolId: academicYears.schoolId,
+        studentSchoolId: students.schoolId,
         schoolYearName: academicYears.name,
         termId: bulletins.termId,
         termName: schoolTerms.name,
@@ -361,7 +362,12 @@ export const createDbBulletinReadService = (): BulletinReadService => ({
       lateMinutesTotal = Number(lateSummary?.total ?? 0);
     }
 
-    const subjectTeacherMap = await buildSubjectTeacherNameMap(header.classId, header.termId);
+    const subjectTeacherMap = await buildSubjectTeacherNameMap(
+      header.studentSchoolId ?? header.schoolId ?? 0,
+      header.classId,
+      header.termId,
+      header.schoolYearId,
+    );
 
     return {
       id: header.id,

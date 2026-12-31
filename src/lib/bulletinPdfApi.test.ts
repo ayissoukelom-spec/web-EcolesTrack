@@ -2959,6 +2959,26 @@ describe('official bulletin logo resource loading', () => {
     );
   });
 
+  it('freezes a currently readable school logo in a newly prepared official snapshot', async () => {
+    await withBulletinLogoS3(
+      () => ({
+        Body: { transformToByteArray: async () => new Uint8Array(Buffer.from(testPngBase64, 'base64')) },
+      }),
+      async () => {
+        const key = `school-logos/snapshot-logo-${Date.now()}.png`;
+        const source = withLogoPath(key);
+        const prepared = await prepareBulletinWithStandardFontResources(source);
+
+        expect(prepared.snapshot.pdf.school.logoPath).toBe(key);
+        expect(prepared.snapshot.renderResources.logo).not.toBeNull();
+        expect(verifyOfficialBulletinSnapshotRenderAssetsV1(
+          prepared.snapshot,
+          prepared.renderAssets,
+        )).toBe(true);
+      },
+    );
+  });
+
   it('normalizes recognized legacy references before reading and archiving the logo', async () => {
     await withBulletinLogoS3(
       () => ({
