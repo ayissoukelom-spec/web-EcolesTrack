@@ -61,6 +61,8 @@ const getEvaluationSubjectValue = (evaluation: Evaluation) => evaluation.subject
   ? `id:${evaluation.subjectId}`
   : `name:${String(evaluation.subject || '').trim().toLocaleLowerCase('fr-FR')}`;
 
+const OVERDUE_EVALUATIONS_PAGE_SIZE = 20;
+
 export default function NotesView({
   evaluationsList: allEvaluationsList,
   gradesList: allGradesList,
@@ -134,6 +136,10 @@ export default function NotesView({
   const [selectedEvalId, setSelectedEvalId] = useState('');
   const [selectedEvaluationType, setSelectedEvaluationType] = useState('');
   const [selectedEvaluationSubject, setSelectedEvaluationSubject] = useState('');
+  const [overdueTypeFilter, setOverdueTypeFilter] = useState('');
+  const [overdueClassFilter, setOverdueClassFilter] = useState('');
+  const [overdueSubjectFilter, setOverdueSubjectFilter] = useState('');
+  const [overduePage, setOverduePage] = useState(1);
   const selectedClassIdNumber = selectedClassId ? Number(selectedClassId) : null;
   const [isNewEvalFormOpen, setIsNewEvalFormOpen] = useState(false);
   const [gradeInputValues, setGradeInputValues] = useState<{ [studentId: number]: { score: string; remarks: string } }>({});
@@ -787,6 +793,43 @@ export default function NotesView({
       if (classCompare !== 0) return classCompare;
       return (a.title || '').localeCompare(b.title || '');
     });
+  const overdueTypeOptions = Array.from(new Set(
+    overdueEvaluationRows.map((evaluation) => String(evaluation.type ?? '').trim()).filter(Boolean),
+  )).sort((left, right) => left.localeCompare(right));
+  const overdueClassOptions = Array.from(new Map(
+    overdueEvaluationRows.map((evaluation) => [
+      String(evaluation.classId),
+      { id: evaluation.classId, name: evaluation.className },
+    ]),
+  ).values()).sort((left, right) => left.name.localeCompare(right.name));
+  const overdueSubjectOptions = Array.from(new Map(
+    overdueEvaluationRows.map((evaluation) => [
+      getEvaluationSubjectValue(evaluation),
+      { value: getEvaluationSubjectValue(evaluation), name: evaluation.subject },
+    ]),
+  ).values()).sort((left, right) => left.name.localeCompare(right.name));
+  const filteredOverdueEvaluationRows = overdueEvaluationRows.filter((evaluation) => (
+    (!overdueTypeFilter || String(evaluation.type ?? '').trim() === overdueTypeFilter)
+    && (!overdueClassFilter || String(evaluation.classId) === overdueClassFilter)
+    && (!overdueSubjectFilter || getEvaluationSubjectValue(evaluation) === overdueSubjectFilter)
+  ));
+  const overduePageCount = Math.max(
+    1,
+    Math.ceil(filteredOverdueEvaluationRows.length / OVERDUE_EVALUATIONS_PAGE_SIZE),
+  );
+  const currentOverduePage = Math.min(overduePage, overduePageCount);
+  const visibleOverdueEvaluationRows = filteredOverdueEvaluationRows.slice(
+    (currentOverduePage - 1) * OVERDUE_EVALUATIONS_PAGE_SIZE,
+    currentOverduePage * OVERDUE_EVALUATIONS_PAGE_SIZE,
+  );
+
+  useEffect(() => {
+    setOverduePage(1);
+  }, [overdueTypeFilter, overdueClassFilter, overdueSubjectFilter]);
+
+  useEffect(() => {
+    setOverduePage((currentPage) => Math.min(currentPage, overduePageCount));
+  }, [overduePageCount]);
 
   const handleOpenOverdueEvaluation = (evaluation: Evaluation) => {
     setSelectedClassId(String(evaluation.classId));
@@ -923,6 +966,60 @@ export default function NotesView({
             </span>
           </div>
 
+          <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-100 bg-slate-50 p-3 sm:grid-cols-2 lg:grid-cols-4">
+            <label className="space-y-1 text-xs font-medium text-slate-600">
+              <span>Type de devoir</span>
+              <select aria-label="Filtrer les rappels par type de devoir" value={overdueTypeFilter}
+                onChange={(event) => setOverdueTypeFilter(event.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm">
+                <option value="">Tous les types</option>
+                {overdueTypeOptions.map((type) => (
+                  <option key={type} value={type}>
+                    {evaluationTypes.find((option) => option.value === type)?.label ?? type}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 text-xs font-medium text-slate-600">
+              <span>Classe du rappel</span>
+              <select aria-label="Filtrer les rappels par classe" value={overdueClassFilter}
+                onChange={(event) => setOverdueClassFilter(event.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm">
+                <option value="">Toutes les classes</option>
+                {overdueClassOptions.map((klass) => (
+                  <option key={klass.id} value={klass.id}>{klass.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 text-xs font-medium text-slate-600">
+              <span>Matière du rappel</span>
+              <select aria-label="Filtrer les rappels par matière" value={overdueSubjectFilter}
+                onChange={(event) => setOverdueSubjectFilter(event.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm">
+                <option value="">Toutes les matières</option>
+                {overdueSubjectOptions.map((subject) => (
+                  <option key={subject.value} value={subject.value}>{subject.name}</option>
+                ))}
+              </select>
+            </label>
+            <div className="flex items-end">
+              <button type="button" onClick={() => {
+                setOverdueTypeFilter('');
+                setOverdueClassFilter('');
+                setOverdueSubjectFilter('');
+                setOverduePage(1);
+              }} disabled={!overdueTypeFilter && !overdueClassFilter && !overdueSubjectFilter && overduePage === 1}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50">
+                Réinitialiser les filtres
+              </button>
+            </div>
+          </div>
+
+          {filteredOverdueEvaluationRows.length === 0 ? (
+            <p className="rounded-lg bg-slate-50 px-3 py-5 text-center text-sm text-slate-600">
+              Aucun devoir ne correspond aux filtres sélectionnés.
+            </p>
+          ) : (
           <div className="overflow-x-auto">
             <table className="min-w-full text-sm">
               <thead>
@@ -938,7 +1035,7 @@ export default function NotesView({
                 </tr>
               </thead>
               <tbody>
-                {overdueEvaluationRows.map((ev) => (
+                {visibleOverdueEvaluationRows.map((ev) => (
                   <tr key={ev.id} className="border-b border-slate-100 last:border-b-0">
                     <td className="py-2 pr-3 text-slate-700">{ev.schoolName}</td>
                     <td className="py-2 pr-3 text-slate-700">{ev.className}</td>
@@ -963,6 +1060,26 @@ export default function NotesView({
                 ))}
               </tbody>
             </table>
+          </div>
+          )}
+
+          <div className="flex flex-col gap-2 border-t border-slate-100 pt-3 sm:flex-row sm:items-center sm:justify-between">
+            <p aria-live="polite" className="text-xs text-slate-600">
+              Page {currentOverduePage} sur {overduePageCount}
+              {' · '}{filteredOverdueEvaluationRows.length} devoir{filteredOverdueEvaluationRows.length > 1 ? 's' : ''} filtré{filteredOverdueEvaluationRows.length > 1 ? 's' : ''}
+            </p>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setOverduePage((page) => Math.max(1, page - 1))}
+                disabled={currentOverduePage <= 1}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50">
+                Précédent
+              </button>
+              <button type="button" onClick={() => setOverduePage((page) => Math.min(overduePageCount, page + 1))}
+                disabled={currentOverduePage >= overduePageCount}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50">
+                Suivant
+              </button>
+            </div>
           </div>
         </div>
       )}
