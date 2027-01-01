@@ -170,3 +170,18 @@ ever sans participation ni notification. Vérifier également le refus pour autr
 - Added a no-connection SQL-generation assertion against Drizzle's mock database. Targeted evaluation, route, NotesView, bulletin and antifraud suites pass 250/250 across 14 files; lint and `git diff --check` pass. PostgreSQL itself was not contacted; an optional manual transaction/ROLLBACK check remains available for staging.
 - The user manually qualified the generated lock query on staging inside a transaction and confirmed ROLLBACK. All 60 notes remain in source evaluation 226 and destination evaluation 225 remains empty. Codex did not connect to or modify PostgreSQL.
 - No migration changes or database operations by Codex were performed for this correction.
+
+## Staging evaluation-grade permissions (2027-01-01)
+
+- Repository review found no historical `REVOKE` or explicit ACL policy forbidding updates to `grades.evaluation_id` or `grades.updated_at`. The 0158 `grades` column list is the technical audit capture configuration, and it includes both fields; it does not define application privileges. 0174's `AFTER UPDATE OF evaluation_id` trigger and grade-history marker are consistent with a controlled transfer.
+- The user reports manually executing on staging, as the authorized database administrator:
+  `GRANT UPDATE (evaluation_id, updated_at) ON TABLE public.grades TO ecoletrack_web_runtime;`
+  The transaction committed successfully and the two effective column privileges were verified as granted. No table-wide `UPDATE`, `GRANT ALL`, mobile-role change, or Codex database operation was performed.
+- The user canceled the 0175 migration preparation. Its migration, precheck, and postcheck files have been removed from the worktree. The existing local commit `0475826ebc9a7462cfdcfd8a3c3ebbe74b44be33` already contains those files; that commit was not rewritten. The worktree therefore records their deletion as uncommitted changes. No push was performed.
+- Reproduce this permission correction manually in production and local only after checking the actual Web database role in each environment; do not assume the staging role name applies there.
+
+## Staging qualification — evaluation lifecycle completion (2027-01-01)
+
+- The user reports the staging recipe succeeded for grade transfer, grade reset, and deletion of an evaluation proven never graded.
+- The user manually granted the two required grade-column UPDATE privileges on staging, committed the transaction, and verified the effective privileges. No 0174/0175 migration was applied or rerun for this permission change by Codex.
+- Final isolated verification: 13 relevant evaluation, grade-route, participation, notes and bulletin/antifraud suites passed, 394/394 tests; `npm.cmd run lint` and `git diff --check` passed. The separate `bulletinSecurity.integration.test.ts` suite requires `SQL_HOST` and was not run with a real database connection.
