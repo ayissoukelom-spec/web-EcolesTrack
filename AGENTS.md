@@ -66,3 +66,10 @@
 - Le dépôt contient des migrations Drizzle et des scripts SQL manuels/consolidés. Leur présence ne prouve pas qu’ils ont été exécutés dans un environnement.
 - Vérifier le contexte et les procédures manuelles de l’utilisateur avant de préparer un changement SQL autorisé.
 - Un ancien `drizzle.config.json` racine contenant des identifiants PostgreSQL littéraux a été retiré de l’arbre de travail après confirmation que les scripts du projet utilisent `src/db/drizzle.config.ts`. Son contenu antérieur reste dans l’historique Git jusqu’à un commit autorisé; ne jamais l’afficher ni le réutiliser. S’il a pu être valide, le traiter comme exposé et organiser sa rotation avec le propriétaire DB autorisé. Ne pas réécrire l’historique Git sans autorisation.
+
+## Evaluation grade lifecycle (0174)
+
+- The user reports that migration 0174 was manually applied on staging and its independent postcheck succeeded. Codex must not reapply it or connect to PostgreSQL.
+- Evaluation grade history is monotone: current grades or positive application/technical audit references prove `ever`; an empty legacy evaluation without positive proof remains `unknown`, never `never`.
+- The 0174 functions use SECURITY DEFINER with a pinned `pg_catalog, public` search_path and schema-qualified application relations. PUBLIC must not execute any of the four functions. Only recognized server database roles may execute the boolean official-bulletin-reference helper; trigger routines remain trigger-only.
+- Preserve evaluation-grade advisory locking and official bulletin guards. No test or maintenance path may remove audit evidence, alter signed snapshots, or reset a history marker.

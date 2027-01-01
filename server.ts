@@ -28,7 +28,7 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import rateLimit from 'express-rate-limit';
-import { db, withNotificationRecipientAccountLock } from './src/db/index.ts';
+import { db, EVALUATION_GRADE_LOCK_NAMESPACE, withNotificationRecipientAccountLock } from './src/db/index.ts';
 import { seedDatabaseIfEmpty, ensureEducationStructureSchema, ensureSchoolClassesTableExists, ensureClassHomeroomAssignmentsTableExists, ensureUsersTableSchema, ensureUserSchoolsTableExists, ensureSchoolsTableSchema, ensureTokenBlacklistTableExists, ensureStudentAcademicYearStatusesTableExists, ensureStudentMatriculesSchema, ensureAbsenceDeclarationsSchema, ensureAbsenceTeachingAssignmentsSchema, verifyRestrictedRuntimeSchema } from './src/db/helpers.ts';
 import { requireAuth, AuthRequest, assertSimulatedAuthConfiguration } from './src/middleware/auth.ts';
 import { buildContentSecurityPolicy } from './src/lib/securityPolicy.ts';
@@ -40,6 +40,7 @@ import { createPasswordChangeLimiter } from './src/lib/passwordChangeLimiter.ts'
 import { validatePasswordChangeInput } from './src/lib/passwordChangeValidation.ts';
 import { createAccessSessionService, revokeAccessSessionToken } from './src/server/accessSessionRuntime.ts';
 import { calculateEvaluationScoreBounds, validateGradeScore } from './src/lib/gradeValidation.ts';
+import { canDeleteEvaluationWithGradeHistory, validateEvaluationGradeTransfer } from './src/lib/evaluationGradeLifecycle.ts';
 import { getDateOnlyMs } from './src/lib/evaluationUtils.ts';
 import {
   filterCompletedGroupedPublicationNotifications,
@@ -8908,6 +8909,7 @@ export async function createApp() {
           classId: evaluations.classId,
           subjectId: evaluations.subjectId,
           termId: evaluations.termId,
+          gradeHistoryState: evaluations.gradeHistoryState,
         }).from(evaluations).where(eq(evaluations.schoolId, id));
         const classEvaluationRows = classIds.length > 0
           ? await tx.select({
@@ -8916,6 +8918,7 @@ export async function createApp() {
             classId: evaluations.classId,
             subjectId: evaluations.subjectId,
             termId: evaluations.termId,
+            gradeHistoryState: evaluations.gradeHistoryState,
           }).from(evaluations).where(inArray(evaluations.classId, classIds))
           : [];
         const subjectEvaluationRows = subjectIds.length > 0
@@ -8925,6 +8928,7 @@ export async function createApp() {
             classId: evaluations.classId,
             subjectId: evaluations.subjectId,
             termId: evaluations.termId,
+            gradeHistoryState: evaluations.gradeHistoryState,
           }).from(evaluations).where(inArray(evaluations.subjectId, subjectIds))
           : [];
         const evaluationRows = [...new Map(
@@ -8933,6 +8937,29 @@ export async function createApp() {
         const evaluationIds = evaluationRows.map((row) => row.id);
         if (evaluationIds.length > 0) {
           await tx.select({ id: evaluations.id }).from(evaluations).where(inArray(evaluations.id, evaluationIds)).for('update');
+          const [evaluationWithGradeHistory] = await tx.select({ id: evaluations.id })
+            .from(evaluations)
+            .where(and(inArray(evaluations.id, evaluationIds), ne(evaluations.gradeHistoryState, 'never')))
+            .limit(1);
+          if (evaluationWithGradeHistory) {
+            throw new SchoolDeletionConflictError(
+              'SCHOOL_EVALUATION_GRADE_HISTORY',
+              'L’établissement contient une évaluation déjà notée ou dont l’historique de notation est indéterminé. Elle doit être traitée avant la suppression de l’établissement.',
+            );
+          }
+          const officialEvaluationReference = await tx.execute(sql`
+            SELECT e.id
+            FROM public.evaluations e
+            WHERE e.id IN (${sql.join(evaluationIds.map((value) => sql`${value}`), sql`, `)})
+              AND public.evaluation_has_official_bulletin_reference(e.id)
+            LIMIT 1
+          `);
+          if ((officialEvaluationReference as any).rows?.length > 0) {
+            throw new SchoolDeletionConflictError(
+              'SCHOOL_EVALUATION_OFFICIAL_BULLETIN_REFERENCE',
+              'L’établissement contient une évaluation référencée par un bulletin officiel; aucune donnée n’a été supprimée.',
+            );
+          }
         }
 
         const schoolTermRows = await tx.select({
@@ -9669,6 +9696,15 @@ export async function createApp() {
         return res.status(409).json({
           error: 'La suppression est entrée en conflit avec une modification concurrente; réessayez.',
           code: 'SCHOOL_DELETION_CONCURRENT_MODIFICATION',
+        });
+      }
+      if (err?.code === '23503' || err?.code === '23514') {
+        return res.status(409).json({
+          error: 'Une dépendance pédagogique ou un historique protégé empêche la suppression de cet établissement. Aucune suppression n’a été validée.',
+          code: err?.constraint === 'evaluations_delete_never_graded_only'
+            || err?.constraint === 'evaluations_delete_official_bulletin_guard'
+            ? 'SCHOOL_EVALUATION_HISTORY_PROTECTED'
+            : 'SCHOOL_LINKED_DATA_PROTECTED',
         });
       }
       console.error('Error deleting school:', err);
@@ -11800,6 +11836,27 @@ export async function createApp() {
           .limit(1);
         if (accountingHistory || accountingTariff || accountingFee) return { kind: 'accounting_reference' as const };
 
+        const classEvaluationRows = await tx.select({
+          id: evaluations.id,
+          gradeHistoryState: evaluations.gradeHistoryState,
+        }).from(evaluations).where(eq(evaluations.classId, id));
+        const classEvaluationIds = classEvaluationRows.map((row) => row.id);
+        if (classEvaluationRows.some((row) => row.gradeHistoryState !== 'never')) {
+          return { kind: 'evaluation_grade_history' as const };
+        }
+        if (classEvaluationIds.length > 0) {
+          const officialEvaluationReference = await tx.execute(sql`
+            SELECT e.id
+            FROM public.evaluations e
+            WHERE e.id IN (${sql.join(classEvaluationIds.map((value) => sql`${value}`), sql`, `)})
+              AND public.evaluation_has_official_bulletin_reference(e.id)
+            LIMIT 1
+          `);
+          if ((officialEvaluationReference as any).rows?.length > 0) {
+            return { kind: 'evaluation_official_reference' as const };
+          }
+        }
+
         await tx.delete(classes).where(eq(classes.id, id));
         await appendAuditEvent(tx, {
           ...createAuditEventContext(actor, classToDelete.schoolId ?? null, 'class_management', 'delete', 'class', id),
@@ -11822,8 +11879,32 @@ export async function createApp() {
           error: 'Cette classe est référencée par des données comptables et ne peut pas être supprimée.',
         });
       }
+      if (deletionResult.kind === 'evaluation_grade_history') {
+        return res.status(409).json({
+          error: 'Cette classe contient une évaluation déjà notée ou dont l’historique de notation est indéterminé.',
+          code: 'CLASS_EVALUATION_GRADE_HISTORY',
+        });
+      }
+      if (deletionResult.kind === 'evaluation_official_reference') {
+        return res.status(409).json({
+          error: 'Cette classe contient une évaluation référencée par un bulletin officiel.',
+          code: 'CLASS_EVALUATION_OFFICIAL_BULLETIN_REFERENCE',
+        });
+      }
       res.json({ message: 'Class deleted successfully' });
     } catch (err: any) {
+      if (err?.code === '23503' || err?.code === '23514') {
+        return res.status(409).json({
+          error: 'Une dépendance pédagogique ou un historique protégé empêche la suppression de cette classe.',
+          code: err?.constraint === 'evaluations_delete_never_graded_only'
+            || err?.constraint === 'evaluations_delete_official_bulletin_guard'
+            ? 'CLASS_EVALUATION_HISTORY_PROTECTED'
+            : 'CLASS_LINKED_DATA_PROTECTED',
+        });
+      }
+      if (err?.code === '40001' || err?.code === '40P01' || err?.code === '55P03') {
+        return res.status(409).json({ error: 'La suppression de la classe est en conflit avec une opération concurrente; réessayez.', code: 'CLASS_DELETION_CONCURRENT_CONFLICT' });
+      }
       res.status(500).json({ error: 'Cannot delete class due to linked data (absence / marks)' });
     }
   });
@@ -19013,6 +19094,7 @@ export async function createApp() {
           title: evaluations.title,
           coefficient: evaluations.coefficient,
           maxScore: evaluations.maxScore,
+          gradeHistoryState: evaluations.gradeHistoryState,
           countInBulletin: evaluations.countInBulletin,
           date: evaluations.date,
           createdAt: evaluations.createdAt,
@@ -19584,6 +19666,14 @@ if (uniqueParentIds.length > 0) {
       }
 
       await db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '15s'`);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(${EVALUATION_GRADE_LOCK_NAMESPACE}, ${parsedEvaluationId})`);
+        const [lockedEvaluation] = await tx.select({ id: evaluations.id })
+          .from(evaluations)
+          .where(eq(evaluations.id, parsedEvaluationId))
+          .for('update')
+          .limit(1);
+        if (!lockedEvaluation) throw new Error('Evaluation disappeared before participation update.');
         const [before] = await tx.select().from(evaluationParticipations).where(and(
           eq(evaluationParticipations.evaluationId, parsedEvaluationId),
           eq(evaluationParticipations.studentId, parsedStudentId),
@@ -19626,6 +19716,9 @@ if (uniqueParentIds.length > 0) {
 
       return res.status(200).json({ ok: true });
     } catch (err: any) {
+      if (err?.code === '55P03' || err?.code === '40001' || err?.code === '40P01') {
+        return res.status(409).json({ error: 'Une opération concurrente empêche la mise à jour de la participation; réessayez.', code: 'EVALUATION_PARTICIPATION_CONCURRENT_CONFLICT' });
+      }
       console.error('ERROR /api/evaluation-participations', err);
       return res.status(500).json({ error: 'Failed to update evaluation participation' });
     }
@@ -19852,10 +19945,12 @@ if (uniqueParentIds.length > 0) {
         'grade',
       );
       const gradeWrite = await db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '15s'`);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(${EVALUATION_GRADE_LOCK_NAMESPACE}, ${Number(evaluationId)})`);
         const [evaluationContext] = await tx.select({
           classId: evaluations.classId,
           subject: evaluations.subject,
-        }).from(evaluations).where(eq(evaluations.id, Number(evaluationId)));
+        }).from(evaluations).where(eq(evaluations.id, Number(evaluationId))).for('update');
         if (!evaluationContext) throw new Error('Evaluation not found while saving grade.');
         const [before] = await tx.select().from(grades).where(and(
           eq(grades.evaluationId, parseInt(evaluationId)),
@@ -20049,9 +20144,308 @@ if (uniqueParentIds.length > 0) {
 
       res.status(200).json(savedGrade);
     } catch (err: any) {
+      if (err?.code === '55P03' || err?.code === '40001' || err?.code === '40P01') {
+        return res.status(409).json({ error: 'Une opération concurrente empêche l’enregistrement de la note; réessayez.', code: 'GRADE_WRITE_CONCURRENT_CONFLICT' });
+      }
       console.error('POST /api/grades error:', err);
       console.error(err?.stack || err);
       res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  app.post('/api/evaluations/:id/grade-transfer', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const actor = await resolveActor(req);
+      if (!actor || actor.role !== 'super_admin') return res.status(403).json({ error: 'Réservé au Super Admin.', code: 'SUPER_ADMIN_REQUIRED' });
+      const sourceId = Number(req.params.id);
+      const destinationId = Number(req.body?.destinationEvaluationId);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      if (!Number.isSafeInteger(sourceId) || sourceId <= 0
+        || !Number.isSafeInteger(destinationId) || destinationId <= 0) {
+        return res.status(400).json({ error: 'Évaluations source et destination invalides.', code: 'INVALID_EVALUATION_ID' });
+      }
+      if (reason.length < 5 || reason.length > 1000 || req.body?.confirmed !== true) {
+        return res.status(400).json({ error: 'Un motif (5 à 1000 caractères) et la confirmation explicite sont obligatoires.', code: 'REASON_AND_CONFIRMATION_REQUIRED' });
+      }
+
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '15s'`);
+        for (const lockId of [sourceId, destinationId].sort((a, b) => a - b)) {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(${EVALUATION_GRADE_LOCK_NAMESPACE}, ${lockId})`);
+        }
+        const lockedRows = await tx.select({
+          id: evaluations.id,
+          schoolId: evaluations.schoolId,
+          classId: evaluations.classId,
+          classSchoolId: classes.schoolId,
+          academicYearId: classes.academicYearId,
+          termId: evaluations.termId,
+          maxScore: evaluations.maxScore,
+          title: evaluations.title,
+          subject: sql<string>`COALESCE(${subjects.name}, ${evaluations.subject})`,
+          type: evaluations.type,
+          coefficient: evaluations.coefficient,
+        }).from(evaluations)
+          .innerJoin(classes, eq(classes.id, evaluations.classId))
+          .leftJoin(subjects, eq(subjects.id, evaluations.subjectId))
+          .where(inArray(evaluations.id, [sourceId, destinationId]))
+          .orderBy(asc(evaluations.id))
+          .for('update');
+        const source = lockedRows.find((row) => row.id === sourceId);
+        const destination = lockedRows.find((row) => row.id === destinationId);
+        if (!source || !destination) return { kind: 'not_found' as const };
+        if (source.id === destination.id) return { kind: 'same_evaluation' as const };
+        if (source.schoolId == null || source.schoolId !== destination.schoolId
+          || source.classId !== destination.classId
+          || source.academicYearId !== destination.academicYearId
+          || source.termId == null || source.termId !== destination.termId
+          || (source.classSchoolId != null && source.classSchoolId !== source.schoolId)) {
+          return { kind: 'scope_mismatch' as const };
+        }
+        if (source.classSchoolId == null) {
+          const [association] = await tx.select({ classId: schoolClasses.classId }).from(schoolClasses).where(and(
+            eq(schoolClasses.schoolId, source.schoolId),
+            eq(schoolClasses.classId, source.classId),
+            eq(schoolClasses.status, 'approved'),
+          )).for('update').limit(1);
+          if (!association) return { kind: 'class_not_approved' as const };
+        }
+        const [term] = await tx.select({ id: schoolTerms.id, academicYearId: schoolTerms.academicYearId, schoolId: schoolTerms.schoolId })
+          .from(schoolTerms).where(eq(schoolTerms.id, source.termId)).limit(1);
+        if (!term || term.academicYearId !== source.academicYearId
+          || (term.schoolId != null && term.schoolId !== source.schoolId)) {
+          return { kind: 'scope_mismatch' as const };
+        }
+        if (source.maxScore !== destination.maxScore) return { kind: 'incompatible_scale' as const };
+
+        const sourceGrades = await tx.select({ id: grades.id, studentId: grades.studentId })
+          .from(grades).where(eq(grades.evaluationId, sourceId)).orderBy(asc(grades.id)).for('update');
+        if (sourceGrades.length === 0) return { kind: 'source_empty' as const };
+        const destinationGrades = await tx.select({ id: grades.id }).from(grades)
+          .where(eq(grades.evaluationId, destinationId)).limit(1).for('update');
+        if (destinationGrades.length > 0) return { kind: 'destination_not_empty' as const };
+        const studentIds = sourceGrades.map((row) => row.studentId);
+        if (new Set(studentIds).size !== studentIds.length) return { kind: 'duplicate_source_pair' as const };
+        const destinationParticipationRows = await tx.select({ studentId: evaluationParticipations.studentId, status: evaluationParticipations.status })
+          .from(evaluationParticipations).where(and(
+            eq(evaluationParticipations.evaluationId, destinationId),
+            inArray(evaluationParticipations.studentId, studentIds),
+          )).for('update');
+        if (destinationParticipationRows.some((row) => row.status !== 'pending')) {
+          return { kind: 'participation_conflict' as const };
+        }
+        const sourceParticipationRows = await tx.select({ studentId: evaluationParticipations.studentId, status: evaluationParticipations.status })
+          .from(evaluationParticipations).where(and(
+            eq(evaluationParticipations.evaluationId, sourceId),
+            inArray(evaluationParticipations.studentId, studentIds),
+          )).for('update');
+        if (sourceParticipationRows.some((row) => row.status !== 'graded' && row.status !== 'pending')) {
+          return { kind: 'participation_conflict' as const };
+        }
+        const transferValidation = validateEvaluationGradeTransfer({
+          source: { id: source.id, schoolId: source.schoolId, classId: source.classId, academicYearId: source.academicYearId, termId: source.termId, maxScore: source.maxScore },
+          destination: { id: destination.id, schoolId: destination.schoolId, classId: destination.classId, academicYearId: destination.academicYearId, termId: destination.termId, maxScore: destination.maxScore },
+          sourceGrades,
+          destinationGradeCount: destinationGrades.length,
+          sourceParticipationByStudent: new Map(sourceParticipationRows.map((row) => [row.studentId, row.status])),
+          destinationParticipationByStudent: new Map(destinationParticipationRows.map((row) => [row.studentId, row.status])),
+        });
+        if (!transferValidation.ok) {
+          return { kind: transferValidation.conflict === 'incompatible_source_participation'
+            || transferValidation.conflict === 'incompatible_destination_participation'
+            ? 'participation_conflict' as const
+            : transferValidation.conflict === 'incompatible_scale'
+              ? 'incompatible_scale' as const
+              : transferValidation.conflict === 'destination_not_empty'
+                ? 'destination_not_empty' as const
+                : transferValidation.conflict === 'duplicate_source_pair'
+                  ? 'duplicate_source_pair' as const
+                  : 'scope_mismatch' as const };
+        }
+
+        const officialRef = await tx.execute(sql`SELECT public.evaluation_has_official_bulletin_reference(${sourceId}) AS source_referenced,
+          public.evaluation_has_official_bulletin_reference(${destinationId}) AS destination_referenced`);
+        const officialRow = (officialRef as any).rows?.[0];
+        if (officialRow?.source_referenced || officialRow?.destination_referenced) return { kind: 'official_reference' as const };
+
+        const moved = await tx.update(grades).set({ evaluationId: destinationId, updatedAt: new Date() })
+          .where(eq(grades.evaluationId, sourceId)).returning({ id: grades.id, studentId: grades.studentId });
+        if (moved.length !== sourceGrades.length) throw new Error('Grade transfer count changed while the evaluations were locked.');
+        if (studentIds.length > 0) {
+          await tx.update(evaluationParticipations).set({ status: 'pending', updatedAt: new Date() }).where(and(
+            eq(evaluationParticipations.evaluationId, sourceId),
+            inArray(evaluationParticipations.studentId, studentIds),
+            eq(evaluationParticipations.status, 'graded'),
+          ));
+          await tx.update(evaluationParticipations).set({ status: 'graded', updatedAt: new Date() }).where(and(
+            eq(evaluationParticipations.evaluationId, destinationId),
+            inArray(evaluationParticipations.studentId, studentIds),
+            eq(evaluationParticipations.status, 'pending'),
+          ));
+          const existingDestinationParticipationIds = new Set(destinationParticipationRows.map((row) => row.studentId));
+          const missingDestinationParticipations = studentIds.filter((studentId) => !existingDestinationParticipationIds.has(studentId));
+          if (missingDestinationParticipations.length > 0) {
+            await tx.insert(evaluationParticipations).values(missingDestinationParticipations.map((studentId) => ({
+              evaluationId: destinationId, studentId, status: 'graded', updatedAt: new Date(),
+            })));
+          }
+        }
+        await appendAuditEvent(tx, {
+          ...createAuditEventContext(actor, source.schoolId, 'evaluation_grade_lifecycle', 'transfer', 'evaluation', sourceId),
+          beforeValues: createAuditSnapshot({
+            sourceEvaluationId: sourceId, destinationEvaluationId: destinationId,
+            gradeCount: moved.length, studentIds: moved.map((row) => row.studentId), gradeIds: moved.map((row) => row.id),
+          }, ['sourceEvaluationId', 'destinationEvaluationId', 'gradeCount', 'studentIds', 'gradeIds']),
+          afterValues: createAuditSnapshot({
+            sourceEvaluationId: sourceId, sourceGradeCount: 0,
+            destinationEvaluationId: destinationId, destinationGradeCount: moved.length,
+            destinationSubject: destination.subject, destinationType: destination.type,
+            destinationCoefficient: destination.coefficient, destinationMaxScore: destination.maxScore,
+          }, ['sourceEvaluationId', 'sourceGradeCount', 'destinationEvaluationId', 'destinationGradeCount', 'destinationSubject', 'destinationType', 'destinationCoefficient', 'destinationMaxScore']),
+          reason,
+          result: 'success',
+          description: 'All current grades were transferred without score conversion or destination overwrite.',
+        });
+        return { kind: 'transferred' as const, count: moved.length };
+      }, { isolationLevel: 'serializable' });
+
+      const conflictMessages: Record<string, string> = {
+        not_found: 'Évaluation source ou destination introuvable.',
+        same_evaluation: 'La source et la destination doivent être différentes.',
+        scope_mismatch: 'Les évaluations doivent appartenir à la même école, classe, année et période.',
+        class_not_approved: 'La classe globale n’est pas approuvée pour cet établissement.',
+        incompatible_scale: 'Les barèmes doivent être identiques; aucune conversion n’est effectuée.',
+        source_empty: 'L’évaluation source ne contient aucune note à transférer.',
+        destination_not_empty: 'La destination contient déjà au moins une note; aucun écrasement n’est autorisé.',
+        duplicate_source_pair: 'Plusieurs notes existent pour un même élève dans la source; aucune modification effectuée.',
+        participation_conflict: 'Une participation destination est déjà graded, absente ou incohérente pour un élève source.',
+        official_reference: 'Un bulletin officiel existant référence l’une de ces évaluations; opération bloquée.',
+      };
+      if (result.kind !== 'transferred') return res.status(result.kind === 'not_found' ? 404 : 409).json({ error: conflictMessages[result.kind], code: `EVALUATION_GRADE_TRANSFER_${result.kind.toUpperCase()}` });
+      return res.json({ ok: true, transferredCount: result.count });
+    } catch (err: any) {
+      if (err?.code === '40001' || err?.code === '40P01' || err?.code === '55P03') {
+        return res.status(409).json({ error: 'Une modification concurrente empêche le transfert. Aucune note n’a été déplacée; réessayez.', code: 'EVALUATION_GRADE_TRANSFER_CONCURRENT_CONFLICT' });
+      }
+      console.error('Evaluation grade transfer failed:', err);
+      return res.status(500).json({ error: 'Le transfert transactionnel des notes a échoué.', code: 'EVALUATION_GRADE_TRANSFER_FAILED' });
+    }
+  });
+
+  app.post('/api/evaluations/:id/grade-reset', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const actor = await resolveActor(req);
+      if (!actor || actor.role !== 'super_admin') return res.status(403).json({ error: 'Réservé au Super Admin.', code: 'SUPER_ADMIN_REQUIRED' });
+      const evaluationId = Number(req.params.id);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      if (!Number.isSafeInteger(evaluationId) || evaluationId <= 0) return res.status(400).json({ error: 'Identifiant d’évaluation invalide.' });
+      if (reason.length < 5 || reason.length > 1000 || req.body?.confirmed !== true) {
+        return res.status(400).json({ error: 'Un motif (5 à 1000 caractères) et la confirmation explicite sont obligatoires.', code: 'REASON_AND_CONFIRMATION_REQUIRED' });
+      }
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '15s'`);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(${EVALUATION_GRADE_LOCK_NAMESPACE}, ${evaluationId})`);
+        const [evaluation] = await tx.select().from(evaluations).where(eq(evaluations.id, evaluationId)).for('update');
+        if (!evaluation) return { kind: 'not_found' as const };
+        const officialRef = await tx.execute(sql`SELECT public.evaluation_has_official_bulletin_reference(${evaluationId}) AS referenced`);
+        const row = (officialRef as any).rows?.[0];
+        if (row?.referenced) return { kind: 'official_reference' as const };
+        const currentGrades = await tx.select({ id: grades.id, studentId: grades.studentId }).from(grades)
+          .where(eq(grades.evaluationId, evaluationId)).orderBy(asc(grades.id)).for('update');
+        if (currentGrades.length === 0) return { kind: 'empty' as const };
+        const studentIds = Array.from(new Set(currentGrades.map((grade) => grade.studentId)));
+        const deleted = await tx.delete(grades).where(eq(grades.evaluationId, evaluationId)).returning({ id: grades.id, studentId: grades.studentId });
+        await tx.update(evaluationParticipations).set({ status: 'pending', updatedAt: new Date() }).where(and(
+          eq(evaluationParticipations.evaluationId, evaluationId),
+          inArray(evaluationParticipations.studentId, studentIds),
+          eq(evaluationParticipations.status, 'graded'),
+        ));
+        await appendAuditEvent(tx, {
+          ...createAuditEventContext(actor, evaluation.schoolId ?? null, 'evaluation_grade_lifecycle', 'reset', 'evaluation', evaluationId),
+          beforeValues: createAuditSnapshot({ evaluationId, deletedGradeCount: deleted.length, gradeIds: deleted.map((grade) => grade.id), studentIds }, ['evaluationId', 'deletedGradeCount', 'gradeIds', 'studentIds']),
+          afterValues: createAuditSnapshot({ evaluationId, gradeCount: 0, gradeHistoryState: 'ever' }, ['evaluationId', 'gradeCount', 'gradeHistoryState']),
+          reason,
+          result: 'success',
+          description: 'Current grades were reset; the evaluation and permanent grade-history marker were retained.',
+        });
+        return { kind: 'reset' as const, count: deleted.length };
+      }, { isolationLevel: 'serializable' });
+      if (result.kind === 'not_found') return res.status(404).json({ error: 'Évaluation introuvable.' });
+      if (result.kind === 'official_reference') return res.status(409).json({ error: 'Un bulletin officiel référence cette évaluation; remise à zéro interdite.', code: 'OFFICIAL_BULLETIN_REFERENCE' });
+      if (result.kind === 'empty') return res.status(409).json({ error: 'Cette évaluation ne contient aucune note courante à réinitialiser.', code: 'EVALUATION_ALREADY_EMPTY' });
+      return res.json({ ok: true, deletedGradeCount: result.count, gradeHistoryState: 'ever' });
+    } catch (err: any) {
+      if (err?.code === '40001' || err?.code === '40P01' || err?.code === '55P03') return res.status(409).json({ error: 'Une modification concurrente empêche la remise à zéro; réessayez.', code: 'EVALUATION_GRADE_RESET_CONCURRENT_CONFLICT' });
+      console.error('Evaluation grade reset failed:', err);
+      return res.status(500).json({ error: 'La remise à zéro transactionnelle des notes a échoué.' });
+    }
+  });
+
+  app.delete('/api/evaluations/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const actor = await resolveActor(req);
+      if (!actor || actor.role !== 'super_admin') return res.status(403).json({ error: 'Réservé au Super Admin.', code: 'SUPER_ADMIN_REQUIRED' });
+      const evaluationId = Number(req.params.id);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      if (!Number.isSafeInteger(evaluationId) || evaluationId <= 0) return res.status(400).json({ error: 'Identifiant d’évaluation invalide.' });
+      if (reason.length < 5 || reason.length > 1000 || req.body?.confirmed !== true) {
+        return res.status(400).json({ error: 'Un motif (5 à 1000 caractères) et la confirmation explicite sont obligatoires.', code: 'REASON_AND_CONFIRMATION_REQUIRED' });
+      }
+      const result = await db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '15s'`);
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(${EVALUATION_GRADE_LOCK_NAMESPACE}, ${evaluationId})`);
+        const [evaluation] = await tx.select().from(evaluations).where(eq(evaluations.id, evaluationId)).for('update');
+        if (!evaluation) return { kind: 'not_found' as const };
+        if (evaluation.gradeHistoryState !== 'never') return { kind: 'history_not_proven_never' as const };
+        const [currentGrade] = await tx.select({ id: grades.id }).from(grades).where(eq(grades.evaluationId, evaluationId)).limit(1).for('update');
+        if (currentGrade) return { kind: 'has_grades' as const };
+        const officialRef = await tx.execute(sql`SELECT public.evaluation_has_official_bulletin_reference(${evaluationId}) AS referenced`);
+        const row = (officialRef as any).rows?.[0];
+        if (row?.referenced) return { kind: 'official_reference' as const };
+        const [participation] = await tx.select({ id: evaluationParticipations.id }).from(evaluationParticipations)
+          .where(eq(evaluationParticipations.evaluationId, evaluationId)).limit(1).for('update');
+        if (!canDeleteEvaluationWithGradeHistory({
+          state: evaluation.gradeHistoryState,
+          currentGradeCount: currentGrade ? 1 : 0,
+          hasOfficialBulletinReference: Boolean(row?.referenced),
+          hasBlockingDependency: Boolean(participation),
+        })) {
+          return participation ? { kind: 'dependency_exists' as const } : { kind: 'history_not_proven_never' as const };
+        }
+        const retainedNotificationRows = await tx.select({ id: notifications.id }).from(notifications)
+          .where(eq(notifications.evaluationId, evaluationId));
+        const deleted = await tx.delete(evaluations).where(and(
+          eq(evaluations.id, evaluationId), eq(evaluations.gradeHistoryState, 'never'),
+        )).returning();
+        if (deleted.length !== 1) return { kind: 'history_not_proven_never' as const };
+        await appendAuditEvent(tx, {
+          ...createAuditEventContext(actor, evaluation.schoolId ?? null, 'evaluation_grade_lifecycle', 'delete', 'evaluation', evaluationId),
+          beforeValues: createAuditSnapshot({
+            id: evaluation.id,
+            classId: evaluation.classId,
+            termId: evaluation.termId,
+            schoolId: evaluation.schoolId,
+            gradeHistoryState: evaluation.gradeHistoryState,
+            retainedNotificationCount: retainedNotificationRows.length,
+          }, ['id', 'classId', 'termId', 'schoolId', 'gradeHistoryState', 'retainedNotificationCount']),
+          reason,
+          result: 'success',
+          description: 'Never-graded evaluation deleted after dependency checks; notification rows were retained with their evaluation link cleared by FK policy.',
+        });
+        return { kind: 'deleted' as const };
+      }, { isolationLevel: 'serializable' });
+      if (result.kind === 'not_found') return res.status(404).json({ error: 'Évaluation introuvable.' });
+      if (result.kind === 'history_not_proven_never') return res.status(409).json({ error: 'L’historique ne prouve pas que cette évaluation n’a jamais été notée.', code: 'EVALUATION_GRADE_HISTORY_NOT_PROVEN_NEVER' });
+      if (result.kind === 'has_grades') return res.status(409).json({ error: 'Cette évaluation contient des notes.', code: 'EVALUATION_HAS_GRADES' });
+      if (result.kind === 'official_reference') return res.status(409).json({ error: 'Un bulletin officiel référence cette évaluation.', code: 'OFFICIAL_BULLETIN_REFERENCE' });
+      if (result.kind === 'dependency_exists') return res.status(409).json({ error: 'Une participation ou une dépendance empêche la suppression; aucune ligne liée ne sera supprimée en cascade.', code: 'EVALUATION_DEPENDENCY_EXISTS' });
+      return res.json({ ok: true, deletedEvaluationId: evaluationId });
+    } catch (err: any) {
+      if (err?.code === '23503') return res.status(409).json({ error: 'Une dépendance empêche la suppression; aucune donnée liée n’a été supprimée.', code: 'EVALUATION_DEPENDENCY_EXISTS' });
+      if (err?.code === '23514') return res.status(409).json({ error: 'La protection de l’historique ou des bulletins a refusé la suppression.', code: 'EVALUATION_HISTORY_PROTECTED' });
+      if (err?.code === '40001' || err?.code === '40P01' || err?.code === '55P03') return res.status(409).json({ error: 'Une modification concurrente empêche la suppression; réessayez.', code: 'EVALUATION_DELETE_CONCURRENT_CONFLICT' });
+      console.error('Evaluation deletion failed:', err);
+      return res.status(500).json({ error: 'La suppression protégée de l’évaluation a échoué.' });
     }
   });
 
@@ -20060,8 +20454,11 @@ if (uniqueParentIds.length > 0) {
       if (!req.user) return res.status(401).json({ error: 'Unauthenticated' });
       const actor = await resolveActor(req);
       if (!actor) return res.status(404).json({ error: 'User not found' });
-      if (actor.role === 'parent' || actor.role === 'teacher') return res.status(403).json({ error: 'Forbidden' });
-      if (actor.role !== 'super_admin' && !isSchoolOperationsRole(actor.role)) return res.status(403).json({ error: 'Forbidden' });
+      if (actor.role !== 'super_admin') return res.status(403).json({ error: 'Forbidden', code: 'SUPER_ADMIN_REQUIRED' });
+      return res.status(410).json({
+        error: 'La suppression en masse est désactivée. Utilisez la suppression protégée d’une évaluation individuelle avec motif et confirmation.',
+        code: 'LEGACY_BULK_EVALUATION_DELETE_DISABLED',
+      });
 
       let evaluationIds: number[] = [];
       if (actor.role === 'super_admin') {

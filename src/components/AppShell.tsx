@@ -535,6 +535,7 @@ export default function AppShell() {
           teacherId={currentRole === 'teacher' ? currentTeacherProfile?.id : undefined}
           onAddEvaluation={handleAddEvaluation}
           onAddGrade={handleAddGrade}
+          onGradeOperationsChanged={fetchAllData}
         />
       );
     }

@@ -58,6 +58,9 @@ const createBuilder = (table: any, rows: any[]) => ({
   leftJoin() {
     return this;
   },
+  for() {
+    return this;
+  },
   limit() {
     return this;
   },
@@ -101,12 +104,15 @@ const createBuilder = (table: any, rows: any[]) => ({
 const mockDb = {
   select: () => createBuilder(null, []),
   insert: () => ({ values: (values: any) => ({ returning: async () => { const inserted = { id: mockDbState.grades.length + 1, ...values }; mockDbState.grades.push(inserted); return [inserted]; } }) }),
-  update: () => ({ set: (values: any) => ({ where: () => ({ returning: async () => { const updated = { id: 1, ...values }; return [updated]; } }) }) }),  execute: async (_sql: any) => [],};
+  update: () => ({ set: (values: any) => ({ where: () => ({ returning: async () => { const updated = { id: 1, ...values }; return [updated]; } }) }) }),
+  execute: async (_sql: any) => ({ rows: [] }),
+  transaction: async (callback: any) => callback(mockDb),
+};
 
-vi.mock('../src/db/index.ts', () => ({ db: mockDb }));
-vi.mock('../src/db', () => ({ db: mockDb }));
-vi.mock('src/db/index.ts', () => ({ db: mockDb }));
-vi.mock('src/db', () => ({ db: mockDb }));
+vi.mock('../src/db/index.ts', () => ({ db: mockDb, EVALUATION_GRADE_LOCK_NAMESPACE: 1_163_284_061 }));
+vi.mock('../src/db', () => ({ db: mockDb, EVALUATION_GRADE_LOCK_NAMESPACE: 1_163_284_061 }));
+vi.mock('src/db/index.ts', () => ({ db: mockDb, EVALUATION_GRADE_LOCK_NAMESPACE: 1_163_284_061 }));
+vi.mock('src/db', () => ({ db: mockDb, EVALUATION_GRADE_LOCK_NAMESPACE: 1_163_284_061 }));
 
 vi.mock('../src/middleware/auth.ts', async () => {
   const actual = await vi.importActual('../src/middleware/auth.ts');

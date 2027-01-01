@@ -238,6 +238,7 @@ export interface Evaluation {
   coefficient: number;
   maxScore: number;
   countInBulletin?: boolean;
+  gradeHistoryState?: 'never' | 'ever' | 'unknown';
   date: string;
   createdAt?: string;
 }

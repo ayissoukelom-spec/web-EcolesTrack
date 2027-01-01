@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   calculateAnnualBulletinResults,
   buildSubjectTeacherNameMap,
+  createDbBulletinSnapshotPersistence,
   generateBulletinSnapshot,
   groupBulletinLinesBySubjectType,
   resolveAnnualPeriodScope,
@@ -27,7 +28,10 @@ const { mockedDb } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../db/index.ts', () => ({ db: mockedDb }));
+vi.mock('../db/index.ts', () => ({
+  db: mockedDb,
+  withEvaluationGradeLocks: vi.fn((_ids: number[], action: () => Promise<unknown>) => action()),
+}));
 
 describe('calcul de la moyenne et du rang annuels', () => {
   it('calcule la moyenne et le rang annuels sur deux semestres, sans dépendre de orderIndex', () => {
@@ -1246,5 +1250,23 @@ describe('generateBulletinSnapshot', () => {
 
     const mathLine = state.bulletinLines.find((line) => line.bulletinId === 1 && line.subjectName === 'Math');
     expect(mathLine).toMatchObject({ interrogation: 10, average: 15, rank: 1 });
+  });
+});
+
+describe('cohérence concurrente des sources de bulletin', () => {
+  it('verrouille en lecture les évaluations avant de lire leurs notes', async () => {
+    const query: Record<string, any> = {};
+    query.from = vi.fn(() => query);
+    query.where = vi.fn(() => query);
+    query.for = vi.fn().mockResolvedValue([]);
+    mockedDb.transaction.mockImplementationOnce((run: any) => run({
+      execute: vi.fn().mockResolvedValue({ rows: [] }),
+      select: vi.fn(() => query),
+    }));
+
+    const persistence = createDbBulletinSnapshotPersistence();
+    await persistence.transaction((context) => context.getClassTermEvaluations(10, 7, 1));
+
+    expect(query.for).toHaveBeenCalledWith('share');
   });
 });

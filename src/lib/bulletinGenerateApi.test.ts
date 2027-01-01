@@ -19,7 +19,10 @@ const { mockedDb } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../db/index.ts', () => ({ db: mockedDb }));
+vi.mock('../db/index.ts', () => ({
+  db: mockedDb,
+  withEvaluationGradeLocks: vi.fn((_ids: number[], action: () => Promise<unknown>) => action()),
+}));
 
 vi.mock('./studentAccess', () => ({
   default: {
@@ -256,7 +259,7 @@ describe('registerBulletinGenerateRoute', () => {
       }))).rejects.toMatchObject({
         code: 'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
       });
-      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'select']);
+      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'advisory-lock', 'select']);
       expect(restoreDb.getTransactionCount()).toBe(1);
     } finally {
       restoreDb();
@@ -308,7 +311,7 @@ describe('registerBulletinGenerateRoute', () => {
         code: 'OFFICIAL_BULLETIN_SOURCE_ALREADY_EXISTS',
         bulletinId: 1702,
       });
-      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'select']);
+      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'advisory-lock', 'select']);
       expect(restoreDb.getTransactionCount()).toBe(1);
     } finally {
       restoreDb();
@@ -349,7 +352,7 @@ describe('registerBulletinGenerateRoute', () => {
         appreciation: null,
         generatedAt: new Date('2025-03-31T00:00:00.000Z'),
       }))).resolves.toMatchObject({ id: 701 });
-      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'select', 'insert-source']);
+      expect(restoreDb.transactionEvents).toEqual(['advisory-lock', 'advisory-lock', 'select', 'insert-source']);
       expect(restoreDb.getTransactionCount()).toBe(1);
     } finally {
       restoreDb();
@@ -519,6 +522,7 @@ describe('registerBulletinGenerateRoute', () => {
       set: () => ({ where: async () => [] }),
     } as any));
     const transactionSpy = vi.spyOn(db, 'transaction').mockImplementation(async (run: any) => run({
+      execute: async () => ({ rows: [] }),
       select: () => ({
         from: () => ({
           where: () => ({
@@ -1910,8 +1914,9 @@ describe('registerBulletinGenerateRoute', () => {
         }),
       });
 
-      expect(changedRequest.status).toBe(409);
-      expect(await changedRequest.json()).toMatchObject({
+      const changedRequestBody = await changedRequest.json();
+      expect(changedRequest.status, JSON.stringify(changedRequestBody)).toBe(409);
+      expect(changedRequestBody).toMatchObject({
         code: 'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
       });
       expect(generateHandler).toHaveBeenCalledTimes(1);

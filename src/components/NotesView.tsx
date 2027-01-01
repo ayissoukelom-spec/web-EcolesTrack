@@ -32,6 +32,7 @@ import { validateGradeScore } from '../lib/gradeValidation';
 import { getGradeBadgeClass, getGradeBand } from '../lib/gradeColor';
 import { sortStudentsAlphabetically } from '../lib/studentOrdering';
 import GroupedEvaluationPublicationForm from './GroupedEvaluationPublicationForm';
+import EvaluationGradeLifecyclePanel from './EvaluationGradeLifecyclePanel';
 
 interface NotesViewProps {
   evaluationsList: Evaluation[];
@@ -55,6 +56,7 @@ interface NotesViewProps {
   // Test helper: directly trigger save for a student (tests only)
   testTriggerSaveForStudentId?: number | null;
   onGroupedEvaluationPublication?: () => void | Promise<void>;
+  onGradeOperationsChanged?: () => void | Promise<void>;
 }
 
 const getEvaluationSubjectValue = (evaluation: Evaluation) => evaluation.subjectId != null
@@ -82,6 +84,7 @@ export default function NotesView({
   testTriggerSaveForStudentId,
   onAddClass,
   onGroupedEvaluationPublication,
+  onGradeOperationsChanged,
 }: NotesViewProps) {
   const { role, activeSchoolId } = useAuth();
   const userRole = role as UserRole;
@@ -1397,6 +1400,13 @@ export default function NotesView({
           )}
         </div>
       </div>
+
+      <EvaluationGradeLifecyclePanel
+        evaluations={evaluationsList}
+        grades={gradesList}
+        selectedEvaluationId={activeSelectedEvalId ? Number(activeSelectedEvalId) : null}
+        onComplete={onGradeOperationsChanged}
+      />
 
       {saveStatus && (
         <div className="p-3 bg-emerald-50 text-emerald-700 text-xs border border-emerald-100 rounded-xl font-semibold animate-bounce">

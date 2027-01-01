@@ -182,6 +182,7 @@ function createBuilder(table: any, rows: any[]) {
     },
     innerJoin() { return this; },
     leftJoin() { return this; },
+    for() { return this; },
     where(cond?: any) {
       if (!cond) return this;
       const conditions = extractConditions(cond);
@@ -300,6 +301,23 @@ const mockDb = {
         }
         return [values];
       },
+      onConflictDoUpdate: ({ set }: { set: Record<string, any> }) => ({
+        returning: async () => {
+          const name = resolveTableName(table);
+          if (name !== 'evaluationParticipations') return [];
+          const existing = mockDbState.evaluationParticipations.find((row: any) => (
+            Number(row.evaluationId) === Number(values.evaluationId)
+            && Number(row.studentId) === Number(values.studentId)
+          ));
+          if (existing) {
+            Object.assign(existing, set);
+            return [existing];
+          }
+          const inserted = { id: getNextId('evaluationParticipations'), ...values };
+          mockDbState.evaluationParticipations.push(inserted);
+          return [inserted];
+        },
+      }),
     }),
   }),
   update: (table: any) => ({
@@ -343,10 +361,10 @@ const mockDb = {
   },
 };
 
-vi.mock('../src/db/index.ts', () => ({ db: mockDb }));
-vi.mock('../src/db', () => ({ db: mockDb }));
-vi.mock('src/db/index.ts', () => ({ db: mockDb }));
-vi.mock('src/db', () => ({ db: mockDb }));
+vi.mock('../src/db/index.ts', () => ({ db: mockDb, EVALUATION_GRADE_LOCK_NAMESPACE: 1_163_284_061 }));
+vi.mock('../src/db', () => ({ db: mockDb, EVALUATION_GRADE_LOCK_NAMESPACE: 1_163_284_061 }));
+vi.mock('src/db/index.ts', () => ({ db: mockDb, EVALUATION_GRADE_LOCK_NAMESPACE: 1_163_284_061 }));
+vi.mock('src/db', () => ({ db: mockDb, EVALUATION_GRADE_LOCK_NAMESPACE: 1_163_284_061 }));
 
 vi.mock('../src/middleware/auth.ts', async () => {
   const actual = await vi.importActual('../src/middleware/auth.ts');
@@ -390,7 +408,7 @@ describe('Evaluation participations and notification lifecycle', () => {
   beforeAll(async () => {
     const serverModule = await import('../server.ts');
     app = await serverModule.createApp();
-  });
+  }, 30_000);
 
   beforeEach(() => {
     mockDbState.users = [{ id: 1, uid: 'sim-user', email: 'teacher@example.com', role: 'super_admin', schoolId: null }];

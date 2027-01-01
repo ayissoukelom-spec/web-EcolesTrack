@@ -1,7 +1,7 @@
 import type express from 'express';
 import { createHash } from 'node:crypto';
 import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, withEvaluationGradeLocks } from '../db/index.ts';
 import { requireRole, verifyToken } from '../middleware/auth.ts';
 import studentAccess, { isApprovedClassForSchool } from './studentAccess';
 import { bulletinGenerations } from '../db/schema.ts';
@@ -979,6 +979,7 @@ export const calculateOfficialClassResults = (
 export const createDbBulletinSnapshotPersistence = (): BulletinSnapshotPersistence => ({
   transaction: async <T>(run: (ctx: BulletinSnapshotContext) => Promise<T>) => {
     return db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '15s'`);
       const ctx: BulletinSnapshotContext = {
         async appendAuditEvent(event) {
           await writeAuditEvent(tx, event);
@@ -1064,7 +1065,7 @@ export const createDbBulletinSnapshotPersistence = (): BulletinSnapshotPersisten
                 )`,
               ),
             ),
-          ));
+          )).for('share');
         },
         async getGradesForStudents(studentIds, evaluationIds) {
           if (studentIds.length === 0 || evaluationIds.length === 0) return [];
@@ -1554,6 +1555,7 @@ export const registerBulletinGenerateRoute = (
     const status = Number(record?.status);
     if (Number.isInteger(status) && status >= 400 && status <= 599) return status;
     const code = typeof record?.code === 'string' ? record.code : '';
+    if (code === '55P03' || code === '40001' || code === '40P01') return 409;
     if (/^[0-9A-Z]{5}$/.test(code) || code.endsWith('_UNAVAILABLE')
       || code.endsWith('_DISABLED') || code === 'OFFICIAL_BULLETIN_CONFIGURATION_REQUIRED') return 503;
     if (code === 'OFFICIAL_BULLETIN_ACTION_FORBIDDEN'
@@ -2568,46 +2570,50 @@ export const registerBulletinGenerateRoute = (
             return res.status(403).json({ error: 'Student is not in the authorized calculation cohort', code: 'STUDENT_ACCESS_DENIED' });
           }
           let calculationSource: Awaited<ReturnType<typeof prepareClassicGenerationSnapshot>>;
-          try {
-            calculationSource = await prepareClassicGenerationSnapshot({
-              classId: classRecord.id,
-              schoolYearId: classRecord.academicYearId,
-              termId,
-              generationType: 'individual',
-              schoolIds: [schoolId],
-              studentIds: [studentId],
-              cohortStudents,
-              evaluations: termEvaluations,
-              requestedInterrogationBySubject: req.body?.interrogationBySubject,
-            });
-          } catch (error) {
-            if (error instanceof InterrogationRuleValidationError) {
-              return res.status(400).json({ error: error.message, code: 'INVALID_INTERROGATION_RULES' });
-            }
-            throw error;
-          }
-          generationSnapshot = calculationSource.snapshot;
-          interrogationBySubject = calculationSource.interrogationBySubject;
-
           if (autoIssuance) {
-            const result = await runAutomaticGeneration({
-              request: req,
-              scope: {
-                schoolId,
-                classId: classRecord.id,
-                academicYearId: classRecord.academicYearId,
-                termId,
-              },
-              generationType: 'individual',
-              studentIds: [studentId],
-              requestKey: idempotencyKey,
-              auditActor: currentAuditActor,
-              onDiagnosticStep: (step) => {
-                automaticGenerationStep = step;
-              },
-              generationSnapshot,
-              interrogationBySubject,
-            });
+            let result;
+            try {
+              result = await withEvaluationGradeLocks(termEvaluations.map((evaluation) => evaluation.id), async () => {
+                // Read the academic source only after acquiring the same locks as grade mutations,
+                // and keep them until official issuance finishes.
+                calculationSource = await prepareClassicGenerationSnapshot({
+                  classId: classRecord.id,
+                  schoolYearId: classRecord.academicYearId,
+                  termId,
+                  generationType: 'individual',
+                  schoolIds: [schoolId],
+                  studentIds: [studentId],
+                  cohortStudents,
+                  evaluations: termEvaluations,
+                  requestedInterrogationBySubject: req.body?.interrogationBySubject,
+                });
+                generationSnapshot = calculationSource.snapshot;
+                interrogationBySubject = calculationSource.interrogationBySubject;
+                return runAutomaticGeneration({
+                  request: req,
+                  scope: {
+                    schoolId,
+                    classId: classRecord.id,
+                    academicYearId: classRecord.academicYearId,
+                    termId,
+                  },
+                  generationType: 'individual',
+                  studentIds: [studentId],
+                  requestKey: idempotencyKey,
+                  auditActor: currentAuditActor,
+                  onDiagnosticStep: (step) => {
+                    automaticGenerationStep = step;
+                  },
+                  generationSnapshot,
+                  interrogationBySubject,
+                });
+              });
+            } catch (error) {
+              if (error instanceof InterrogationRuleValidationError) {
+                return res.status(400).json({ error: error.message, code: 'INVALID_INTERROGATION_RULES' });
+              }
+              throw error;
+            }
             automaticGenerationStep = 'request';
             generationId = result.generationId;
             const generated = result.bulletins[0];
@@ -2630,6 +2636,27 @@ export const registerBulletinGenerateRoute = (
               officialIssuance: generated.officialIssuance,
             });
           }
+
+          try {
+            calculationSource = await prepareClassicGenerationSnapshot({
+              classId: classRecord.id,
+              schoolYearId: classRecord.academicYearId,
+              termId,
+              generationType: 'individual',
+              schoolIds: [schoolId],
+              studentIds: [studentId],
+              cohortStudents,
+              evaluations: termEvaluations,
+              requestedInterrogationBySubject: req.body?.interrogationBySubject,
+            });
+          } catch (error) {
+            if (error instanceof InterrogationRuleValidationError) {
+              return res.status(400).json({ error: error.message, code: 'INVALID_INTERROGATION_RULES' });
+            }
+            throw error;
+          }
+          generationSnapshot = calculationSource.snapshot;
+          interrogationBySubject = calculationSource.interrogationBySubject;
 
           const generation = await createBulletinGeneration({
             classId: classRecord.id,
@@ -2654,6 +2681,7 @@ export const registerBulletinGenerateRoute = (
       const persistence: BulletinSnapshotPersistence = {
         transaction: async <T>(run: (ctx: BulletinSnapshotContext) => Promise<T>) => {
           return db.transaction(async (tx) => {
+            await tx.execute(sql`SET LOCAL lock_timeout = '15s'`);
             const ctx: BulletinSnapshotContext = {
               async appendAuditEvent(event) {
                 await writeAuditEvent(tx, event);
@@ -2749,7 +2777,7 @@ export const registerBulletinGenerateRoute = (
                       )`,
                     ),
                   ),
-                ));
+                )).for('share');
               },
               async getGradesForStudents(studentIds, evaluationIds) {
                 if (studentIds.length === 0 || evaluationIds.length === 0) return [];
@@ -3052,6 +3080,67 @@ export const registerBulletinGenerateRoute = (
       }
 
       let calculationSource: Awaited<ReturnType<typeof prepareClassicGenerationSnapshot>>;
+      if (autoIssuance) {
+        let result;
+        try {
+          result = await withEvaluationGradeLocks(classEvaluations.map((evaluation) => evaluation.id), async () => {
+            // Read under the grade locks and retain them until all official items finish.
+            calculationSource = await prepareClassicGenerationSnapshot({
+              classId,
+              schoolYearId: classRecord.academicYearId,
+              termId,
+              generationType: 'class',
+              schoolIds,
+              studentIds,
+              cohortStudents: classStudents.map((classStudent: any) => ({
+                id: Number(classStudent.id),
+                classId: Number(classStudent.classId),
+                schoolId: Number(classStudent.schoolId),
+              })),
+              evaluations: classEvaluations,
+              requestedInterrogationBySubject: req.body?.interrogationBySubject,
+            });
+            return runAutomaticGeneration({
+              request: req,
+              scope: {
+                schoolId: schoolIds[0],
+                classId,
+                academicYearId: classRecord.academicYearId,
+                termId,
+              },
+              generationType: 'class',
+              studentIds,
+              requestKey: batchIdempotencyKey,
+              auditActor: currentAuditActor,
+              onDiagnosticStep: (step) => {
+                automaticGenerationStep = step;
+              },
+              generationSnapshot: calculationSource.snapshot,
+              interrogationBySubject: calculationSource.interrogationBySubject,
+            });
+          });
+        } catch (error) {
+          if (error instanceof InterrogationRuleValidationError) {
+            return rejectBeforeGeneration(400, { error: error.message, code: 'INVALID_INTERROGATION_RULES' });
+          }
+          throw error;
+        }
+        automaticGenerationStep = 'request';
+        generationId = result.generationId;
+        const bulletinIds = result.bulletins
+          .map((bulletin) => bulletin.id)
+          .filter((id) => Number.isSafeInteger(id) && id > 0);
+        return res.status(result.status === 'failed' ? 409 : 201).json({
+          generationId: result.generationId,
+          status: result.status,
+          expectedCount: result.expectedCount,
+          completedCount: result.completedCount,
+          bulletinIds,
+          bulletins: result.bulletins,
+          failedBulletins: result.failedBulletins,
+        });
+      }
+
       try {
         calculationSource = await prepareClassicGenerationSnapshot({
           classId,
@@ -3073,41 +3162,6 @@ export const registerBulletinGenerateRoute = (
           return rejectBeforeGeneration(400, { error: error.message, code: 'INVALID_INTERROGATION_RULES' });
         }
         throw error;
-      }
-
-      if (autoIssuance) {
-        const result = await runAutomaticGeneration({
-          request: req,
-          scope: {
-            schoolId: schoolIds[0],
-            classId,
-            academicYearId: classRecord.academicYearId,
-            termId,
-          },
-          generationType: 'class',
-          studentIds,
-          requestKey: batchIdempotencyKey,
-          auditActor: currentAuditActor,
-          onDiagnosticStep: (step) => {
-            automaticGenerationStep = step;
-          },
-          generationSnapshot: calculationSource.snapshot,
-          interrogationBySubject: calculationSource.interrogationBySubject,
-        });
-        automaticGenerationStep = 'request';
-        generationId = result.generationId;
-        const bulletinIds = result.bulletins
-          .map((bulletin) => bulletin.id)
-          .filter((id) => Number.isSafeInteger(id) && id > 0);
-        return res.status(result.status === 'failed' ? 409 : 201).json({
-          generationId: result.generationId,
-          status: result.status,
-          expectedCount: result.expectedCount,
-          completedCount: result.completedCount,
-          bulletinIds,
-          bulletins: result.bulletins,
-          failedBulletins: result.failedBulletins,
-        });
       }
 
       const generation = await createBulletinGeneration({

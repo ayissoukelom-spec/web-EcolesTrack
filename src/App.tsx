@@ -2939,6 +2939,7 @@ export default function App() {
                     teacherId={currentRole === 'teacher' ? currentTeacherProfile?.id : undefined}
                     onAddEvaluation={handleAddEvaluation}
                     onAddGrade={handleAddGrade}
+                    onGradeOperationsChanged={fetchAllData}
                     onGroupedEvaluationPublication={() => { void fetchAllData(false); }}
                   />
                 )

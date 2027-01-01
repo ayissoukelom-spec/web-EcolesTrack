@@ -44,6 +44,43 @@ pool.on('error', (err) => {
 export const db = drizzle(pool, { schema });
 
 export const NOTIFICATION_RECIPIENT_LOCK_NAMESPACE = 1_163_284_052;
+export const EVALUATION_GRADE_LOCK_NAMESPACE = 1_163_284_061;
+
+/** Hold the same per-evaluation advisory locks used by grade mutations for the full official issuance. */
+export async function withEvaluationGradeLocks<T>(evaluationIds: number[], action: () => Promise<T>): Promise<T> {
+  const ids = Array.from(new Set(evaluationIds)).sort((a, b) => a - b);
+  if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new Error('Invalid evaluation ID for grade lifecycle lock.');
+  }
+  if (ids.length === 0) return action();
+  const client = await pool.connect();
+  const acquired: number[] = [];
+  let releaseError: Error | undefined;
+  try {
+    await client.query("SET lock_timeout = '15s'");
+    try {
+      for (const id of ids) {
+        await client.query('SELECT pg_advisory_lock($1, $2)', [EVALUATION_GRADE_LOCK_NAMESPACE, id]);
+        acquired.push(id);
+      }
+    } finally {
+      await client.query('RESET lock_timeout');
+    }
+    return await action();
+  } finally {
+    try {
+      for (const id of acquired.reverse()) {
+        const { rows } = await client.query('SELECT pg_advisory_unlock($1, $2) AS unlocked', [EVALUATION_GRADE_LOCK_NAMESPACE, id]);
+        if (rows[0]?.unlocked !== true) throw new Error('Evaluation grade lifecycle lock was not held at release.');
+      }
+    } catch (unlockError) {
+      releaseError = unlockError instanceof Error ? unlockError : new Error('Failed to release evaluation grade lifecycle lock.');
+      throw unlockError;
+    } finally {
+      client.release(releaseError);
+    }
+  }
+}
 
 export async function withNotificationRecipientAccountLock<T>(
   userId: number,

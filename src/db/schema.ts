@@ -544,6 +544,7 @@ export const evaluations = pgTable('evaluations', {
   coefficient: integer('coefficient').default(1).notNull(),
   maxScore: integer('max_score').default(20).notNull(),
   countInBulletin: boolean('count_in_bulletin').default(true).notNull(),
+  gradeHistoryState: text('grade_history_state').default('never').notNull(),
   date: text('date').notNull(), // YYYY-MM-DD
   createdAt: timestamp('created_at').defaultNow(),
 }, (table) => ({
@@ -551,6 +552,10 @@ export const evaluations = pgTable('evaluations', {
     .on(table.schoolId, table.termId, table.classId, table.sequenceNumber)
     .where(sql`${table.sequenceNumber} IS NOT NULL`),
   evaluationPublicationIdx: index('evaluations_publication_id_idx').on(table.publicationId),
+  gradeHistoryStateCheck: check(
+    'evaluations_grade_history_state_check',
+    sql`${table.gradeHistoryState} IN ('never', 'ever', 'unknown')`,
+  ),
   evaluationPublicationClassSubjectUniqueIdx: uniqueIndex('evaluations_publication_class_subject_unique')
     .on(table.publicationId, table.classId, table.subjectId)
     .where(sql`${table.publicationId} IS NOT NULL`),
@@ -568,18 +573,21 @@ export const evaluations = pgTable('evaluations', {
 // 9. Grades (Notes)
 export const grades = pgTable('grades', {
   id: serial('id').primaryKey(),
-  evaluationId: integer('evaluation_id').references(() => evaluations.id, { onDelete: 'cascade' }).notNull(),
+  evaluationId: integer('evaluation_id').references(() => evaluations.id).notNull(),
   studentId: integer('student_id').references(() => students.id, { onDelete: 'cascade' }).notNull(),
   score: text('score').notNull(), // text (allows "Abs", "15.5", "18.0")
   remarks: text('remarks'),
   editCount: integer('edit_count').default(0).notNull(),
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
-});
+}, (table) => ({
+  evaluationStudentUniqueIdx: uniqueIndex('grades_evaluation_student_uq')
+    .on(table.evaluationId, table.studentId),
+}));
 
 export const evaluationParticipations = pgTable('evaluation_participations', {
   id: serial('id').primaryKey(),
-  evaluationId: integer('evaluation_id').references(() => evaluations.id, { onDelete: 'cascade' }).notNull(),
+  evaluationId: integer('evaluation_id').references(() => evaluations.id).notNull(),
   studentId: integer('student_id').references(() => students.id, { onDelete: 'cascade' }).notNull(),
   status: text('status').default('pending').notNull(), // pending | graded | absent
   createdAt: timestamp('created_at').defaultNow(),
@@ -769,7 +777,7 @@ export const absenceControls = pgTable('absence_controls', {
 export const notifications = pgTable('notifications', {
   id: serial('id').primaryKey(),
   userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(), // Recipient users.id
-  evaluationId: integer('evaluation_id').references(() => evaluations.id, { onDelete: 'cascade' }),
+  evaluationId: integer('evaluation_id').references(() => evaluations.id, { onDelete: 'set null' }),
   publicationId: integer('publication_id').references(() => evaluationPublications.id, { onDelete: 'restrict' }),
   title: text('title').notNull(),
   body: text('body').notNull(),
