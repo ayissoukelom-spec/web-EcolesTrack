@@ -729,6 +729,8 @@ export interface OfficialBulletinSecureAutomaticIssuanceInput {
 export interface OfficialBulletinSecureAutomaticIssuanceResult
   extends OfficialBulletinSecureIssuanceResult {
   readonly decision: OfficialBulletinAutomaticDecision;
+  /** Source recovered from a verified signed snapshot during idempotent replay. */
+  readonly sourceBulletinId?: number;
 }
 
 export interface OfficialBulletinSecureIssuanceOrchestrator {
@@ -7111,6 +7113,21 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           getQrTokenCipher(),
         );
         const snapshotSourceId = snapshot.pdf.id;
+        if (
+          !isPositiveSafeInteger(snapshotSourceId)
+          || (context.version.sourceBulletinId !== null
+            && context.version.sourceBulletinId !== snapshotSourceId)
+          || (sourceBulletinId !== undefined && sourceBulletinId !== snapshotSourceId)
+        ) {
+          throw new OfficialBulletinIssuanceServiceError(
+            'OFFICIAL_BULLETIN_SOURCE_MISMATCH',
+            'The signed official snapshot and registered source bulletin do not match.',
+          );
+        }
+        if (matchingIssuance !== null) {
+          sourceBulletinId = snapshotSourceId;
+          trustedSourceData = bulletinPdfDataFromSnapshot(snapshot);
+        }
         const snapshotRequestSha256 = createOfficialBulletinAcademicFingerprint(snapshot);
         const snapshotRequestSha256V2 = createOfficialBulletinAcademicFingerprintV2(snapshot);
         const legacySnapshotRequestSha256 = createHash('sha256')
@@ -7505,7 +7522,11 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
             ? {}
             : { resume: { preparationId: reservation.preparationId } }),
         }, onDiagnosticStage);
-        return { ...result, decision: reservation.decision };
+        return {
+          ...result,
+          decision: reservation.decision,
+          sourceBulletinId,
+        };
       }
 
       if (
@@ -7525,7 +7546,11 @@ export function createOfficialBulletinSecureIssuanceOrchestrator(
           versionId: reservation.versionId,
           idempotencyKey: input.idempotencyKey,
         });
-        return { ...result, decision: reservation.decision };
+        return {
+          ...result,
+          decision: reservation.decision,
+          sourceBulletinId,
+        };
       }
 
       const decisionErrors: Partial<Record<OfficialBulletinAutomaticDecision, {

@@ -1432,11 +1432,19 @@ describe('registerBulletinGenerateRoute', () => {
       [{ id: 53, academicYearId: 4, schoolId: 25 }],
       [{ id: 2, academicYearId: 4, startDate: '2025-01-01', endDate: '2025-03-31' }],
       [],
-      () => replaySourceRows.length ? [replaySourceRows[0]] : [],
-      () => replaySourceRows.length
-        ? replayGenerationRows.filter((row) => row.id === replaySourceRows[0].generationId)
-        : [],
-      () => replaySourceRows.length ? [replaySourceRows[0]] : [],
+      () => replaySourceRows,
+      (_table, condition) => {
+        const numbers: number[] = [];
+        const visit = (value: unknown, seen = new Set<object>()) => {
+          if (typeof value === 'number') numbers.push(value);
+          if (!value || typeof value !== 'object' || seen.has(value)) return;
+          seen.add(value);
+          Object.values(value).forEach((nested) => visit(nested, seen));
+        };
+        visit(condition);
+        return replayGenerationRows.filter((row) => numbers.includes(Number(row.id)));
+      },
+      () => replaySourceRows,
     );
     const restoreDb = mockAutomaticGenerationDatabase(selectRows);
     const verifyMiddleware = (req: any, _res: any, next: any) => {
@@ -1496,12 +1504,13 @@ describe('registerBulletinGenerateRoute', () => {
       const sourceBulletinId = input.sourceBulletinId as number;
       const result = {
         decision: copyNumber === 1 ? 'first_issuance_reserved' : 'duplicate_reserved',
+        sourceBulletinId,
         preparationId: `prep-${input.studentId}-${copyNumber}`,
         officialBulletinId: input.studentId + 5000,
         issuance: {
           id: copyNumber,
           state: 'completed',
-          versionId: input.studentId + 9000,
+          versionId: input.studentId + 9000 + copyNumber,
           copyKind: copyNumber === 1 ? 'first' : 'duplicate',
           copyNumber,
         },
@@ -1769,6 +1778,7 @@ describe('registerBulletinGenerateRoute', () => {
       }
       const result = {
         decision: 'first_issuance_reserved',
+        sourceBulletinId: 1300,
         preparationId: 'resumed-preparation',
         officialBulletinId: 5010,
         issuance: {
@@ -2105,6 +2115,7 @@ describe('registerBulletinGenerateRoute', () => {
     const generateHandler = vi.fn();
     const issueOfficialAutomatically = vi.fn(async () => ({
       decision: 'first_issuance_reserved',
+      sourceBulletinId: 123,
       preparationId: 'historical-preparation',
       officialBulletinId: 5010,
       issuance: {
@@ -2130,7 +2141,7 @@ describe('registerBulletinGenerateRoute', () => {
             state: 'completed',
             version_id: 9021,
           }],
-          versions: [{ id: 9021, source_bulletin_id: 123 }],
+          versions: [{ id: 9021, source_bulletin_id: null }],
         }),
         issueOfficialAutomatically,
       });
@@ -2149,10 +2160,220 @@ describe('registerBulletinGenerateRoute', () => {
       expect(response.status).toBe(200);
       expect(body).toMatchObject({ id: 123, studentId: 10 });
       expect(generateHandler).not.toHaveBeenCalled();
+      expect((restoreDb as any).generationInserts).toHaveLength(0);
       expect(issueOfficialAutomatically).toHaveBeenCalledWith(
-        expect.objectContaining({ sourceBulletinId: 123, idempotencyKey }),
+        expect.objectContaining({ sourceBulletinId: undefined, idempotencyKey }),
         expect.any(Function),
       );
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it.each([
+    ['a signed snapshot with a contradictory source ID', async () => ({
+      decision: 'duplicate_reserved',
+      sourceBulletinId: 124,
+      preparationId: 'verified-preparation',
+      officialBulletinId: 5010,
+      issuance: {
+        id: 25,
+        state: 'completed',
+        versionId: 9025,
+        copyKind: 'duplicate' as const,
+        copyNumber: 2,
+      },
+      resumed: true,
+    }), 'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE', 503],
+    ['an unverifiable signed snapshot', async () => {
+      throw Object.assign(new Error('The signed snapshot is invalid.'), {
+        code: 'OFFICIAL_BULLETIN_INTEGRITY_FAILURE',
+      });
+    }, 'OFFICIAL_BULLETIN_INTEGRITY_FAILURE', 409],
+  ] as const)('refuses a completed replay with %s before creating a generation', async (_label, issueResult, expectedCode, expectedStatus) => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const requestKey = '00000000-0000-4000-8000-000000000025';
+    const idempotencyKey = createHash('sha256')
+      .update([requestKey, 25, 53, 4, 2, 10].join(':'))
+      .digest('hex');
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([
+      [{ classId: 53, schoolId: 25 }],
+      [{ id: 53, academicYearId: 4, schoolId: 25 }],
+      [{ id: 2, academicYearId: 4, startDate: '2025-01-01', endDate: '2025-03-31' }],
+      [],
+    ]);
+    const issueOfficialAutomatically = vi.fn(issueResult);
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: ((req: any, _res: any, next: any) => {
+          req.user = { id: 1, uid: 'admin-1', role: 'super_admin', appRole: 'admin' };
+          next();
+        }) as any,
+        resolveAvailableTerm: resolveTestTerm,
+        generateHandler: vi.fn(),
+        readOfficialHistory: async () => ({
+          identity: { school_id: 25, student_id: 10, academic_year_id: 4, term_id: 2 },
+          issuances: [{
+            idempotency_key: idempotencyKey,
+            state: 'completed',
+            version_id: 9025,
+          }],
+          versions: [{ id: 9025, source_bulletin_id: 123 }],
+          events: [],
+          preparations: [],
+        }),
+        issueOfficialAutomatically,
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ studentId: 10, termId: 2, idempotencyKey: requestKey }),
+      });
+      expect(response.status).toBe(expectedStatus);
+      expect(await response.json()).toMatchObject({
+        code: expectedCode,
+      });
+      expect(issueOfficialAutomatically).toHaveBeenCalledOnce();
+      expect((restoreDb as any).generationInserts).toHaveLength(0);
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it('refuses a recovered source whose school, student, year, period, or generation scope differs', async () => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const requestKey = '00000000-0000-4000-8000-000000000026';
+    const idempotencyKey = createHash('sha256')
+      .update([requestKey, 25, 53, 4, 2, 10].join(':'))
+      .digest('hex');
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([
+      [{ classId: 53, schoolId: 25 }],
+      [{ id: 53, academicYearId: 4, schoolId: 25 }],
+      [{ id: 2, academicYearId: 4, startDate: '2025-01-01', endDate: '2025-03-31' }],
+      [],
+      [{
+        id: 123,
+        studentId: 999,
+        classId: 53,
+        schoolYearId: 4,
+        termId: 2,
+        generationId: 701,
+        calculationSnapshot: null,
+      }],
+    ]);
+    const issueOfficialAutomatically = vi.fn(async () => ({
+      decision: 'duplicate_reserved',
+      sourceBulletinId: 123,
+      preparationId: 'verified-preparation',
+      officialBulletinId: 5010,
+      issuance: {
+        id: 26,
+        state: 'completed',
+        versionId: 9026,
+        copyKind: 'duplicate' as const,
+        copyNumber: 2,
+      },
+      resumed: true,
+    }));
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: ((req: any, _res: any, next: any) => {
+          req.user = { id: 1, uid: 'admin-1', role: 'super_admin', appRole: 'admin' };
+          next();
+        }) as any,
+        resolveAvailableTerm: resolveTestTerm,
+        generateHandler: vi.fn(),
+        readOfficialHistory: async () => ({
+          identity: { school_id: 25, student_id: 10, academic_year_id: 4, term_id: 2 },
+          issuances: [{ idempotency_key: idempotencyKey, state: 'completed', version_id: 9026 }],
+          versions: [{ id: 9026, source_bulletin_id: null }],
+          events: [],
+          preparations: [],
+        }),
+        issueOfficialAutomatically,
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ studentId: 10, termId: 2, idempotencyKey: requestKey }),
+      });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ code: 'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE' });
+      expect((restoreDb as any).generationInserts).toHaveLength(0);
+    } finally {
+      restoreDb();
+    }
+  });
+
+  it('does not replay an idempotent issuance whose version was replaced', async () => {
+    vi.stubEnv('OFFICIAL_BULLETIN_AUTOMATIC_ISSUANCE_ENABLED', 'true');
+    const requestKey = '00000000-0000-4000-8000-000000000024';
+    const idempotencyKey = createHash('sha256')
+      .update([requestKey, 25, 53, 4, 2, 10].join(':'))
+      .digest('hex');
+    const app = express();
+    app.use(express.json());
+    const restoreDb = mockAutomaticGenerationDatabase([
+      [{ classId: 53, schoolId: 25 }],
+      [{ id: 53, academicYearId: 4, schoolId: 25 }],
+      [{ id: 2, academicYearId: 4, startDate: '2025-01-01', endDate: '2025-03-31' }],
+      [],
+    ]);
+    const issueOfficialAutomatically = vi.fn();
+    try {
+      registerBulletinGenerateRoute(app, {
+        resolveActor: async () => ({ id: 1, role: 'super_admin', schoolId: null }),
+        verifyMiddleware: ((req: any, _res: any, next: any) => {
+          req.user = { id: 1, uid: 'admin-1', role: 'super_admin', appRole: 'admin' };
+          next();
+        }) as any,
+        resolveAvailableTerm: resolveTestTerm,
+        generateHandler: vi.fn(),
+        readOfficialHistory: async () => ({
+          identity: { school_id: 25, student_id: 10, academic_year_id: 4, term_id: 2 },
+          issuances: [{
+            idempotency_key: idempotencyKey,
+            state: 'completed',
+            version_id: 9021,
+          }],
+          versions: [{ id: 9021, source_bulletin_id: null, version_number: 1 }],
+          events: [{ version_id: 9021, event_number: 2, event_type: 'replaced' }],
+          preparations: [],
+        }),
+        issueOfficialAutomatically,
+      });
+      await new Promise<void>((resolve) => {
+        activeServer = app.listen(0, () => resolve());
+      });
+      const address = activeServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const response = await fetch(`http://127.0.0.1:${port}/api/bulletins/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ studentId: 10, termId: 2, idempotencyKey: requestKey }),
+      });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        code: 'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+      });
+      expect(issueOfficialAutomatically).not.toHaveBeenCalled();
+      expect((restoreDb as any).generationInserts).toHaveLength(0);
     } finally {
       restoreDb();
     }

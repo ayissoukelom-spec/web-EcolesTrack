@@ -1240,6 +1240,7 @@ interface RegisterBulletinGenerateRouteOptions {
     onDiagnosticStage?: (stage: string, substage?: string) => void,
   ) => Promise<{
     decision: string;
+    sourceBulletinId?: number;
     preparationId: string | null;
     officialBulletinId: number;
     issuance: {
@@ -1732,6 +1733,17 @@ export const registerBulletinGenerateRoute = (
           === getStudentIdempotencyKey(studentId)
       ));
     };
+    const isRetiredVersion = (history: Record<string, unknown>, versionId: number) => {
+      const versionEvents = (Array.isArray(history.events) ? history.events : [])
+        .map(asRecord)
+        .filter((event) => asPositiveInteger(event?.version_id ?? event?.versionId) === versionId)
+        .sort((left, right) => (
+          (asPositiveInteger(left?.event_number ?? left?.eventNumber) ?? 0)
+          - (asPositiveInteger(right?.event_number ?? right?.eventNumber) ?? 0)
+        ));
+      const latestEventType = versionEvents.at(-1)?.event_type ?? versionEvents.at(-1)?.eventType;
+      return latestEventType === 'replaced' || latestEventType === 'revoked';
+    };
     const readHistoryForStudent = (studentId: number) => options.readOfficialHistory!({
       request: input.request,
       targetSchoolId: input.scope.schoolId,
@@ -1760,6 +1772,23 @@ export const registerBulletinGenerateRoute = (
         ? findMatchingIssuance(history, studentId)
         : undefined
     ));
+    for (const [index, issuance] of completedIssuances.entries()) {
+      const history = initialHistories[index]?.history;
+      const versionId = asPositiveInteger(issuance?.version_id ?? issuance?.versionId);
+      if (
+        history
+        && issuance
+        && versionId !== null
+        && ['completed', 'issued'].includes(String(issuance.status ?? issuance.state))
+        && isRetiredVersion(history, versionId)
+      ) {
+        throw automaticGenerationError(
+          'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+          'Cette émission a été remplacée ou révoquée. Consultez la version officielle courante ou utilisez le parcours de rectification autorisé.',
+          409,
+        );
+      }
+    }
     const operationHasHistoricalProgress = initialHistories.some(({ studentId, history }) => {
       if (!history) return false;
       const issuance = findMatchingIssuance(history, studentId);
@@ -1771,47 +1800,88 @@ export const registerBulletinGenerateRoute = (
         : undefined;
       return Boolean(issuance || preparation);
     });
+    const historicalReplayResults = new Map<number, {
+      sourceBulletinId: number;
+      result: Awaited<ReturnType<NonNullable<typeof options.issueOfficialAutomatically>>>;
+    }>();
     if (
       completedIssuances.length === studentIds.length
       && completedIssuances.every((issuance) => (
         issuance && ['completed', 'issued'].includes(String(issuance.status ?? issuance.state))
       ))
     ) {
-      const sourceBulletinIds = completedIssuances.map((issuance, index) => {
-        const history = initialHistories[index].history;
+      // Always ask the secure issuance service to verify the signed snapshot,
+      // even when the registry's optional source_bulletin_id is populated.
+      const verifiedReplays = await Promise.all(initialHistories.map(async ({ studentId, history }) => {
         if (!history) {
           throw automaticGenerationError(
             'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
-            'The server could not verify a completed student history.',
+            'Le serveur ne peut pas vérifier l’historique officiel d’un élève.',
             503,
           );
         }
+        const issuance = findMatchingIssuance(history, studentId);
         const versionId = asPositiveInteger(issuance?.version_id ?? issuance?.versionId);
         const version = versionId !== null && Array.isArray(history.versions)
           ? history.versions.map(asRecord).find((candidate) => (
             asPositiveInteger(candidate?.id) === versionId
           ))
           : undefined;
-        return asPositiveInteger(
+        const registeredSourceId = asPositiveInteger(
           version?.sourceBulletinId ?? version?.source_bulletin_id,
         );
-      });
-      if (sourceBulletinIds.some((id) => id === null)) {
-        throw automaticGenerationError(
-          'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
-          'The registry cannot confirm every historical source bulletin.',
-          503,
-        );
-      }
-      const verifiedSourceBulletinIds = sourceBulletinIds.filter(
-        (id): id is number => id !== null,
-      );
-      const lockKey = `official-bulletin-generation-v1:${operationKey}`;
-      await db.transaction(async (tx) => {
-        await tx.execute(sql`
-          SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
-        `);
-      });
+        if (requestHasBestNRules && registeredSourceId !== null) {
+          const [registeredSource] = await db.select({
+            id: bulletins.id,
+            studentId: bulletins.studentId,
+            classId: bulletins.classId,
+            schoolYearId: bulletins.schoolYearId,
+            termId: bulletins.termId,
+            calculationSnapshot: bulletins.calculationSnapshot,
+          }).from(bulletins).where(eq(bulletins.id, registeredSourceId));
+          if (
+            !registeredSource
+            || registeredSource.id !== registeredSourceId
+            || registeredSource.studentId !== studentId
+            || registeredSource.classId !== input.scope.classId
+            || registeredSource.schoolYearId !== input.scope.academicYearId
+            || registeredSource.termId !== input.scope.termId
+            || registeredSource.calculationSnapshot == null
+          ) {
+            throw automaticGenerationError(
+              'OFFICIAL_BULLETIN_CALCULATION_SOURCE_UNAVAILABLE',
+              'Les règles de calcul demandées ne peuvent pas être vérifiées avec le snapshot historique.',
+              409,
+            );
+          }
+        }
+        const replay = await options.issueOfficialAutomatically!({
+          request: input.request,
+          targetSchoolId: input.scope.schoolId,
+          studentId,
+          academicYearId: input.scope.academicYearId,
+          termId: input.scope.termId,
+          sourceBulletinId: registeredSourceId ?? undefined,
+          idempotencyKey: getStudentIdempotencyKey(studentId),
+        }, (stage, substage) => {
+          diagnosticStage = stage;
+          diagnosticSubstage = substage ?? null;
+        });
+        const verifiedSourceId = asPositiveInteger(replay.sourceBulletinId);
+        if (
+          replay.issuance.state !== 'completed'
+          || verifiedSourceId === null
+          || (registeredSourceId !== null && replay.sourceBulletinId !== registeredSourceId)
+        ) {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+            'Le snapshot officiel vérifié ne confirme pas une émission terminée dans le périmètre demandé.',
+            503,
+          );
+        }
+        return { studentId, sourceBulletinId: verifiedSourceId, result: replay };
+      }));
+      const verifiedSourceBulletinIds = verifiedReplays.map((replay) => replay.sourceBulletinId);
       const historicalSources = await db.select({
         id: bulletins.id,
         studentId: bulletins.studentId,
@@ -1820,14 +1890,12 @@ export const registerBulletinGenerateRoute = (
         termId: bulletins.termId,
         generationId: bulletins.generationId,
         calculationSnapshot: bulletins.calculationSnapshot,
-      }).from(bulletins).where(inArray(
-        bulletins.id,
-        verifiedSourceBulletinIds,
-      ));
+      }).from(bulletins).where(inArray(bulletins.id, verifiedSourceBulletinIds));
       const sourceById = new Map(historicalSources.map((source) => [source.id, source]));
       const sources = verifiedSourceBulletinIds.map((id) => sourceById.get(id));
       if (sources.length !== studentIds.length || sources.some((source, index) => (
         !source
+        || source.id !== verifiedSourceBulletinIds[index]
         || source.studentId !== studentIds[index]
         || source.classId !== input.scope.classId
         || source.schoolYearId !== input.scope.academicYearId
@@ -1836,28 +1904,26 @@ export const registerBulletinGenerateRoute = (
       ))) {
         throw automaticGenerationError(
           'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
-          'A completed official issuance has no verifiable source bulletin in the authorized scope.',
+          'Un bulletin source confirmé ne correspond pas à la génération autorisée.',
           503,
         );
       }
       const verifiedSources = sources.filter(
         (source): source is NonNullable<typeof source> => source != null,
       );
-      const generationIds = new Set(verifiedSources.flatMap((source) => (
-        source.generationId == null ? [] : [source.generationId]
-      )));
+      const generationIds = new Set(verifiedSources.map((source) => source.generationId));
       if (generationIds.size !== 1) {
         throw automaticGenerationError(
           'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
-          'The completed official issuances do not belong to one coherent generation.',
+          'Les émissions terminées ne correspondent pas à une seule génération.',
           503,
         );
       }
       const [generationId] = generationIds;
-      if (generationId === undefined) {
+      if (generationId === undefined || generationId === null) {
         throw automaticGenerationError(
           'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
-          'The completed official issuances do not reference a generation.',
+          'Les émissions terminées ne référencent aucune génération vérifiable.',
           503,
         );
       }
@@ -1866,16 +1932,17 @@ export const registerBulletinGenerateRoute = (
       const generationSnapshot = asRecord(historicalGeneration?.calculationSnapshot);
       const storedOperationKey = generationSnapshot?.officialOperationKey;
       const storedStudentIds = generationSnapshot?.officialStudentIds;
+      const allowLegacyCompletedReplay = generationSnapshot === null
+        && !requestHasBestNRules
+        && verifiedSources.every((source) => source.calculationSnapshot == null);
       if (
         requestHasBestNRules
-        && (
-          !generationSnapshot?.interrogationBySubject
-          || verifiedSources.some((source) => source.calculationSnapshot == null)
-        )
+        && (!generationSnapshot?.interrogationBySubject
+          || verifiedSources.some((source) => source.calculationSnapshot == null))
       ) {
         throw automaticGenerationError(
           'OFFICIAL_BULLETIN_CALCULATION_SOURCE_UNAVAILABLE',
-          'Historical calculation snapshots cannot verify newly requested best-N rules.',
+          'Les snapshots de calcul historiques ne permettent pas de vérifier les règles best-N demandées.',
           409,
         );
       }
@@ -1885,32 +1952,29 @@ export const registerBulletinGenerateRoute = (
         || historicalGeneration.classId !== input.scope.classId
         || historicalGeneration.schoolYearId !== input.scope.academicYearId
         || historicalGeneration.termId !== input.scope.termId
-        || (storedOperationKey !== operationKey
-          && storedOperationKey == null
-          && (
-            historicalGeneration.generationType !== input.generationType
-            || historicalGeneration.expectedCount !== studentIds.length
-          ))
+        || (storedOperationKey !== operationKey && storedOperationKey == null && (
+          historicalGeneration.generationType !== input.generationType
+          || historicalGeneration.expectedCount !== studentIds.length
+        ))
         || (storedOperationKey === operationKey && (
           historicalGeneration.generationType !== input.generationType
           || historicalGeneration.expectedCount !== studentIds.length
           || stableStringify(storedStudentIds)
             !== stableStringify([...studentIds].sort((a, b) => a - b))
         ))
-        || (generationSnapshot !== null
-          && generationSnapshot.calculationVersion !== 1)
+        || (generationSnapshot !== null && generationSnapshot.calculationVersion !== 1)
         || verifiedSources.some((source) => (
           source.calculationSnapshot != null
           && asRecord(source.calculationSnapshot)?.calculationVersion !== 1
         ))
-        || !rulesMatchHistoricalSnapshot(generationSnapshot)
-        || verifiedSources.some((source) => !rulesMatchHistoricalSnapshot(
+        || (!allowLegacyCompletedReplay && !rulesMatchHistoricalSnapshot(generationSnapshot))
+        || (!allowLegacyCompletedReplay && verifiedSources.some((source) => !rulesMatchHistoricalSnapshot(
           asRecord(source.calculationSnapshot),
-        ))
+        )))
       ) {
         throw automaticGenerationError(
           'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
-          'The completed official operation does not match the requested identity or calculation rules.',
+          'La génération officielle terminée ne correspond pas au périmètre ou aux paramètres demandés.',
           409,
         );
       }
@@ -1931,16 +1995,29 @@ export const registerBulletinGenerateRoute = (
         return Boolean(
           issuance
           && ['completed', 'issued'].includes(String(issuance.status ?? issuance.state))
-          && asPositiveInteger(version?.sourceBulletinId ?? version?.source_bulletin_id)
-            === verifiedSourceBulletinIds[index],
+          && versionId !== null
+          && versionId === asPositiveInteger(completedIssuances[index]?.version_id
+            ?? completedIssuances[index]?.versionId)
+          && !isRetiredVersion(history!, versionId)
+          && (
+            asPositiveInteger(version?.sourceBulletinId ?? version?.source_bulletin_id) === null
+            || asPositiveInteger(version?.sourceBulletinId ?? version?.source_bulletin_id)
+              === verifiedSourceBulletinIds[index]
+          ),
         );
       });
       if (!stillCompleted) {
         throw automaticGenerationError(
           'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
-          'The official history changed while the completed operation was being verified.',
+          'L’historique officiel a changé pendant la vérification de la reprise.',
           409,
         );
+      }
+      for (const replay of verifiedReplays) {
+        historicalReplayResults.set(replay.studentId, {
+          sourceBulletinId: replay.sourceBulletinId,
+          result: replay.result,
+        });
       }
       batch = historicalGeneration;
       historicalCompletedReplay = true;
@@ -2028,6 +2105,26 @@ export const registerBulletinGenerateRoute = (
     const failed: Array<{ studentId: number; code: string | null; message: string }> = [];
 
     for (const studentId of studentIds) {
+      const historicalReplay = historicalReplayResults.get(studentId);
+      if (historicalReplay) {
+        generated.push({
+          id: historicalReplay.sourceBulletinId,
+          studentId,
+          officialIssuance: {
+            decision: historicalReplay.result.decision,
+            schoolId: input.scope.schoolId,
+            officialBulletinId: historicalReplay.result.officialBulletinId,
+            versionId: historicalReplay.result.issuance.versionId,
+            issuanceId: historicalReplay.result.issuance.id,
+            copyKind: historicalReplay.result.issuance.copyKind,
+            copyNumber: historicalReplay.result.issuance.copyNumber,
+            status: historicalReplay.result.issuance.state,
+            resumed: historicalReplay.result.resumed,
+            idempotencyKey: getStudentIdempotencyKey(studentId),
+          },
+        });
+        continue;
+      }
       const idempotencyKey = getStudentIdempotencyKey(studentId);
       try {
         setDiagnosticStep('read_history');
@@ -2067,6 +2164,18 @@ export const registerBulletinGenerateRoute = (
         const replaySourceBulletinId = asPositiveInteger(
           matchingVersion?.sourceBulletinId ?? matchingVersion?.source_bulletin_id,
         );
+        if (
+          matchingIssuance
+          && matchingVersionId !== null
+          && ['completed', 'issued'].includes(String(matchingIssuance.status ?? matchingIssuance.state))
+          && isRetiredVersion(history, matchingVersionId)
+        ) {
+          throw automaticGenerationError(
+            'OFFICIAL_BULLETIN_IDEMPOTENCY_CONFLICT',
+            'Cette émission a été remplacée ou révoquée. Consultez la version officielle courante ou utilisez le parcours de rectification autorisé.',
+            409,
+          );
+        }
         let sourceBulletinId: number | undefined;
         if (!matchingIssuance) {
           setDiagnosticStep('load_source_bulletin');
@@ -2126,15 +2235,10 @@ export const registerBulletinGenerateRoute = (
               sourceBulletinId = existingBulletinId;
             }
           }
-        } else if (replaySourceBulletinId === null) {
-          throw automaticGenerationError(
-            'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
-            'The registry cannot confirm the source bulletin for this idempotent issuance.',
-            503,
-          );
-        } else {
+        } else if (replaySourceBulletinId !== null) {
           setDiagnosticStep('load_source_bulletin');
           const [sourceBulletin] = await db.select({
+            id: bulletins.id,
             studentId: bulletins.studentId,
             classId: bulletins.classId,
             schoolYearId: bulletins.schoolYearId,
@@ -2144,6 +2248,7 @@ export const registerBulletinGenerateRoute = (
           }).from(bulletins).where(eq(bulletins.id, replaySourceBulletinId));
           if (
             !sourceBulletin
+            || sourceBulletin.id !== replaySourceBulletinId
             || sourceBulletin.studentId !== studentId
             || sourceBulletin.classId !== input.scope.classId
             || sourceBulletin.schoolYearId !== input.scope.academicYearId
@@ -2198,13 +2303,53 @@ export const registerBulletinGenerateRoute = (
             'The official issuance for this student is not finalized.',
           );
         }
-        const resolvedSourceId = sourceBulletinId ?? replaySourceBulletinId;
+        const resolvedSourceId = sourceBulletinId
+          ?? replaySourceBulletinId
+          ?? issued.sourceBulletinId;
         if (resolvedSourceId === null || resolvedSourceId === undefined) {
           throw automaticGenerationError(
             'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
             'The registry cannot confirm the source bulletin for this issuance.',
             503,
           );
+        }
+        if (sourceBulletinId === undefined && replaySourceBulletinId === null) {
+          setDiagnosticStep('load_source_bulletin');
+          const [verifiedSource] = await db.select({
+            id: bulletins.id,
+            studentId: bulletins.studentId,
+            classId: bulletins.classId,
+            schoolYearId: bulletins.schoolYearId,
+            termId: bulletins.termId,
+            generationId: bulletins.generationId,
+            calculationSnapshot: bulletins.calculationSnapshot,
+          }).from(bulletins).where(eq(bulletins.id, resolvedSourceId));
+          const calculationSnapshot = asRecord(verifiedSource?.calculationSnapshot);
+          const completedHistoricalReplay = matchingIssuance !== undefined
+            && String(matchingIssuance.status ?? matchingIssuance.state) === 'completed'
+            && calculationSnapshot === null
+            && !requestHasBestNRules;
+          if (
+            !verifiedSource
+            || verifiedSource.id !== resolvedSourceId
+            || verifiedSource.studentId !== studentId
+            || verifiedSource.classId !== input.scope.classId
+            || verifiedSource.schoolYearId !== input.scope.academicYearId
+            || verifiedSource.termId !== input.scope.termId
+            || verifiedSource.generationId !== batch.id
+            || (!completedHistoricalReplay && (
+              calculationSnapshot?.calculationVersion !== 1
+              || calculationSnapshot.sourceFingerprint !== input.generationSnapshot.sourceFingerprint
+              || stableStringify(calculationSnapshot.interrogationBySubject)
+                !== stableStringify(input.interrogationBySubject)
+            ))
+          ) {
+            throw automaticGenerationError(
+              'OFFICIAL_BULLETIN_HISTORY_UNAVAILABLE',
+              'Le snapshot officiel vérifié ne correspond pas à un bulletin source de cette génération et de ce périmètre.',
+              503,
+            );
+          }
         }
         generated.push({
           id: resolvedSourceId,
