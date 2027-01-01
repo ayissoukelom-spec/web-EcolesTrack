@@ -23,6 +23,8 @@ interface OfficialBulletinPublicInformation {
   readonly versionNumber: number;
   readonly status: 'valid' | 'replaced' | 'revoked';
   readonly generalAverage: string;
+  readonly rank: number | null;
+  readonly classStudentCount: number | null;
 }
 
 interface VerificationResult {
@@ -46,11 +48,13 @@ function isPublicBulletin(value: unknown): value is OfficialBulletinPublicInform
   const expectedKeys = [
     'academicYear',
     'class',
+    'classStudentCount',
     'generalAverage',
     'headAppreciation',
     'officialNumber',
     'period',
     'promotionDecision',
+    'rank',
     'sanctions',
     'school',
     'status',
@@ -69,7 +73,15 @@ function isPublicBulletin(value: unknown): value is OfficialBulletinPublicInform
     && typeof bulletin.officialNumber === 'string'
     && typeof bulletin.versionNumber === 'number'
     && (bulletin.status === 'valid' || bulletin.status === 'replaced' || bulletin.status === 'revoked')
-    && typeof bulletin.generalAverage === 'string';
+    && typeof bulletin.generalAverage === 'string'
+    && (bulletin.rank === null || (typeof bulletin.rank === 'number' && Number.isSafeInteger(bulletin.rank) && bulletin.rank > 0))
+    && (bulletin.classStudentCount === null || (typeof bulletin.classStudentCount === 'number' && Number.isSafeInteger(bulletin.classStudentCount) && bulletin.classStudentCount > 0));
+}
+
+function formatRecordedRank(rank: number | null, classStudentCount: number | null): string {
+  if (rank === null) return 'Rang non disponible';
+  const ordinal = rank === 1 ? '1er' : `${rank}e`;
+  return classStudentCount === null ? ordinal : `${ordinal} / ${classStudentCount}`;
 }
 
 function parseVerificationResult(value: unknown): VerificationResult | null {
@@ -274,6 +286,12 @@ export default function OfficialBulletinVerificationPage() {
                 <div>
                   <dt className="text-xs uppercase tracking-wide opacity-70">Moyenne générale</dt>
                   <dd className="mt-1 font-semibold">{result.bulletin.generalAverage}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs uppercase tracking-wide opacity-70">Rang</dt>
+                  <dd className="mt-1 font-medium">
+                    {formatRecordedRank(result.bulletin.rank, result.bulletin.classStudentCount)}
+                  </dd>
                 </div>
                 <div>
                   <dt className="text-xs uppercase tracking-wide opacity-70">Décision du conseil de classe</dt>

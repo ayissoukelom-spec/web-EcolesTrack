@@ -86,6 +86,8 @@ export interface OfficialBulletinPublicInformation {
   readonly versionNumber: number;
   readonly status: 'valid' | 'replaced' | 'revoked';
   readonly generalAverage: string;
+  readonly rank: number | null;
+  readonly classStudentCount: number | null;
 }
 
 export type OfficialBulletinPublicVerificationResult =
@@ -325,6 +327,8 @@ export interface OfficialBulletinPublicSnapshotFields {
   readonly academicYear: string;
   readonly period: string;
   readonly generalAverage: string;
+  readonly rank: number | null;
+  readonly classStudentCount: number | null;
   readonly promotionDecision: string;
   readonly sanctions: string;
   readonly headAppreciation: string;
@@ -695,8 +699,10 @@ function validatePublicSnapshotProjection(value: unknown): OfficialBulletinPubli
     'class',
     'generalAverage',
     'headAppreciation',
+    'classStudentCount',
     'period',
     'promotionDecision',
+    'rank',
     'sanctions',
     'school',
     'student',
@@ -743,6 +749,14 @@ function validatePublicSnapshotProjection(value: unknown): OfficialBulletinPubli
     return null;
   }
 
+  const rank = object.rank;
+  if (rank !== null && (typeof rank !== 'number' || !isPositiveSafeInteger(rank))) return null;
+  const classStudentCount = object.classStudentCount;
+  if (
+    classStudentCount !== null
+    && (typeof classStudentCount !== 'number' || !isPositiveSafeInteger(classStudentCount))
+  ) return null;
+
   return {
     school: object.school as string,
     student: object.student as string,
@@ -750,6 +764,8 @@ function validatePublicSnapshotProjection(value: unknown): OfficialBulletinPubli
     academicYear: object.academicYear as string,
     period: object.period as string,
     generalAverage: average,
+    rank: rank as number | null,
+    classStudentCount: classStudentCount as number | null,
     promotionDecision: object.promotionDecision as string,
     sanctions: object.sanctions as string,
     headAppreciation: object.headAppreciation as string,

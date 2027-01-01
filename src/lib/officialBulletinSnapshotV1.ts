@@ -269,6 +269,8 @@ export interface OfficialBulletinPublicProjectionV1 {
   readonly academicYear: string;
   readonly period: string;
   readonly generalAverage: string;
+  readonly rank: number | null;
+  readonly classStudentCount: number | null;
   readonly promotionDecision: string;
   readonly sanctions: string;
   readonly headAppreciation: string;
@@ -1111,6 +1113,10 @@ export function projectOfficialBulletinSnapshotV1(input: {
     academicYear: snapshot.pdf.schoolYearName,
     period: snapshot.pdf.termName,
     generalAverage: formatOfficialBulletinPdfAverage(snapshot.pdf.average.value),
+    rank: snapshot.pdf.rank,
+    classStudentCount: snapshot.pdf.classStudentCount > 0
+      ? snapshot.pdf.classStudentCount
+      : null,
     promotionDecision: snapshot.pdf.promotionDecision
       ? formatPromotionDecisionForPdf(snapshot.pdf.promotionDecision)
       : '',
