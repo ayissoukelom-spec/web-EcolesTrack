@@ -987,6 +987,39 @@ test('super_admin overdue reminders remain limited to the selected school', asyn
   expect(screen.getByText(/1 devoir filt/)).toBeInTheDocument();
 });
 
+test('includes overdue monthly evaluations in the type filter and reminder list', async () => {
+  renderWithAuth(
+    <NotesView
+      {...baseProps}
+      evaluationsList={[
+        {
+          id: 601,
+          schoolId: 1,
+          classId: 85,
+          teacherId: 10,
+          subjectId: 10,
+          subject: 'Math',
+          title: 'Monthly evaluation without grades',
+          type: 'evaluation_mensuelle',
+          date: '2024-01-01',
+          maxScore: 20,
+          coefficient: 1,
+        },
+      ] as any}
+      gradesList={[]}
+      studentsList={[{ id: 201, schoolId: 1, classId: 85, className: '6eme A', firstName: 'Jean', lastName: 'Dupont' }]}
+    /> as any,
+    'school_admin',
+    1,
+  );
+
+  const typeFilter = screen.getByRole('combobox', { name: 'Filtrer les rappels par type de devoir' });
+  expect(within(typeFilter).getByRole('option', { name: /valuation mensuelle/i })).toBeInTheDocument();
+  fireEvent.change(typeFilter, { target: { value: 'evaluation_mensuelle' } });
+  expect(await screen.findByText('Monthly evaluation without grades')).toBeInTheDocument();
+  expect(screen.getByText(/1 devoir filt/)).toBeInTheDocument();
+});
+
 test('calls onUpdateGrade for school_admin when updating existing grade', async () => {
   const onAddGrade = vi.fn();
   const onUpdateGrade = vi.fn(() => Promise.resolve());
