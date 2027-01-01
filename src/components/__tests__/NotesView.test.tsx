@@ -856,7 +856,7 @@ test('super_admin sees overdue evaluations list with school, class and assignmen
   expect(screen.getAllByText(/6ème A/i).length).toBeGreaterThan(0);
 });
 
-test('paginates overdue reminders by 20 and keeps the open action on each page', async () => {
+test('paginates overdue reminders by 10 and keeps the open action on each page', async () => {
   const evaluationsList = Array.from({ length: 21 }, (_, index) => ({
     id: 300 + index,
     schoolId: 1,
@@ -882,14 +882,20 @@ test('paginates overdue reminders by 20 and keeps the open action on each page',
   );
 
   await screen.findByRole('heading', { name: /Devoirs en retard/i });
-  expect(screen.getByText(/Page 1 sur 2/)).toBeInTheDocument();
+  expect(screen.getByText(/Page 1 sur 3/)).toBeInTheDocument();
   expect(screen.getByText('Late assignment 01')).toBeInTheDocument();
   expect(screen.queryByText('Late assignment 21')).toBeNull();
+  expect(screen.getAllByRole('button', { name: 'Ouvrir' })).toHaveLength(10);
   expect(screen.getByRole('button', { name: /Pr.+c.+dent/i })).toBeDisabled();
   fireEvent.click(screen.getByRole('button', { name: 'Suivant' }));
-  expect(screen.getByText(/Page 2 sur 2/)).toBeInTheDocument();
+  expect(screen.getByText(/Page 2 sur 3/)).toBeInTheDocument();
+  expect(screen.getByText('Late assignment 11')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Suivant' }));
+  expect(screen.getByText(/Page 3 sur 3/)).toBeInTheDocument();
   expect(screen.getByText('Late assignment 21')).toBeInTheDocument();
   expect(screen.getAllByRole('button', { name: 'Ouvrir' })).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: /Pr.+c.+dent/i }));
+  expect(screen.getByText('Late assignment 11')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: /Pr.+c.+dent/i }));
   expect(screen.getByText('Late assignment 01')).toBeInTheDocument();
 });
@@ -931,7 +937,7 @@ test('combines overdue filters, resets to page one, shows empty results, and cle
   const subjectFilter = screen.getByRole('combobox', { name: /Filtrer les rappels par mati/ });
   expect(screen.getByText(/21 devoirs filt/)).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Suivant' }));
-  expect(screen.getByText(/Page 2 sur 2/)).toBeInTheDocument();
+  expect(screen.getByText(/Page 2 sur 3/)).toBeInTheDocument();
 
   fireEvent.change(typeFilter, { target: { value: 'composition' } });
   expect(screen.getByText(/Page 1 sur 1/)).toBeInTheDocument();
@@ -948,7 +954,7 @@ test('combines overdue filters, resets to page one, shows empty results, and cle
   expect((typeFilter as HTMLSelectElement).value).toBe('');
   expect((classFilter as HTMLSelectElement).value).toBe('');
   expect((subjectFilter as HTMLSelectElement).value).toBe('');
-  expect(screen.getByText(/Page 1 sur 2/)).toBeInTheDocument();
+  expect(screen.getByText(/Page 1 sur 3/)).toBeInTheDocument();
 });
 
 test('super_admin overdue reminders remain limited to the selected school', async () => {

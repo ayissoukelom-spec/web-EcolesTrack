@@ -61,7 +61,7 @@ const getEvaluationSubjectValue = (evaluation: Evaluation) => evaluation.subject
   ? `id:${evaluation.subjectId}`
   : `name:${String(evaluation.subject || '').trim().toLocaleLowerCase('fr-FR')}`;
 
-const OVERDUE_EVALUATIONS_PAGE_SIZE = 20;
+const OVERDUE_EVALUATIONS_PAGE_SIZE = 10;
 
 export default function NotesView({
   evaluationsList: allEvaluationsList,
