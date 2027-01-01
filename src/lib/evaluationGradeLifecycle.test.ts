@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { asc, eq, inArray, sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { classes, evaluations, subjects } from '../db/schema';
 import {
   canDeleteEvaluationWithGradeHistory,
+  evaluationTransferLockConfig,
   isGradeHistoryTransitionAllowed,
   resolveLegacyGradeHistoryState,
   validateEvaluationGradeTransfer,
@@ -10,6 +14,22 @@ const source = { id: 1, schoolId: 10, classId: 20, academicYearId: 30, termId: 4
 const destination = { ...source, id: 2 };
 
 describe('evaluation grade lifecycle rules', () => {
+  it('generates FOR UPDATE OF evaluations and classes, excluding the nullable subjects side of the left join', () => {
+    const query = drizzle.mock().select({
+      id: evaluations.id,
+      subject: sql<string>`COALESCE(${subjects.name}, ${evaluations.subject})`,
+    }).from(evaluations)
+      .innerJoin(classes, eq(classes.id, evaluations.classId))
+      .leftJoin(subjects, eq(subjects.id, evaluations.subjectId))
+      .where(inArray(evaluations.id, [1, 2]))
+      .orderBy(asc(evaluations.id))
+      .for('update', evaluationTransferLockConfig());
+
+    const generatedSql = query.toSQL().sql;
+    expect(generatedSql).toContain('for update of "evaluations", "classes"');
+    expect(generatedSql).not.toContain('for update of "evaluations", "classes", "subjects"');
+  });
+
   it('permits an integral transfer across different evaluation metadata with the same scope and scale', () => {
     expect(validateEvaluationGradeTransfer({
       source, destination,

@@ -73,3 +73,7 @@
 - Evaluation grade history is monotone: current grades or positive application/technical audit references prove `ever`; an empty legacy evaluation without positive proof remains `unknown`, never `never`.
 - The 0174 functions use SECURITY DEFINER with a pinned `pg_catalog, public` search_path and schema-qualified application relations. PUBLIC must not execute any of the four functions. Only recognized server database roles may execute the boolean official-bulletin-reference helper; trigger routines remain trigger-only.
 - Preserve evaluation-grade advisory locking and official bulletin guards. No test or maintenance path may remove audit evidence, alter signed snapshots, or reset a history marker.
+
+## Evaluation transfer row-lock rule
+
+- When an evaluation query has an outer join, use an explicit Drizzle lock target list that excludes the nullable side. The notes transfer locks `evaluations` and `classes` with `FOR UPDATE OF`; do not lock optional `subjects` rows. Preserve sorted advisory locks before row locks.

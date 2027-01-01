@@ -40,7 +40,7 @@ import { createPasswordChangeLimiter } from './src/lib/passwordChangeLimiter.ts'
 import { validatePasswordChangeInput } from './src/lib/passwordChangeValidation.ts';
 import { createAccessSessionService, revokeAccessSessionToken } from './src/server/accessSessionRuntime.ts';
 import { calculateEvaluationScoreBounds, validateGradeScore } from './src/lib/gradeValidation.ts';
-import { canDeleteEvaluationWithGradeHistory, validateEvaluationGradeTransfer } from './src/lib/evaluationGradeLifecycle.ts';
+import { canDeleteEvaluationWithGradeHistory, evaluationTransferLockConfig, validateEvaluationGradeTransfer } from './src/lib/evaluationGradeLifecycle.ts';
 import { getDateOnlyMs } from './src/lib/evaluationUtils.ts';
 import {
   filterCompletedGroupedPublicationNotifications,
@@ -20190,7 +20190,7 @@ if (uniqueParentIds.length > 0) {
           .leftJoin(subjects, eq(subjects.id, evaluations.subjectId))
           .where(inArray(evaluations.id, [sourceId, destinationId]))
           .orderBy(asc(evaluations.id))
-          .for('update');
+          .for('update', evaluationTransferLockConfig());
         const source = lockedRows.find((row) => row.id === sourceId);
         const destination = lockedRows.find((row) => row.id === destinationId);
         if (!source || !destination) return { kind: 'not_found' as const };

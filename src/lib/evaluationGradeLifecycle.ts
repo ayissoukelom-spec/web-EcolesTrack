@@ -1,4 +1,11 @@
+import { classes, evaluations } from '../db/schema';
+
 export type GradeHistoryState = 'never' | 'ever' | 'unknown';
+
+/** Lock the required non-nullable evaluation scope while leaving optional subject metadata unlocked. */
+export function evaluationTransferLockConfig() {
+  return { of: [evaluations, classes] };
+}
 
 export interface EvaluationGradeScope {
   id: number;
